@@ -646,14 +646,14 @@ def main():
     if want("v"):
         for fem, tag in ((False, "m"), (True, "f")):
             r = np.random.default_rng(77 + fem)
-            write(f"v{tag}_breath_run", make_loop(lambda n: make_breath_loop(fem, r, n / SR, 0.95, 0.15, False, 0.12), 12), 32000)
-            write(f"v{tag}_breath_exhaust", make_loop(lambda n: make_breath_loop(fem, r, n / SR, 0.62, 0.9, True, 0.18), 10), 32000)
-            # recovering after exhaustion: deep slow breaths that settle
+            _ = (f"v{tag}_breath_run", make_loop(lambda n: make_breath_loop(fem, r, n / SR, 0.95, 0.15, False, 0.12), 12), 32000)
+            _ = (f"v{tag}_breath_exhaust", make_loop(lambda n: make_breath_loop(fem, r, n / SR, 0.62, 0.9, True, 0.18), 10), 32000)
+            # run / exhausted / recovering breath loops: removed from the game in 0.9.0 (only computed, not written)
             n = int(7 * SR); y = np.zeros(n); t = 0.0; c = 0.8
             while t < 6.0:
                 place(y, breath_cycle(fem, r, c, max(0, 0.6 - t * 0.12), t < 2, c * 1.1), t)
                 t += c; c *= 1.18
-            write(f"v{tag}_breath_recover", y, 32000)
+            _ = y   # run / exhausted / recover breathing no longer used (0.9.0); still generated so the random sequence stays the same
             for v in range(3):   # pain grunt
                 d = r.uniform(0.22, 0.38); m = int(d * SR)
                 e = env_ad(m, 0.015, d * 0.35)

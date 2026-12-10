@@ -412,6 +412,57 @@ int main(int argc, char** argv)
         }
         g_covOverride = -1.f; g.hideHud = false;
     }
+    if (want("horror")) {
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f); g.hideHud = true; g.set.dusk = 0; g.set.look = 2; g.tod = 21.f; ComputeEnv(g.tod);
+        g.pos = V3(-25, 0, -250); g.pos.y = terrain::groundAt(g.pos.x, g.pos.z); StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+        g.yaw = g.camYaw = 0.6f; g.camPitch = rad(2.f); g.camDist = 4.5f; Frames(4, 0.033f); Shot("/tmp/z_look_2.png"); g.set.look = 0;
+    }
+    if (want("dusk")) {   // 0.9.0: misty dusk, textured moon, scanned rocks close up + their collision
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.set.dusk = 1;
+        auto Go = [&](V3 p, float yaw, float pitch, float dist, const char* file) {
+            g.pos = p; g.pos.y = terrain::groundAt(p.x, p.z);
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+            g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(pitch); g.camDist = dist;
+            Frames(3, 0.033f); g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(pitch); Frames(1, 0.033f);
+            Shot(file); };
+        ComputeEnv(g.tod);
+        const float my = std::atan2(g.env.moon.x, g.env.moon.z);
+        Go(g.pos, my, -14.f, 4.5f, "/tmp/z_dusk_moon.png");
+        // a big rock: search river banks around the spawn
+        V3 best; float bsc = 0; int bk = 0; float byaw = 0;
+        for (int ring = 0; ring < 6 && bsc < 1.3f; ++ring) {
+            V3 q(2259.f + ring * 40.f, 0, -634.f + ring * 30.f);
+            g.pos = q; scatter::Stream(q, -1.f, ScatterQ());
+            for (auto& t : scatter::layers[scatter::L_ROCK].tiles) for (const auto& i : t.second.cpu)
+                if (i.a[3] > bsc && i.a[1] > terrain::kSeaLevel + 0.3f) { bsc = i.a[3]; best = V3(i.a[0], i.a[1], i.a[2]); bk = (int)i.b[3]; byaw = i.b[0]; }
+        }
+        std::fprintf(stderr, "rock var %d scale %.2f at %.0f %.0f\n", bk, bsc, best.x, best.z);
+        if (bsc > 0) {
+            Go(best + V3(-3.2f, 0, -3.2f), 0.785f, 12.f, 3.0f, "/tmp/z_dusk_rock.png");
+            V3 p = best + V3(0.05f, 0, 0.05f); p.y = terrain::groundAt(p.x, p.z);
+            const V3 p0 = p; scatter::Collide(p, 0.34f);
+            std::fprintf(stderr, "collide: pushed %.2f m\n", std::sqrt((p.x - p0.x) * (p.x - p0.x) + (p.z - p0.z) * (p.z - p0.z)));
+        }
+        g.fpp = true; Go(best + V3(-6.f, 0, -6.f), 0.785f, 4.f, 3.f, "/tmp/z_dusk_fpp.png"); g.fpp = false;
+        // the normal cycle: the night mood follows the sun's afterglow and the moon
+        g.set.dusk = 0;
+        const float ts[4] = { 17.8f, 18.6f, 20.0f, 23.0f };
+        char fn[64];
+        for (int k = 0; k < 4; ++k) {
+            g.tod = ts[k]; ComputeEnv(g.tod);
+            std::snprintf(fn, sizeof fn, "/tmp/z_mood_%d.png", k);
+            std::fprintf(stderr, "tod %.1f mood %.2f mist %.4f moon.y %.2f\n", g.tod, g.env.mood, g.env.mist, g.env.moon.y);
+            Go(V3(-25, 0, -250), std::atan2(g.env.moon.x, g.env.moon.z), -6.f, 4.5f, fn);
+        }
+        for (int k = 1; k < 4; ++k) {
+            g.set.look = k; g.tod = 21.f; ComputeEnv(g.tod);
+            std::snprintf(fn, sizeof fn, "/tmp/z_look_%d.png", k);
+            Go(V3(-25, 0, -250), 0.6f, 2.f, 4.5f, fn);
+        }
+        g.set.look = 0;
+        g.hideHud = false;
+    }
     if (want("nature") || want("peaks")) { const bool onlyPeaks = want("peaks") && !want("nature");   // taiga forest, flower meadow, river with rocks, coral reef, snowy peaks
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g.tod = 10.5f; g.wx.hours = 34.0;

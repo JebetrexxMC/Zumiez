@@ -30,6 +30,21 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.9.0
+
+![Misty dusk](Docs/screenshots/dusk_090.jpg)
+
+- **Misty moonlit nights that change with the light**: after sunset the world slides into the cold, almost colourless grey-green haze of the reference photo, lit by a full moon that the clouds always part around. The colour is never fixed: it follows the light that is actually there, the warm afterglow of the set sun first, then the moon, brighter as it climbs; with the moon down the night stays dark. The moon uses NASA's Lunar Reconnaissance Orbiter colour map, so it shows its real seas and craters, and it gives soft rays through the mist. GAME > ALWAYS DUSK (off by default) locks the clock at that sunset-into-night moment with a cloudy, never-raining sky.
+- **Filter looks and effects** (GRAPHICS > FILTER LOOK: NATURAL, CINEMATIC, HORROR, OPEN WORLD; plus SHARPEN and FILM GRAIN): effects ported from [X-PostProcessing-Library](https://github.com/JebetrexxMC/X-PostProcessing-Library) (sharpen, bleach bypass, lens filter, white balance, RGB split) and [CorgiFX](https://github.com/JebetrexxMC/CorgiFX) (canvas fog: depth fog broken up by drifting noise).
+- **Ground fog and colour grade**: low mist, thick on moonlit nights and light around sunrise, glowing toward the moon, plus a cold grade with lifted blacks that fades in with the night.
+- **Realistic rocks with collision**: the old flat-shaded rocks are replaced by three photo-scanned rocks ([Poly Haven](https://polyhaven.com) boulder_01, rock_07, rock_09, CC0) with normal maps and three detail levels. Every rock big enough to block you now has a hitbox shaped like the rock, so you can no longer walk through them; small stones can still be stepped over.
+- **Character hitbox**: the character's body collider is wider and now also works while swimming, against trees, stumps, fallen logs and rocks.
+- **Depth of field** (GRAPHICS > DEPTH OF FIELD: OFF / LOW / HIGH): sharp around the character, softly blurred far away; in first person it autofocuses on what you look at.
+- **Ultra volumetric clouds** (64 steps, finer light).
+- **Graphics presets**: PERFORMANCE turns the shader effects off (no shadows, volumetric clouds, sun / moon rays, depth of field, anti-aliasing or far terrain detail) for weak phones; LOW, MEDIUM, HIGH and ULTRA have the shaders on in growing quality. Changing a single option switches to CUSTOM.
+- **Sharper ground**: the terrain textures are now 1024 px photo scans (Poly Haven, CC0) instead of 512 px.
+- Removed the character's sprint / exhausted breathing sounds (stamina and exhaustion still work).
+
 ## What's new in 0.8.0
 
 - **Realistic trees**: spruce, pine, larch and oak are rebuilt from real photo-scanned twig, needle, leaf and bark textures ([Poly Haven](https://polyhaven.com), CC0) instead of flat low-detail cards. Branches use crossed sprays so trees look full from every side and stay full in the distance (three detail levels). Bark has normal maps. Oaks have thick crooked limbs, root flares and broad leafy crowns; they grow in groves and alone on meadows.
@@ -230,5 +245,8 @@ The DayZ Mod animation data belongs to Bohemia Interactive. Its assets are usual
 - Android `native_app_glue`, from the Android NDK (Apache 2.0).
 - HUD icons: [Material Symbols](https://github.com/google/material-design-icons), Apache 2.0.
 - Run animation: [CMU Graphics Lab Motion Capture Database](http://mocap.cs.cmu.edu/), subject 35 trial 22 (BVH via [una-dinosauria/cmu-mocap](https://github.com/una-dinosauria/cmu-mocap)), retargeted with `Tools/mocap`.
+- Rocks: [Poly Haven](https://polyhaven.com) CC0 scans boulder_01, rock_07 and rock_09 (rebuilt with `Tools/rocks`). Ground textures: Poly Haven CC0 sparse_grass, forrest_ground_01, forest_ground_04 and rock_face (`Tools/terrain`).
+- Post effects: [X-PostProcessing-Library](https://github.com/JebetrexxMC/X-PostProcessing-Library) (MIT, Copyright (c) 2020 QianMo) and [CorgiFX](https://github.com/JebetrexxMC/CorgiFX) (CC0, fog noise texture in `assets/fx`).
+- Moon: [NASA SVS CGI Moon Kit](https://svs.gsfc.nasa.gov/4720) LROC colour map (public domain).
 - Trees, stump, log and bark: [Poly Haven](https://polyhaven.com) CC0 assets fir_tree_01, pine_tree_01, island_tree_02, tree_stump_01, dead_tree_trunk and jolcham_oak_bark_01 (rebuilt with `Tools/trees`).
 - Ground textures: grass, meadow and rock from [ambientCG](https://ambientcg.com/) (CC0); dirt from the DayZ community assets in [JebetrexxMC/DayZ-Source](https://github.com/JebetrexxMC/DayZ-Source).

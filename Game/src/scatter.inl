@@ -17,7 +17,7 @@ namespace scatter {
 enum Kind {
     SPRUCE = 0, PINE, LARCH, OAK, STUMP, LOG,
     FL_POPPY, FL_ARCTIC, FL_ROSE, FL_DAISY, FL_BUTTERCUP, FL_FORGETMENOT, FL_FIREWEED, FL_LUPINE, FL_COTTON, FL_HAREBELL,
-    ROCK, CO_BRANCH, CO_FAN, CO_BRAIN, CO_TUBE, KIND_N
+    ROCK, ROCK_B, ROCK_C, CO_BRANCH, CO_FAN, CO_BRAIN, CO_TUBE, KIND_N
 };
 constexpr int kFlowerN = FL_HAREBELL - FL_POPPY + 1;
 
@@ -431,41 +431,6 @@ static props::Mesh MakeFlower(int sp)
     }
     return m;
 }
-static props::Mesh MakeRock()   // displaced icosphere, flattened underside (sits on / in the ground)
-{
-    props::Mesh m;
-    const float t = (1.f + std::sqrt(5.f)) * 0.5f;
-    std::vector<V3> v = { { -1, t, 0 }, { 1, t, 0 }, { -1, -t, 0 }, { 1, -t, 0 }, { 0, -1, t }, { 0, 1, t }, { 0, -1, -t }, { 0, 1, -t }, { t, 0, -1 }, { t, 0, 1 }, { -t, 0, -1 }, { -t, 0, 1 } };
-    std::vector<int> f = { 0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1 };
-    for (auto& p : v) p = norm(p);
-    for (int it = 0; it < 2; ++it) {
-        std::vector<int> nf; std::map<std::pair<int, int>, int> mid;
-        auto M = [&](int a, int b) { auto k = std::make_pair(std::min(a, b), std::max(a, b)); auto i = mid.find(k); if (i != mid.end()) return i->second;
-                                     v.push_back(norm((v[a] + v[b]) * 0.5f)); return mid[k] = (int)v.size() - 1; };
-        for (size_t k = 0; k < f.size(); k += 3) {
-            const int a = f[k], b = f[k + 1], c = f[k + 2], ab = M(a, b), bc = M(b, c), ca = M(c, a);
-            nf.insert(nf.end(), { a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca });
-        }
-        f = nf;
-    }
-    for (auto& p : v) {
-        const float d = 1.f + 0.28f * terrain::fbm(p.x * 1.7f + 3.f, p.z * 1.7f + p.y * 1.3f, 3) + 0.08f * terrain::vnoise(p.x * 6.f, p.y * 6.f + p.z * 4.f);
-        p = p * d;
-        if (p.y < -0.35f) p.y = -0.35f - (p.y + 0.35f) * 0.15f;
-    }
-    // flat-shaded facets (rock faces); colour: darker in the cracks, lighter on top
-    for (size_t k = 0; k < f.size(); k += 3) {
-        const V3 a = v[f[k]], b = v[f[k + 1]], c = v[f[k + 2]];
-        V3 n = norm(cross(b - a, c - a));
-        if (dot(n, a + b + c) < 0) n = n * -1.f;
-        const float sh = 0.78f + 0.22f * n.y;
-        const uint16_t i = (uint16_t)m.v.size();
-        props::push(m, a, n, V3(sh, sh, sh), kTint); props::push(m, b, n, V3(sh, sh, sh), kTint); props::push(m, c, n, V3(sh, sh, sh), kTint);
-        if (dot(cross(b - a, c - a), n) > 0) m.i.insert(m.i.end(), { i, (uint16_t)(i + 1), (uint16_t)(i + 2) });
-        else m.i.insert(m.i.end(), { i, (uint16_t)(i + 2), (uint16_t)(i + 1) });
-    }
-    return m;
-}
 static void CoralBranch(props::Mesh& m, V3 a, V3 dir, float L, float r, int depth, bool flat)
 {
     const V3 b = a + dir * L;
@@ -514,7 +479,7 @@ struct Layer { float size, radius; int kLo, kHi; std::unordered_map<int64_t, Til
 static Layer layers[LAYER_N] = {
     { 128.f, 1000.f, SPRUCE, LOG + 1, {} },
     { 24.f, 62.f, FL_POPPY, FL_HAREBELL + 1, {} },
-    { 64.f, 380.f, ROCK, ROCK + 1, {} },
+    { 64.f, 380.f, ROCK, ROCK_C + 1, {} },
     { 32.f, 90.f, CO_BRANCH, CO_TUBE + 1, {} },
 };
 static float qualityMul = 1.f;
@@ -646,12 +611,15 @@ static void BuildTile(int L, Tile& t)
             }
             if (pr >= p) return;
             const float sc = smin + (smax - smin) * r() * r();
-            const float y = terrain::groundAt(x, z) - sc * 0.18f;
+            const int var = std::min(2, (int)(r() * 3.f));   // boulder_01 / rock_07 / rock_09 (flat slab)
+            const float y = terrain::groundAt(x, z) - sc * (0.08f + 0.06f * s);   // sunk in a little (more on slopes)
             const float g = 0.48f + 0.2f * r();
             V3 tint = V3(g, g * 0.98f, g * 0.95f);
             if (rd < 9.f || h < 2.5f) tint = tint * 0.72f;                                         // wet river stones are darker
             if (h > 10.f && rd > 9.f && r() < 0.4f) tint = Mix3(tint, V3(0.36f, 0.42f, 0.24f), 0.35f); // mossy
-            by[ROCK].push_back(MakeInst(x, y, z, sc, r() * 6.283f, 0.f, 0.55f + 0.4f * r(), tint, rd < 9.f ? 0.35f : 0.08f));
+            Inst in = MakeInst(x, y, z, sc, r() * 6.283f, 0.f, 0.8f + 0.35f * r(), tint * 1.25f, rd < 9.f ? 0.35f : 0.08f);
+            in.b[3] = (float)var;
+            by[ROCK + var].push_back(in);
         });
     } else if (L == L_CORAL) {
         tile(1.7f, [&](float x, float z) {
@@ -674,7 +642,7 @@ static void BuildTile(int L, Tile& t)
     float ymin = 1e9f, ymax = -1e9f;
     for (int k = ly.kLo; k < ly.kHi; ++k) {
         t.first[k] = (int)all.size(); t.count[k] = (int)by[k].size();
-        for (const Inst& i : by[k]) { all.push_back(i); ymin = std::min(ymin, i.a[1]); ymax = std::max(ymax, i.a[1] + i.a[3] * (L == L_TREE ? 19.f : 1.5f)); }
+        for (const Inst& i : by[k]) { all.push_back(i); ymin = std::min(ymin, i.a[1]); ymax = std::max(ymax, i.a[1] + i.a[3] * (L == L_TREE ? 19.f : 1.6f)); }
     }
     if (all.empty()) { ymin = ymax = 0; }
     t.center = V3(ox + S * 0.5f, (ymin + ymax) * 0.5f, oz + S * 0.5f);
@@ -759,9 +727,20 @@ static void Collide(V3& pos, float rad)
                     if (d2 < rr * rr && d2 > 1e-8f) { const float d = std::sqrt(d2), k = (rr - d) / d; pos.x += qx * k; pos.z += qz * k; }
                     continue;
                 }
-                const float rr = L == L_TREE ? (kind == OAK ? 0.55f : kind == STUMP ? 0.55f : 0.3f) * i.a[3] + rad : (i.a[3] < 0.9f ? -1.f : 0.75f * i.a[3] + rad);
-                if (rr <= 0) continue;
-                if (L == L_ROCK && pos.y > i.a[1] + i.a[3] * i.b[2] * 0.8f) continue;   // standing on top of / above it
+                if (L == L_ROCK) {   // scanned rock: a capsule along its long (local z) axis, up to its top
+                    static const float kR[3] = { 0.66f, 0.50f, 0.49f }, kHalf[3] = { 0.30f, 0.48f, 0.49f }, kH[3] = { 1.09f, 0.90f, 0.45f };
+                    const int v = std::clamp(kind, 0, 2);
+                    const float sc = i.a[3];
+                    if (sc * i.b[2] * kH[v] < 0.18f) continue;                          // pebbles: step over them
+                    if (pos.y > i.a[1] + sc * i.b[2] * kH[v] - 0.05f) continue;       // above its top
+                    const float ax = std::sin(i.b[0]), az = std::cos(i.b[0]), half = kHalf[v] * sc;
+                    const float ex = pos.x - i.a[0], ez = pos.z - i.a[2];
+                    const float tt = std::clamp(ex * ax + ez * az, -half, half);
+                    const float qx = ex - ax * tt, qz = ez - az * tt, d2 = qx * qx + qz * qz, rr = kR[v] * sc * 0.92f + rad;
+                    if (d2 < rr * rr && d2 > 1e-8f) { const float d = std::sqrt(d2), k = (rr - d) / d; pos.x += qx * k; pos.z += qz * k; }
+                    continue;
+                }
+                const float rr = (kind == OAK ? 0.55f : kind == STUMP ? 0.55f : 0.3f) * i.a[3] + rad;
                 const float ex = pos.x - i.a[0], ez = pos.z - i.a[2], d2 = ex * ex + ez * ez;
                 if (d2 < rr * rr && d2 > 1e-8f) { const float d = std::sqrt(d2), k = (rr - d) / d; pos.x += ex * k; pos.z += ez * k; }
             }
@@ -828,7 +807,8 @@ static GLuint LoadArray(const char* path, int layers, bool coverage)
 }
 struct TreeGpu { GLuint vbo = 0, ibo = 0; GLsizei n = 0; };
 static TreeGpu tmesh[kTreeKinds][kLods];
-static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0;
+static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0, texRock = 0, texRockN = 0;
+static TreeGpu rmesh[3][kLods];   // scanned rocks (drawn with the tree program, rock texture arrays)
 static int treeTris = 0;
 static void InitGpu(GLuint program, GLuint treeProgram)
 {
@@ -852,10 +832,26 @@ static void InitGpu(GLuint program, GLuint treeProgram)
             t.n = (GLsizei)m.i.size();
             ZLOG("tree %d lod %d: %d verts, %d tris", k, l, (int)m.v.size(), (int)m.i.size() / 3);
         }
+    texRock = LoadArray("rocks/rocks.jpg", 3, false);
+    texRockN = LoadArray("rocks/rocks_n.jpg", 3, false);
+    for (int k = 0; k < 3; ++k)
+        for (int l = 0; l < kLods; ++l) {
+            char fn[48]; std::snprintf(fn, sizeof fn, "rocks/rock%d_%d.zms", k, l);
+            TMesh m = LoadScan(fn, (float)k);
+            for (TVtx& v : m.v) v.m[1] = clampf(0.6f + v.p[1] * 0.45f, 0.6f, 1.f);   // a little darker at the base
+            TreeGpu& t = rmesh[k][l];
+            if (m.v.empty()) continue;
+            glGenBuffers(1, &t.vbo); glGenBuffers(1, &t.ibo);
+            glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+            glBufferData(GL_ARRAY_BUFFER, m.v.size() * sizeof(TVtx), m.v.data(), GL_STATIC_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t.ibo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * 2, m.i.data(), GL_STATIC_DRAW);
+            t.n = (GLsizei)m.i.size();
+        }
     for (int k = FL_POPPY; k < KIND_N; ++k) {
+        if (k >= ROCK && k <= ROCK_C) continue;
         props::Mesh m;
         if (k >= FL_POPPY && k <= FL_HAREBELL) m = MakeFlower(k - FL_POPPY);
-        else if (k == ROCK) m = MakeRock();
         else m = MakeCoral(k - CO_BRANCH);
         glGenBuffers(1, &mesh[k].vbo); glGenBuffers(1, &mesh[k].ibo);
         glBindBuffer(GL_ARRAY_BUFFER, mesh[k].vbo);
@@ -893,6 +889,7 @@ static void Draw(V3 eye, const M4& vp, float time)
         const float R = LayerRadius(L);
         if (L == L_CORAL && eye.y > 60.f) continue;
         glUniform1f(uFar, R);
+        if (L == L_ROCK) continue;   // drawn by DrawRocks
         for (int k = ly.kLo; k < ly.kHi; ++k) {
             for (const auto& kv : ly.tiles) {
                 const Tile& t = kv.second;
@@ -982,6 +979,55 @@ static void DrawTrees(V3 eye, const M4& vp, float time, float wind)
                 runB = b;
             }
             if (runLod >= 0) draw(t, k, runLod, t.first[k] + runA, runB - runA);
+        }
+    }
+    for (int a = 4; a <= 6; ++a) { glVertexAttribDivisor(a, 0); glDisableVertexAttribArray(a); }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+// scanned rocks: the tree program with the rock texture arrays on the bark units (bound by the caller, after DrawTrees)
+static int rockTris = 0;
+static void DrawRocks(V3 eye, const M4& vp)
+{
+    if (!treeProg || !treeVao || !texRock || !rmesh[0][0].n) return;
+    const Layer& ly = layers[L_ROCK];
+    const float R = LayerRadius(L_ROCK);
+    glUniform1f(glGetUniformLocation(treeProg, "uFar"), R);
+    glUniform1f(glGetUniformLocation(treeProg, "uWind"), 0.f);
+    glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D_ARRAY, texRock);
+    glActiveTexture(GL_TEXTURE12); glBindTexture(GL_TEXTURE_2D_ARRAY, texRockN);
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(treeVao);
+    for (int a = 4; a <= 6; ++a) { glEnableVertexAttribArray(a); glVertexAttribDivisor(a, 1); }
+    int bound = -1; rockTris = 0;
+    for (int v = 0; v < 3; ++v) {
+        const int k = ROCK + v;
+        for (const auto& kv : ly.tiles) {
+            const Tile& t = kv.second;
+            if (!t.vbo || t.count[k] <= 0) continue;
+            const float d = TileDistXZ(ly, t.tx, t.tz, eye);
+            if (d > R || !SphereVisible(vp, t.center, t.radius)) continue;
+            const int lod = d < 30.f ? 0 : d < 110.f ? 1 : 2;
+            const TreeGpu& m = rmesh[v][lod];
+            if (!m.n) continue;
+            const int id = v * kLods + lod;
+            if (bound != id) {
+                bound = id;
+                glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+                glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)0);
+                glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)12);
+                glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)24);
+                glEnableVertexAttribArray(3); glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)32);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+            const size_t o = (size_t)t.first[k] * sizeof(Inst);
+            glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o));
+            glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o + 16));
+            glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o + 32));
+            glDrawElementsInstanced(GL_TRIANGLES, m.n, GL_UNSIGNED_SHORT, nullptr, t.count[k]);
+            ++lastDraws; lastInst += t.count[k]; rockTris += m.n / 3 * t.count[k];
         }
     }
     for (int a = 4; a <= 6; ++a) { glVertexAttribDivisor(a, 0); glDisableVertexAttribArray(a); }

@@ -231,3 +231,15 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
   wild flowers, three rivers with rocks, corals.
 - 0.8.0: photo-textured trees (spruce, pine, larch, oak) + stumps and logs, eroded terrain, natural rivers,
   sharper far terrain textures, main peak halved.
+
+## 0.9.0 (misty dusk, rocks, DOF, presets)
+- Night mood `env.mood` (0..1, ComputeEnv): blends env toward the misty grey-green moonlit look after sunset, scaled by moon height and sun afterglow; `env.mist` drives ground fog. Always dusk (`Settings::dusk`, default off): `g.tod` locked to `kDuskTod` (18.45) in UpdateGame; ComputeEnv overrides env (moon fixed ~32 deg up, moon light, grey-teal fog); weather cover fixed 0.62, never rains.
+- Moon: `assets/sky/moon.jpg` (NASA LROC equirect, 1024x512), sky shader `uMoonOn/uMoonTex/uMoonR` (drawn after clouds so never hidden); clouds part around it (`uMoonDir/uMoonClear`). Post rays use the moon when dusk.
+- Ground mist: `uMist/uMistY/uMistGlow` in ZLIGHT_COMMON finish() and in the sky shader; `MistDensity()` in main.cpp.
+- Post: scene depth is now a texture (`g.sceneDepth`, MSAA resolves depth by blit); `uDof/uFocus/uNF` 16-tap DOF (sky stays sharp); `uGrade` dusk colour grade.
+- Settings: `preset` (0 PERFORMANCE = shader effects off via `PerfMode()`, 1-4 LOW..ULTRA, 5 CUSTOM; `ApplyPreset`), `dof`, clouds 3 = ULTRA (64 steps). Settings file version 4.
+- Rocks: `Tools/rocks/make_rocks.py` -> `assets/rocks/rock{0,1,2}_{lod}.zms`, `rocks.jpg/rocks_n.jpg`; `scatter::DrawRocks`; capsule collision per variant in `scatter::Collide` (player radius 0.34, also while swimming).
+- Terrain textures 1024 from Poly Haven: `Tools/terrain/make_ground.py` (colour-matched to the old 512 set).
+- Breathing sounds removed (gameaudio.inl, audio index, make_sounds.py).
+- Harness mode `dusk`: moon shot, rock close-up + collision check, first person DOF.
+- Post filter looks (`Settings::look`, `sharpen`, `grain`; `kLook` table in RenderScene): X-PostProcessing-Library ports (SharpenV3, GlitchRGBSplit, BleachBypass, LensFilter, WhiteBalance) and CorgiFX CanvasFog (`assets/fx/fognoise.jpg`, needs scene depth). All off in PERFORMANCE.

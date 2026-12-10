@@ -46,7 +46,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.8.0";
+static const char* kVersion = "v0.9.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -74,7 +74,12 @@ struct Settings {
     int headBob = 1;
     int dayLen = 1;        // 0: 12 min, 1: 24 min, 2: 48 min, 3: 96 min per full day
     int startTime = 0;     // new game: 0 morning, 1 noon, 2 evening, 3 night
-    int clouds = 2;                   // 0 off, 1 low (16 steps, 1/3 res), 2 high (32 steps, 1/2 res)
+    int clouds = 2;                   // 0 off, 1 low (16 steps, 1/3 res), 2 high (32 steps, 1/2 res), 3 ultra (64 steps, 6 light steps)
+    int preset = 3;        // graphics preset: 0 performance (shader effects off), 1 low, 2 medium, 3 high, 4 ultra, 5 custom
+    int dof = 1;           // depth of field: 0 off, 1 low, 2 high
+    int look = 0;          // post-processing look: 0 natural, 1 cinematic, 2 horror, 3 open world (vivid, crisp)
+    int sharpen = 1, grain = 0;
+    int dusk = 0;          // always dusk (off: the normal day / night cycle, misty moonlit nights): the clock stays at sunset turning to night, misty, the full moon up
     float fov = 0.5f; int showFps = 0;
     int dynPerf = 1;       // adaptive performance: keeps the chosen frame rate by lowering the render scale / effects
     int anim = 1;          // run animation: 0 procedural, 1 motion capture (retargeted)
@@ -155,7 +160,7 @@ struct App {
     int pendingLoad = -1; int loadingFrames = 0; Screen afterLoad = Screen::Game;
     // loading screen: entering the world shows it for 24 s + 20 ticks (20 ticks = 1 s); tips change every 9 s + 20 ticks
     bool loading = false; float loadT = 0, loadDur = 0; int tipIdx = 0, tipStep = 1; bool fastLoad = false;
-    GLuint loadTex = 0, flareTex = 0, progBlit = 0; int loadTexW = 1, loadTexH = 1;
+    GLuint loadTex = 0, flareTex = 0, moonTex = 0, fogNoiseTex = 0, progBlit = 0; int loadTexW = 1, loadTexH = 1;
     V3 pos; float yaw = 0, speed = 0, turnRate = 0;
     AnimState animState; Pose pose;
     float camYaw = PI, camPitch = rad(14.f), camDist = 3.2f;
@@ -164,7 +169,7 @@ struct App {
     float bobPh = 0, bobAmt = 0;      // camera head bob
     float skyTime = 0;
     float footG[2] = { 0, 0 };
-    struct Env { V3 sun, moon, light, lightCol, sky, gnd, fog, zenith; float night = 0, day = 1, shadowW = 1; } env;
+    struct Env { V3 sun, moon, light, lightCol, sky, gnd, fog, zenith; float night = 0, day = 1, shadowW = 1, mood = 0, mist = 0; } env;
     float previewYaw = 0;
     double lastTime = 0, saveTimer = 0;
     float fpsAcc = 0; int fpsFrames = 0; float fpsShown = 0;
@@ -288,10 +293,11 @@ static void UpdateWeather(float dh)
     if (day > w.rolledDay && w.hours > w.rainEnd) RollRain(day);
     const bool raining = w.hours >= w.rainStart && w.hours < w.rainEnd;
     // the shower builds up and fades over ~10 game minutes
-    const float want = raining ? lerpf(0.55f, 1.f, WxRand((uint32_t)w.rolledDay, 4u)) : 0.f;
+    const float want = raining && !g.set.dusk ? lerpf(0.55f, 1.f, WxRand((uint32_t)w.rolledDay, 4u)) : 0.f;
     w.rain += clampf(want - w.rain, -dh * 6.f, dh * 6.f);
     // clouds gather or break up over ~1.5 game hours (a clock jump in the settings snaps them)
-    const float cw = g_covOverride >= 0.f ? g_covOverride : WeatherCoverWant(w);
+    float cw = g_covOverride >= 0.f ? g_covOverride : WeatherCoverWant(w);
+    if (g.set.dusk && g_covOverride < 0.f) cw = 0.62f;   // always dusk: cloudy, but never raining
     w.cov = dh > 0.5f ? cw : w.cov + clampf(cw - w.cov, -dh * 0.7f, dh * 0.7f);
     if (w.rain > 0.05f) {
         w.wet = std::min(1.f, w.wet + dh * 4.f * w.rain);          // soaked in ~15 game minutes
@@ -337,12 +343,12 @@ static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
     X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
-    X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i) X(volMaster, f) X(volAmb, f) X(volSfx, f) X(volVoice, f)
+    X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i) X(volMaster, f) X(volAmb, f) X(volSfx, f) X(volVoice, f) X(preset, i) X(dof, i) X(dusk, i) X(look, i) X(sharpen, i) X(grain, i)
 static void SaveSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "w"); if (!f) return;
     const Settings& s = g.set;
-    std::fprintf(f, "zumiez_settings 3\n");
+    std::fprintf(f, "zumiez_settings 4\n");
 #define ZW_i(n) std::fprintf(f, #n " %d\n", s.n);
 #define ZW_f(n) std::fprintf(f, #n " %f\n", s.n);
 #define ZW(n, t) ZW_##t(n)
@@ -366,7 +372,7 @@ static void LoadSettings()
     s.fps = std::clamp(s.fps, 0, 2); s.view = std::clamp(s.view, 0, 3); s.dayLen = std::clamp(s.dayLen, 0, 3); s.startTime = std::clamp(s.startTime, 0, 3);
     s.anim = std::clamp(s.anim, 0, 1); s.grassQ = std::clamp(s.grassQ, 0, 4); s.grassDist = std::clamp(s.grassDist, 0, 3); s.rays = std::clamp(s.rays, 0, 2);
     if (ver < 3 && s.clouds == 1) s.clouds = 2;   // 0.3.0 had an on/off toggle; "on" becomes HIGH volumetric
-    s.clouds = std::clamp(s.clouds, 0, 2);
+    s.clouds = std::clamp(s.clouds, 0, 3); s.preset = std::clamp(s.preset, 0, 5); s.dof = std::clamp(s.dof, 0, 2); s.dusk = std::clamp(s.dusk, 0, 1); s.look = std::clamp(s.look, 0, 3); s.sharpen = std::clamp(s.sharpen, 0, 1); s.grain = std::clamp(s.grain, 0, 1);
     g.set = s;
 }
 static void ResetSurvival()
@@ -570,7 +576,7 @@ static void DestroySceneTargets()
 {
     if (g.sceneFbo) glDeleteFramebuffers(1, &g.sceneFbo);
     if (g.sceneTex) glDeleteTextures(1, &g.sceneTex);
-    if (g.sceneDepth) glDeleteRenderbuffers(1, &g.sceneDepth);
+    if (g.sceneDepth) glDeleteTextures(1, &g.sceneDepth);
     if (g.msFbo) glDeleteFramebuffers(1, &g.msFbo);
     if (g.msColor) glDeleteRenderbuffers(1, &g.msColor);
     if (g.msDepth) glDeleteRenderbuffers(1, &g.msDepth);
@@ -599,6 +605,8 @@ static void SetCloudUniforms(GLuint p, const V3& eye)
     glUniform1f(glGetUniformLocation(p, "uTime"), (float)std::fmod(g.skyTime, 20000.0));
     glUniform1f(glGetUniformLocation(p, "uCoverage"), CloudCoverage());
     glUniform1f(glGetUniformLocation(p, "uDark"), CloudDark());
+    glUniform3f(glGetUniformLocation(p, "uMoonDir"), e.moon.x, e.moon.y, e.moon.z);
+    glUniform1f(glGetUniformLocation(p, "uMoonClear"), e.mood);
 }
 // Cloud shadows: a 256 x 256 map (16 km square around the camera) of how much sunlight gets through the clouds.
 // Each texel is one sun ray through the point (x, 1000 m, z); the shaders project a ground point along the sun to
@@ -677,12 +685,16 @@ static void EnsureSceneTargets()
     glGenFramebuffers(1, &g.sceneFbo);
     glBindFramebuffer(GL_FRAMEBUFFER, g.sceneFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.sceneTex, 0);
-    if (!samples) {
-        glGenRenderbuffers(1, &g.sceneDepth);
-        glBindRenderbuffer(GL_RENDERBUFFER, g.sceneDepth);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g.sceneDepth);
-    } else {
+    // scene depth is a texture so the post pass can read it (depth of field); with MSAA it is resolved into it
+    glGenTextures(1, &g.sceneDepth);
+    glBindTexture(GL_TEXTURE_2D, g.sceneDepth);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.sceneDepth, 0);
+    if (samples) {
         glGenFramebuffers(1, &g.msFbo);
         glBindFramebuffer(GL_FRAMEBUFFER, g.msFbo);
         glGenRenderbuffers(1, &g.msColor);
@@ -996,6 +1008,8 @@ static bool InitGL()
         if (!(g.loadTex = LoadTextureAsset("ui/loading.jpg", &g.loadTexW, &g.loadTexH))) ZERR("loading.jpg: load failed");
         else { glBindTexture(GL_TEXTURE_2D, g.loadTex);
                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
+        if (!(g.moonTex = LoadTextureAsset("sky/moon.jpg"))) ZERR("moon.jpg: load failed");
+        if (!(g.fogNoiseTex = LoadTextureAsset("fx/fognoise.jpg"))) ZERR("fognoise.jpg: load failed");
         if (!(g.flareTex = LoadTextureAsset("ui/flare.png"))) ZERR("flare.png: load failed");
         else { glBindTexture(GL_TEXTURE_2D, g.flareTex); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
     }
@@ -1118,7 +1132,31 @@ static void ComputeEnv(float tod)
         e.fog = mixc(e.fog, grey * 1.2f, r * 0.85f);
         e.zenith = mixc(e.zenith, grey * 0.8f, r * 0.85f);
     }
+    // misty moonlit night (Docs reference photo 17969098787445986522453985699025.jpg): after sunset the scene slides
+    // into a cold, almost colourless grey-green haze lit by the moon. Not a fixed colour: it follows the light that is
+    // actually there - the afterglow of the set sun first, then the moon, brighter the higher it climbs; with the moon
+    // down the night stays dark blue
+    if (g.set.dusk) e.moon = norm(V3(0.62f, 0.55f, 0.40f));   // always dusk: the full moon stands ~33 deg up in the east
+    const float moonUp = smooth01((e.moon.y + 0.02f) / 0.20f), moonHigh = smooth01(e.moon.y / 0.6f);
+    e.mood = g.set.dusk ? 1.f : smooth01((0.05f - el) / 0.17f) * moonUp;
+    if (e.mood > 0.f) {
+        const float glow = g.set.dusk ? 0.35f : std::exp(-((el + 0.04f) * (el + 0.04f)) / (0.07f * 0.07f));   // afterglow
+        const float b = 0.6f + 0.4f * moonHigh;
+        const V3 lc = mixc(V3(0.36f, 0.42f, 0.45f), V3(0.42f, 0.46f, 0.47f), glow) * b;
+        const V3 sky = mixc(V3(0.10f, 0.115f, 0.12f), V3(0.13f, 0.135f, 0.13f), glow) * b;
+        const V3 fog = mixc(V3(0.095f, 0.11f, 0.112f), V3(0.12f, 0.125f, 0.12f), glow) * b;
+        const float m = e.mood;
+        if (el <= -0.02f || g.set.dusk) { e.light = e.moon; e.lightCol = mixc(e.lightCol, lc, m); e.shadowW = lerpf(e.shadowW, 0.55f * moonUp, m); }
+        e.sky = mixc(e.sky, sky, m);
+        e.gnd = mixc(e.gnd, V3(0.022f, 0.026f, 0.026f) * b, m);
+        e.fog = mixc(e.fog, fog, m);
+        e.zenith = mixc(e.zenith, V3(0.07f, 0.08f, 0.085f) * b, m);
+        if (g.set.dusk) { e.night = 0.85f; e.day = 0.f; }
+    }
+    // ground mist (per metre): thick on moonlit nights, a light haze around sunrise
+    e.mist = 0.0062f * e.mood + 0.0016f * std::exp(-((el - 0.06f) * (el - 0.06f)) / (0.1f * 0.1f)) * (1.f - e.mood);
 }
+static const float kDuskTod = 18.45f;   // the sun ~3 deg below the horizon
 
 // colour of the sea water itself (linear), lit by the sun / sky from above, darker the deeper the camera is
 static V3 UnderwaterCol(float camY)
@@ -1128,6 +1166,9 @@ static V3 UnderwaterCol(float camY)
     const float k = std::exp(std::min(0.f, camY) * 0.045f);
     return V3(0.006f * lit.x, 0.035f * lit.y, 0.045f * lit.z) * k;
 }
+static bool PerfMode() { return g.set.preset == 0; }   // graphics preset PERFORMANCE: shader effects off
+// ground fog (per metre): thick misty dusk, a light morning haze otherwise
+static float MistDensity() { return g.env.mist; }
 static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool studio)
 {
     const App::Env& e = g.env;
@@ -1146,6 +1187,9 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
         glUniform1f(glGetUniformLocation(p, "uFogDen"), 1.9f / ViewDistance());
         glUniform3f(glGetUniformLocation(p, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
     }
+    glUniform1f(glGetUniformLocation(p, "uMist"), studio ? 0.f : MistDensity());
+    glUniform1f(glGetUniformLocation(p, "uMistY"), terrain::kSeaLevel + std::max(0.f, terrain::groundAt(v.eye.x, v.eye.z)) * 0.6f);
+    glUniform1f(glGetUniformLocation(p, "uMistGlow"), 1.f);
     glUniform3f(glGetUniformLocation(p, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
     {
         const bool under = v.world && !studio && v.eye.y < terrain::kSeaLevel;
@@ -1368,8 +1412,8 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniformMatrix4fv(glGetUniformLocation(g.progCloud, "uInvVP"), 1, GL_FALSE, inv.m);
         SetCloudUniforms(g.progCloud, v.eye);
         const int pl = g.set.dynPerf ? g.perf.level : 0;
-        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), (g.set.clouds >= 2 ? 32 : 16) >> (pl >= 2 ? 1 : 0));
-        glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 2 && pl < 1 ? 4 : pl >= 3 ? 2 : 3);
+        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), (g.set.clouds >= 3 ? 64 : g.set.clouds >= 2 ? 32 : 16) >> (pl >= 2 ? 1 : 0));
+        glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 3 && pl < 1 ? 6 : g.set.clouds >= 2 && pl < 1 ? 4 : pl >= 3 ? 2 : 3);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progCloud, "uNoise"), 5);
         glBindVertexArray(g.emptyVao);
@@ -1406,6 +1450,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniform1f(glGetUniformLocation(g.progTerrain, "uPuddle"), g.wx.puddle);
             glUniform1f(glGetUniformLocation(g.progTerrain, "uRain"), g.wx.rain);
             glUniform1f(glGetUniformLocation(g.progTerrain, "uSwash"), gaud::Swash());
+            glUniform1f(glGetUniformLocation(g.progTerrain, "uLite"), PerfMode() ? 1.f : 0.f);
             glUniform1f(glGetUniformLocation(g.progTerrain, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
         }
         glBindVertexArray(g.terrainVao);
@@ -1455,6 +1500,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUseProgram(g.progTree);
         SetLightUniforms(g.progTree, v, lightVP, false);
         scatter::DrawTrees(v.eye, v.vp, (float)std::fmod(g.skyTime, 10000.0), 0.55f + 0.3f * g.wx.cov + 0.9f * g.wx.rain);
+        scatter::DrawRocks(v.eye, v.vp);
         glEnable(GL_CULL_FACE);
     }
 
@@ -1491,6 +1537,13 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform1f(glGetUniformLocation(g.progSky, "uClouds"), cloudsOn ? 1.f : 0.f);
         glUniform1f(glGetUniformLocation(g.progSky, "uDark"), CloudDark());
         glUniform1f(glGetUniformLocation(g.progSky, "uStarRot"), g.tod / 24.f * 2.f * PI);
+        glUniform1f(glGetUniformLocation(g.progSky, "uMoonOn"), g.moonTex ? 1.f : 0.f);
+        glUniform1f(glGetUniformLocation(g.progSky, "uMoonR"), rad(1.5f));
+        glUniform1f(glGetUniformLocation(g.progSky, "uMist"), MistDensity());
+        glUniform1f(glGetUniformLocation(g.progSky, "uMistGlow"), 1.f);
+        glUniform3f(glGetUniformLocation(g.progSky, "uLightCol"), e.lightCol.x, e.lightCol.y, e.lightCol.z);
+        glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_2D, g.moonTex);
+        glUniform1i(glGetUniformLocation(g.progSky, "uMoonTex"), 13);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progSky, "uNoise"), 5);
         glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, cloudsOn ? g.cloudTex : 0);
@@ -1552,7 +1605,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     if (g.sceneSamples) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g.msFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.sceneFbo);
-        glBlitFramebuffer(0, 0, g.sceneW, g.sceneH, 0, 0, g.sceneW, g.sceneH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBlitFramebuffer(0, 0, g.sceneW, g.sceneH, 0, 0, g.sceneW, g.sceneH, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
     }
 
     // ---- post to the screen
@@ -1574,15 +1627,52 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     glUniform1i(glGetUniformLocation(g.progPost, "uFlareTex"), 1);
     glActiveTexture(GL_TEXTURE0);
     glUniform2f(glGetUniformLocation(g.progPost, "uTexel"), 1.f / g.sceneW, 1.f / g.sceneH);
-    glUniform1i(glGetUniformLocation(g.progPost, "uFxaa"), g.set.aa == 1 ? 1 : 0);
+    glUniform1i(glGetUniformLocation(g.progPost, "uFxaa"), g.set.aa == 1 && !PerfMode() ? 1 : 0);
     glUniform1f(glGetUniformLocation(g.progPost, "uBright"), g.set.bright);
     glUniform1f(glGetUniformLocation(g.progPost, "uContrast"), g.set.contrast);
     glUniform1f(glGetUniformLocation(g.progPost, "uSat"), g.set.sat);
     glUniform1f(glGetUniformLocation(g.progPost, "uVignette"), studio ? 0.6f : 0.35f);
     {
+        // depth of field: focus on the character (third person) or autofocus on the screen centre (first person)
+        const bool on = v.world && !studio && g.set.dof > 0 && !PerfMode();
+        const float px = (g.set.dof == 2 ? 3.6f : 2.2f) * g.sceneH / 1080.f;
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g.sceneDepth);
+        glUniform1i(glGetUniformLocation(g.progPost, "uDepth"), 2);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1f(glGetUniformLocation(g.progPost, "uDof"), on ? px : 0.f);
+        glUniform1f(glGetUniformLocation(g.progPost, "uFocus"), g.fpp ? -1.f : g.camDist + 0.6f);
+        glUniform2f(glGetUniformLocation(g.progPost, "uNF"), g.fpp ? 0.05f : 0.08f, v.farZ);
+        // filter looks (effects from X-PostProcessing-Library and CorgiFX, see shaders.h)
+        struct Look { float bleach, lr, lg, lb, la, temp, tint, split, grain, fog, sharpen, vig; };
+        static const Look kLook[4] = {
+            { 0.00f, 0, 0, 0, 0.00f,  0.00f, 0.00f, 0.0f, 0.030f, 0.30f, 0.18f, 0.35f },   // natural
+            { 0.18f, 1.0f, 0.86f, 0.62f, 0.22f, 0.12f, 0.02f, 0.0f, 0.035f, 0.30f, 0.15f, 0.55f },   // cinematic: warm, filmic
+            { 0.50f, 0.60f, 0.80f, 0.62f, 0.35f, -0.10f, 0.10f, 0.45f, 0.070f, 0.65f, 0.10f, 0.85f },   // horror: cold, sickly, harsh
+            { 0.00f, 0, 0, 0, 0.00f,  0.05f, 0.00f, 0.0f, 0.020f, 0.12f, 0.30f, 0.25f } }; // open world: crisp, clear
+        const bool fx = v.world && !studio && !PerfMode() && v.eye.y >= terrain::kSeaLevel;
+        const Look& L = kLook[std::clamp(g.set.look, 0, 3)];
+        glUniform1f(glGetUniformLocation(g.progPost, "uBleach"), fx ? L.bleach : 0.f);
+        glUniform4f(glGetUniformLocation(g.progPost, "uLens"), L.lr, L.lg, L.lb, fx ? L.la : 0.f);
+        glUniform2f(glGetUniformLocation(g.progPost, "uWB"), fx ? L.temp : 0.f, fx ? L.tint : 0.f);
+        glUniform1f(glGetUniformLocation(g.progPost, "uSplit"), fx ? L.split : 0.f);
+        glUniform1f(glGetUniformLocation(g.progPost, "uGrain"), fx && (g.set.grain || g.set.look == 2) ? L.grain : 0.f);
+        glUniform1f(glGetUniformLocation(g.progPost, "uSharpen"), fx && g.set.sharpen ? L.sharpen : 0.f);
+        glUniform1f(glGetUniformLocation(g.progPost, "uCanvasFog"), fx ? L.fog * (0.25f + 0.75f * g.env.mood) * (1.f - 0.6f * g.env.day) : 0.f);
+        {   // the fog colour as it reaches the screen (scene shaders end with ACES + gamma)
+            auto disp = [](float x) { x *= 0.85f * 1.1f; x = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f); return std::pow(clampf(x, 0.f, 1.f), 1.f / 2.2f); };
+            glUniform3f(glGetUniformLocation(g.progPost, "uCanvasCol"), disp(g.env.fog.x), disp(g.env.fog.y), disp(g.env.fog.z));
+        }
+        glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, g.fogNoiseTex);
+        glUniform1i(glGetUniformLocation(g.progPost, "uFogNoise"), 3);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1f(glGetUniformLocation(g.progPost, "uVignette"), studio ? 0.6f : fx ? L.vig : 0.35f);
+        glUniform1f(glGetUniformLocation(g.progPost, "uGrade"), v.world && !studio ? g.env.mood : 0.f);
+    }
+    {
         // sun rays: project the sun, fade at the screen edges, behind the camera and at night; strongest at dusk / dawn
         float amt = 0, su = 0.5f, sv = 0.5f, flare = 0;
         const V3 sun = g.env.sun;
+        const bool moonRays = g.env.mood > 0.5f && g.env.sun.y < -0.02f;   // always dusk: soft rays from the full moon through the mist
         const bool under = v.world && !studio && v.eye.y < terrain::kSeaLevel;
         {
             // under water: refracted sun (Snell, n = 1.33) for the light shafts, which replace the air sun rays
@@ -1598,8 +1688,9 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniform1f(glGetUniformLocation(g.progPost, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
             glUniform3f(glGetUniformLocation(g.progPost, "uShaftCol"), sc.x, sc.y, sc.z);
         }
-        if (!under && v.world && !studio && g.set.rays > 0 && sun.y > -0.06f) {
-            const V3 p = v.eye + sun * 1000.f;
+        const V3 src = moonRays ? g.env.moon : sun;
+        if (!under && v.world && !studio && g.set.rays > 0 && !PerfMode() && src.y > -0.06f) {
+            const V3 p = v.eye + src * 1000.f;
             const M4& m = v.vp;
             const float cx = m(0, 0) * p.x + m(0, 1) * p.y + m(0, 2) * p.z + m(0, 3);
             const float cy = m(1, 0) * p.x + m(1, 1) * p.y + m(1, 2) * p.z + m(1, 3);
@@ -1611,13 +1702,14 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
                 const float up = smooth01((sun.y + 0.06f) / 0.10f);
                 const float dusk = std::exp(-(sun.y * sun.y) / (0.22f * 0.22f));
                 amt = edge * up * (0.45f + 0.75f * dusk) * (g.set.rays == 1 ? 0.6f : 1.f);
+                if (moonRays) amt = edge * 0.55f * (g.set.rays == 1 ? 0.6f : 1.f);
                 // lens flare only while the sun itself is on screen, fading out in rain / overcast
                 const float on = 1.f - smooth01((ex - 0.47f) / 0.08f);
-                flare = on * up * (1.f - smooth01(g.wx.rain)) * (1.f - 0.8f * Overcast()) * (0.7f + 0.3f * (1.f - dusk));
+                flare = moonRays ? 0.f : on * up * (1.f - smooth01(g.wx.rain)) * (1.f - 0.8f * Overcast()) * (0.7f + 0.3f * (1.f - dusk));
             }
         }
         const float el = clampf(sun.y, 0.f, 1.f);
-        const V3 rc = mixc(V3(1.0f, 0.62f, 0.32f), V3(1.0f, 0.93f, 0.80f), smooth01(el / 0.45f));
+        const V3 rc = moonRays ? V3(0.62f, 0.70f, 0.72f) : mixc(V3(1.0f, 0.62f, 0.32f), V3(1.0f, 0.93f, 0.80f), smooth01(el / 0.45f));
         glUniform2f(glGetUniformLocation(g.progPost, "uSunUV"), su, sv);
         glUniform1f(glGetUniformLocation(g.progPost, "uRays"), amt);
         glUniform1f(glGetUniformLocation(g.progPost, "uFlare"), flare);
@@ -1900,6 +1992,7 @@ static void UpdateGame(float dt)
     const float dh = dt * 24.f / (DayMinutes() * 60.f);
     g.tod += dh;
     g.tod = std::fmod(g.tod, 24.f);
+    if (g.set.dusk) g.tod = kDuskTod;
     UpdateWeather(dh);
     g.skyTime += dt;
     ComputeEnv(g.tod);
@@ -1987,7 +2080,7 @@ static void UpdateGame(float dt)
     }
     // the speed we really make on the slope feeds back so the animation matches (no running in place up a cliff)
     g.speed = std::min(g.speed, moveSpd + 0.25f);
-    if (!g.swim) scatter::Collide(g.pos, 0.28f);   // tree trunks and boulders
+    scatter::Collide(g.pos, 0.34f);   // the character's body (capsule) against trunks, stumps, logs and rocks
     if (g.fall.on) { g.speed = 0; g.pos = g.fall.c - V3(0, kHipY, 0); }
     g.pos.y = terrain::groundAt(g.pos.x, g.pos.z);
     {   // swim when the water is chest deep (hysteresis so it does not flicker at the drop-off)
@@ -2310,6 +2403,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
 {
     std::vector<Row> r;
     if (tab == 0) {
+        r.push_back({ "GRAPHICS PRESET", R_DROP, &s.preset, nullptr, { "PERFORMANCE (NO EFFECTS)", "LOW", "MEDIUM", "HIGH", "ULTRA", "CUSTOM" } });
         r.push_back({ "RESOLUTION SCALE", R_CHOICE, &s.resScale, nullptr, { "50%", "75%", "100%" } });
         r.push_back({ "LEVEL OF DETAIL", R_CHOICE, &s.lod, nullptr, { "LOW", "HIGH", "ULTRA" } });
         r.push_back({ "SHADOWS", R_CHOICE, &s.shadows, nullptr, { "OFF", "LOW", "HIGH", "ULTRA" } });
@@ -2321,7 +2415,11 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "GRASS QUALITY", R_CHOICE, &s.grassQ, nullptr, { "OFF", "LOW", "MEDIUM", "HIGH", "ULTRA" } });
         r.push_back({ "GRASS DISTANCE", R_CHOICE, &s.grassDist, nullptr, { "30 M", "60 M", "100 M", "150 M" } });
         r.push_back({ "SUN RAYS", R_CHOICE, &s.rays, nullptr, { "OFF", "LOW", "HIGH" } });
-        r.push_back({ "VOLUMETRIC CLOUDS", R_CHOICE, &s.clouds, nullptr, { "OFF", "LOW", "HIGH" } });
+        r.push_back({ "VOLUMETRIC CLOUDS", R_CHOICE, &s.clouds, nullptr, { "OFF", "LOW", "HIGH", "ULTRA" } });
+        r.push_back({ "DEPTH OF FIELD", R_CHOICE, &s.dof, nullptr, { "OFF", "LOW", "HIGH" } });
+        r.push_back({ "FILTER LOOK", R_DROP, &s.look, nullptr, { "NATURAL", "CINEMATIC", "HORROR", "OPEN WORLD" } });
+        r.push_back({ "SHARPEN", R_TOGGLE, &s.sharpen, nullptr, {} });
+        r.push_back({ "FILM GRAIN", R_TOGGLE, &s.grain, nullptr, {} });
         r.push_back({ "BRIGHTNESS", R_SLIDER, nullptr, &s.bright, {} });
         r.push_back({ "CONTRAST", R_SLIDER, nullptr, &s.contrast, {} });
         r.push_back({ "SATURATION", R_SLIDER, nullptr, &s.sat, {} });
@@ -2341,6 +2439,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "HEAD BOB", R_TOGGLE, &s.headBob, nullptr, {} });
         r.push_back({ "FIELD OF VIEW", R_SLIDER, nullptr, &s.fov, {} });
         r.push_back({ "SHOW FPS", R_TOGGLE, &s.showFps, nullptr, {} });
+        r.push_back({ "ALWAYS DUSK (MISTY MOON)", R_TOGGLE, &s.dusk, nullptr, {} });
         r.push_back({ "DAY LENGTH", R_CHOICE, &s.dayLen, nullptr, { "12 MIN", "24 MIN", "48 MIN", "96 MIN" } });
         r.push_back({ "NEW GAME STARTS AT", R_CHOICE, &s.startTime, nullptr, { "MORNING", "NOON", "EVENING", "NIGHT" } });
         r.push_back({ "RUN ANIMATION", R_CHOICE, &s.anim, nullptr, { "PROCEDURAL", "MOCAP" } });
@@ -2348,6 +2447,21 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
     return r;
 }
 
+// graphics presets. PERFORMANCE turns the shader effects off (no shadows, clouds, sun / moon rays, depth of field,
+// anti-aliasing or extra far terrain detail); LOW .. ULTRA have them on in growing quality.
+static void ApplyPreset(Settings& s, int p)
+{
+    struct P { int res, lod, sh, aa, view, grass, gd, rays, clouds, dof; };
+    static const P k[5] = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0 },   // performance
+                            { 1, 0, 1, 1, 0, 1, 0, 1, 1, 0 },   // low
+                            { 2, 1, 1, 1, 1, 2, 1, 1, 2, 1 },   // medium
+                            { 2, 2, 2, 1, 1, 3, 1, 2, 2, 1 },   // high
+                            { 2, 2, 3, 3, 2, 4, 2, 2, 3, 2 } }; // ultra
+    if (p < 0 || p > 4) return;
+    const P& q = k[p];
+    s.resScale = q.res; s.lod = q.lod; s.shadows = q.sh; s.aa = q.aa; s.view = q.view; s.grassQ = q.grass; s.grassDist = q.gd;
+    s.rays = q.rays; s.clouds = q.clouds; s.dof = q.dof;
+}
 static void ApplySettings(const Settings& old)
 {
     if (old.shadows != g.set.shadows) CreateShadowMap();
@@ -2464,6 +2578,19 @@ static void DrawSettings(App& a)
                 u.Text(r.x + 24 * S, r.y + r.h * 0.5f - 19 * S, 30 * S, row.opts[k], sel ? kAccent : kWhite);
             }
         }
+    }
+    // graphics preset: picking one sets the quality rows; changing a row by hand makes it CUSTOM
+    {
+        static int lastPreset = -1; static Settings lastEdit;
+        Settings& e = a.edit;
+        if (lastPreset >= 0 && e.preset != lastPreset && e.preset <= 4) ApplyPreset(e, e.preset);
+        else if (lastPreset >= 0 && e.preset == lastPreset && e.preset <= 4) {
+            const bool hand = e.resScale != lastEdit.resScale || e.lod != lastEdit.lod || e.shadows != lastEdit.shadows || e.aa != lastEdit.aa ||
+                              e.view != lastEdit.view || e.grassQ != lastEdit.grassQ || e.grassDist != lastEdit.grassDist || e.rays != lastEdit.rays ||
+                              e.clouds != lastEdit.clouds || e.dof != lastEdit.dof;
+            if (hand) e.preset = 5;
+        }
+        lastPreset = e.preset; lastEdit = e;
     }
     // bottom buttons
     const float by = u.H - 130 * S, bh = 84 * S, bw = 380 * S;

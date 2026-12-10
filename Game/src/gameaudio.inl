@@ -284,27 +284,9 @@ static void Update(float dt, const V3& eye, float camYaw)
     if (!g.dive && wasDive && g.swim && g.breath < 0.7f) Voice("gasp", 0, 0.85f);
     if (drowning && (drownT -= dt) <= 0) { Voice("drown", 0, 0.8f); drownT = 3.5f; }
     wasSwim = g.swim; wasDive = g.dive;
-    // ---- breathing: running, out of breath, catching the breath again
-    int bk = 0;
-    if (!g.dead && !g.dive && !paused) {
-        if (as.exhausted) bk = 2;
-        else if (as.speed > 2.4f || (g.swim && as.swimSpd > 1.3f)) bk = 1;
-    }
-    if (bk != breathKind) {
-        if (hBreath) audio::Stop(hBreath, 0.6f);
-        hBreath = 0;
-        if (bk) {
-            char b[48]; std::snprintf(b, sizeof b, "v%c_breath_%s", Female() ? 'f' : 'm', bk == 2 ? "exhaust" : "run");
-            const int c = Clip(b);
-            if (c >= 0) hBreath = audio::Play(c, audio::B_VOICE, 0.f, 0.f, 1.f, true, Rnd() * 2.f);
-        }
-        if (breathKind == 2 && bk == 0 && !g.dead) recoverT = 0.3f;
-        breathKind = bk;
-    }
-    if (hBreath) audio::Set(hBreath, (breathKind == 2 ? 0.7f : 0.45f) * (g.fpp ? 1.f : 0.75f), 0.f);
-    if (recoverT > 0 && (recoverT -= dt) <= 0) Voice("breath_recover", 0, 0.6f);
-    if (wasExh && !as.exhausted && !g.dead && !g.dive) recoverT = std::max(recoverT, 0.2f);
-    wasExh = as.exhausted;
+    // no running / exhausted / recovering breath sounds (removed in 0.9.0 by request); stop any old loop
+    if (hBreath) { audio::Stop(hBreath, 0.3f); hBreath = 0; breathKind = 0; }
+    (void)recoverT; (void)wasExh;
     // ---- eating, drinking
     if (ev.eat) OneShot(ClipV("eat", 2), audio::B_SFX, 0.7f);
     if (ev.drink) OneShot(ClipV("drink", 2), audio::B_SFX, 0.7f);

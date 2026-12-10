@@ -46,6 +46,7 @@ void main() { if ((uFlags & 1) != 0 && texture(uTex, vUV).a < 0.5) discard; }
 #define ZLIGHT_COMMON R"(
 uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyCol; uniform vec3 uGndCol;
 uniform vec3 uCamPos; uniform vec3 uFogCol; uniform float uFogDen;
+uniform float uMist; uniform float uMistY; uniform float uMistGlow;   // ground fog (density / m, base height, glow toward the moon)
 uniform float uUnder; uniform vec3 uUnderCol;   // camera under the sea: water fog instead of air haze
 uniform highp sampler2DShadow uShadow; uniform float uShadowW; uniform float uShadowOn; uniform float uShadowTexel; uniform int uShadowTaps;
 float shadowAt(vec4 lp, float nl) {
@@ -86,6 +87,15 @@ vec3 finish(vec3 col, vec3 wpos) {
     // air under a cloud shadow scatters less sunlight: the haze is a little darker there too
     float cs = mix(1.0, cloudSh(mix(uCamPos, wpos, 0.5)), 0.5);
     col = mix(col, uFogCol * mix(0.8, 1.0, cs), clamp(f, 0.0, 1.0));
+    if (uMist > 0.0) {   // ground fog: thick in the valleys, thinner up high, lit toward the moon (the glow in the mist)
+        float hm = 0.5 * (uCamPos.y + wpos.y) - uMistY;
+        float md = uMist * exp(-max(hm, 0.0) / 75.0);
+        float mf = 1.0 - exp(-d * md);
+        vec3 V = (wpos - uCamPos) / max(d, 0.001);
+        float gl = pow(max(dot(V, normalize(uSunDir)), 0.0), 6.0);
+        vec3 mc = uFogCol + uSunCol * uMistGlow * (0.05 + 0.45 * gl);
+        col = mix(col, mc, mf);
+    }
     return pow(aces(col * 0.85), vec3(1.0 / 2.2));
 }
 )"
@@ -312,7 +322,7 @@ static const char* kTerrainFS = "#version 300 es\nprecision highp float;\n" ZLIG
 // Photo textures up close (grass / meadow / DayZ mud / rock, triplanar on cliffs), procedural colour far away,
 // wet ground and mud puddles after rain (same puddle noise as the CPU, so the steam rises from the puddles).
 uniform sampler2D uTexGrass; uniform sampler2D uTexMeadow; uniform sampler2D uTexDirt; uniform sampler2D uTexRock;
-uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime; uniform float uSwash;
+uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime; uniform float uSwash; uniform float uLite;
 in vec3 vWPos; in vec3 vN; in vec4 vLPos;
 out vec4 oCol;
 // integer lattice hash (same as terrain::hash2 on the CPU): no diagonal row patterns, unlike fract-sin style hashes
@@ -363,7 +373,7 @@ void main() {
     }
     // ---- middle / far distance: the same photos at large scales (meadow patches, rock faces and strata on the
     // mountains), so distant slopes keep detail instead of flat colour; plus fine shading of gullies and ribs
-    if (nearT < 1.0) {
+    if (nearT < 1.0 && uLite < 0.5) {   // performance mode: no extra far detail layers
         float farW = (1.0 - nearT) * (1.0 - smoothstep(2500.0, 4200.0, dist));
         float gl = dot(tex2(uTexMeadow, p, 28.0), vec3(0.333)) / 0.06;
         float gl2 = dot(tex2(uTexGrass, p, 95.0), vec3(0.333)) / 0.05;
@@ -576,7 +586,7 @@ precision highp sampler3D;
 uniform mat4 uInvVP; uniform vec3 uCamPos; uniform vec3 uLightDir; uniform vec3 uLightCol;
 uniform vec3 uZenith; uniform vec3 uFogCol; uniform float uNight; uniform float uTime;
 uniform int uSteps; uniform int uLightSteps; uniform float uCoverage; uniform float uDark;
-uniform sampler3D uNoise;
+uniform sampler3D uNoise; uniform vec3 uMoonDir; uniform float uMoonClear;
 in vec2 vNdc; out vec4 oCol;
 const float R = 6371000.0;
 float remap(float v, float l0, float h0, float l1, float h1) { return l1 + (v - l0) * (h1 - l1) / (h0 - l0); }
@@ -627,7 +637,7 @@ void march(vec3 ro, vec3 d, vec4 L, float cov, int steps, float jit, float ph, i
     vec3 Ld = normalize(uLightDir);
     const float sigma = 0.032;
     float fade = exp(-max(t0 - 3000.0, 0.0) / 30000.0);       // aerial perspective
-    for (int i = 0; i < 48; ++i) {
+    for (int i = 0; i < 96; ++i) {
         if (i >= steps || T < 0.02) break;
         vec3 p = ro + d * t;
         float den = density(p, L, cov, true);
@@ -691,6 +701,9 @@ void main() {
     // melt into the horizon haze
     float hz = smoothstep(dip - 0.004, dip + 0.05, d.y);
     acc *= hz; T = mix(1.0, T, hz);
+    // the clouds part around the moon (it is never covered): only thin wisps cross it
+    float clr = uMoonClear * smoothstep(0.985, 0.9965, dot(d, normalize(uMoonDir)));
+    acc *= 1.0 - clr * 0.8; T = mix(T, 1.0, clr * 0.8);
     oCol = vec4(sqrt(acc * 0.25), T);   // sqrt encode: no banding in dim night clouds
 }
 )";
@@ -701,6 +714,7 @@ precision highp sampler3D;
 uniform mat4 uInvVP; uniform vec3 uSunDir; uniform vec3 uMoonDir; uniform vec3 uFogCol; uniform vec3 uZenith; uniform vec3 uSunCol;
 uniform float uNight; uniform float uDay; uniform float uTime; uniform float uClouds; uniform vec3 uCamPos;
 uniform float uStarRot; uniform sampler2D uCloudTex; uniform sampler3D uNoise;
+uniform sampler2D uMoonTex; uniform float uMoonR; uniform float uMoonOn; uniform float uMist; uniform float uMistGlow; uniform vec3 uLightCol;
 in vec2 vNdc; out vec4 oCol;
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 float h31(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
@@ -798,21 +812,43 @@ void main() {
         night = (st * ext + mw) * vis;
         vec3 M = normalize(uMoonDir);
         float m = dot(d, M);
-        float disc = smoothstep(0.99955, 0.9997, m);
-        if (disc > 0.0) {   // lunar maria
-            vec3 tq = normalize(cross(M, vec3(0.0, 1.0, 0.0)));
-            vec3 bq = cross(tq, M);
-            vec2 uv = vec2(dot(d - M, tq), dot(d - M, bq)) * 40.0;
-            float mar = texture(uNoise, vec3(uv * 0.9, 0.5)).r;
-            disc *= 0.75 + 0.35 * smoothstep(0.7, 0.3, mar);
+        if (uMoonOn < 0.5) {
+            float disc = smoothstep(0.99955, 0.9997, m);
+            if (disc > 0.0) {   // lunar maria
+                vec3 tq = normalize(cross(M, vec3(0.0, 1.0, 0.0)));
+                vec3 bq = cross(tq, M);
+                vec2 uv = vec2(dot(d - M, tq), dot(d - M, bq)) * 40.0;
+                float mar = texture(uNoise, vec3(uv * 0.9, 0.5)).r;
+                disc *= 0.75 + 0.35 * smoothstep(0.7, 0.3, mar);
+            }
+            night += vec3(0.9, 0.92, 1.0) * disc * 2.5 * uNight + vec3(0.12, 0.14, 0.2) * pow(max(m, 0.0), 40.0) * uNight;
         }
-        night += vec3(0.9, 0.92, 1.0) * disc * 2.5 * uNight + vec3(0.12, 0.14, 0.2) * pow(max(m, 0.0), 40.0) * uNight;
     }
     col += night + sunDisc;
     // volumetric clouds (reduced-resolution pass): sky * transmittance + in-scattered light
     if (uClouds > 0.5) {
         vec4 c = texture(uCloudTex, vNdc * 0.5 + 0.5);
         col = col * c.a + c.rgb * c.rgb * 4.0;
+    }
+    if (uMoonOn > 0.5) {   // the Moon (NASA LRO colour map), never hidden by the clouds; full, a little limb-darkened
+        vec3 M = normalize(uMoonDir);
+        vec3 tq = normalize(cross(vec3(0.0, 1.0, 0.0), M)), bq = cross(M, tq);
+        vec2 o = vec2(dot(d, tq), dot(d, bq)) / uMoonR;
+        float r2 = dot(o, o), m = dot(d, M);
+        if (r2 < 1.15 && m > 0.0) {
+            float z = sqrt(max(0.0, 1.0 - r2));
+            vec3 n = vec3(o.x, o.y, z);
+            vec2 uv = vec2(atan(n.x, n.z) / 6.28318 + 0.5, 0.5 - asin(clamp(n.y, -1.0, 1.0)) / 3.14159);
+            vec3 mt = pow(textureLod(uMoonTex, uv, 0.0).rgb, vec3(2.2));
+            float edge = 1.0 - smoothstep(1.0 - 2.5 * fw / uMoonR, 1.0, sqrt(r2));
+            col = mix(col, mt * (0.6 + 0.4 * z) * 1.7, edge);
+        }
+        col += vec3(0.85, 0.9, 0.95) * (pow(max(m, 0.0), 1200.0) * 0.12 + pow(max(m, 0.0), 160.0) * 0.12 + pow(max(m, 0.0), 12.0) * 0.05);   // halo
+    }
+    if (uMist > 0.0) {   // looking up through the ground fog: thick toward the horizon, glowing around the moon
+        float mf = 1.0 - exp(-uMist * 75.0 / max(d.y - dip + 0.035, 0.035));
+        float gl = pow(max(dot(d, normalize(uMoonDir)), 0.0), 6.0);
+        col = mix(col, uFogCol + uLightCol * uMistGlow * (0.05 + 0.45 * gl), mf * 0.92);
     }
     if (d.y < dip) col = mix(uFogCol, uFogCol * 0.8, min((dip - d.y) * 4.0, 1.0));
     oCol = vec4(pow(aces(col * 0.85), vec3(1.0 / 2.2)), 1.0);
@@ -899,7 +935,31 @@ uniform sampler2D uScene; uniform vec2 uTexel; uniform int uFxaa;
 uniform float uBright; uniform float uContrast; uniform float uSat; uniform float uVignette;
 uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol; uniform float uFlare; uniform float uBlur;
 uniform float uUnder; uniform mat4 uInvVP; uniform vec3 uCamPos; uniform vec3 uLr; uniform float uTime; uniform vec3 uShaftCol;
+uniform highp sampler2D uDepth; uniform float uDof; uniform float uFocus; uniform vec2 uNF; uniform float uGrade;
+// effects ported from X-PostProcessing-Library (MIT, (c) 2020 QianMo: SharpenV3, GlitchRGBSplit, BleachBypass,
+// LensFilter, WhiteBalance) and CorgiFX (CC0: CanvasFog noise break-up)
+uniform float uSharpen; uniform float uSplit; uniform float uBleach; uniform vec4 uLens; uniform vec2 uWB; uniform float uGrain;
+uniform sampler2D uFogNoise; uniform float uCanvasFog; uniform vec3 uCanvasCol;
 in vec2 vUV; out vec4 oCol;
+float linZ(vec2 uv) { float z = texture(uDepth, uv).r * 2.0 - 1.0; return 2.0 * uNF.x * uNF.y / (uNF.y + uNF.x - z * (uNF.y - uNF.x)); }
+// depth of field: blur radius (pixels) from the distance; sharp around the focus, soft far away and very close
+float cocAt(float z, float f) { if (z > uNF.y * 0.97) return 0.0;   // the sky (and the moon) stays sharp
+    return uDof * (smoothstep(f + 6.0, f + 160.0, z) + smoothstep(f * 0.55, f * 0.2, z)); }
+vec3 dof(vec2 uv, vec3 sharp) {
+    float f = uFocus;
+    if (f < 0.0) f = clamp(min(min(linZ(vec2(0.5)), linZ(vec2(0.47, 0.5))), linZ(vec2(0.53, 0.5))), 1.5, 80.0);   // autofocus (first person)
+    float z = linZ(uv), c = cocAt(z, f);
+    if (c < 0.35) return sharp;
+    vec3 acc = sharp; float wsum = 1.0;
+    for (int i = 0; i < 16; ++i) {
+        float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 16.0) * c;
+        vec2 o = vec2(cos(a), sin(a)) * r * uTexel;
+        float zs = linZ(uv + o), cs = cocAt(zs, f);
+        float w = clamp(min(cs, c) - r + 1.0, 0.0, 1.0);   // a sharp foreground does not smear into the background
+        acc += texture(uScene, uv + o).rgb * w; wsum += w;
+    }
+    return acc / wsum;
+}
 float ph21(vec2 p) { ivec2 i = ivec2(floor(p)); uint h = uint(i.x) * 374761393u + uint(i.y) * 668265263u;
     h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16; return float(h & 0xffffffu) / 16777215.0; }
 float pvn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -998,7 +1058,30 @@ void main() {
         vec2 w = vec2(sin(vUV.y * 38.0 + uTime * 2.1), cos(vUV.x * 31.0 + uTime * 1.7)) * 0.0018;
         c = texture(uScene, vUV + w).rgb;
         c += underShafts(vUV);
-    } else c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
+    } else {
+        c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
+        if (uDof > 0.01) c = dof(vUV, c);
+        if (uSharpen > 0.0) {   // SharpenV3: centre minus the four diagonal neighbours
+            vec3 sd = texture(uScene, vUV + vec2(-1, -1) * uTexel).rgb + texture(uScene, vUV + vec2(-1, 1) * uTexel).rgb
+                    + texture(uScene, vUV + vec2(1, -1) * uTexel).rgb + texture(uScene, vUV + vec2(1, 1) * uTexel).rgb;
+            c = max(c * (1.0 + 4.0 * uSharpen) - sd * uSharpen, 0.0);
+        }
+        if (uSplit > 0.0) {     // GlitchRGBSplit, slow and subtle: red / blue fringes toward the screen edges
+            float t = uTime * 6.0 * 0.15, a = (1.0 + sin(t)) * 0.5 * (1.0 + sin(t * 2.0) * 0.5);
+            float sa = (0.25 + 0.75 * a * a * a) * 0.05 * uSplit * length(vUV - 0.5);
+            c = vec3(texture(uScene, vUV + vec2(sa, 0.0)).r, c.g, texture(uScene, vUV - vec2(sa, 0.0)).b);
+        }
+        if (uCanvasFog > 0.0) { // CorgiFX CanvasFog: depth fog broken up by a tiling noise texture (drifting mist)
+            float z = linZ(vUV);
+            if (z < uNF.y * 0.97) {
+                float ff = smoothstep(4.0, 260.0, z) * uCanvasFog;
+                vec2 nuv = vUV * vec2(uTexel.y / uTexel.x, 1.0) * 1.6 + vec2(uTime * 0.004, uTime * 0.0015);
+                float nz = texture(uFogNoise, nuv).x * 0.6 + texture(uFogNoise, nuv * 2.7 - uTime * 0.003).x * 0.4;
+                ff = clamp(ff - (1.0 - ff) * nz, 0.0, 1.0);
+                c = mix(c, uCanvasCol, ff);
+            }
+        }
+    }
     // sun rays (god rays): radial blur of the bright, open sky toward the sun; terrain, grass and the character
     // block it (alpha 0), so light shafts stream past hills, grass blades and the body at sunrise / sunset
     if (uRays > 0.001) {
@@ -1030,11 +1113,41 @@ void main() {
         bl /= wsum;
         c = mix(c, bl * 0.42, uBlur);
     }
+    if (uGrade > 0.0) {   // moody misty dusk (Docs reference photo): almost colourless, cold grey-green, lifted blacks
+        float l = lum(c);
+        c = mix(c, vec3(l) * vec3(0.92, 1.0, 0.985), uGrade * 0.82);
+        c = c * (1.0 - 0.07 * uGrade) + vec3(0.035, 0.042, 0.042) * uGrade;
+    }
+    if (uBleach > 0.0) {   // BleachBypass (silver retention): harsh, desaturated, high contrast
+        float l = dot(c, vec3(0.222, 0.707, 0.071)), L = clamp(10.0 * (l - 0.45), 0.0, 1.0);
+        vec3 r1 = 2.0 * c * l, r2 = 1.0 - 2.0 * (1.0 - l) * (1.0 - c);
+        c = mix(c, mix(r1, r2, L), uBleach);
+    }
+    if (uLens.a > 0.0) {   // LensFilter: a coloured filter on the lens, strongest in the mid tones
+        float l = dot(c, vec3(0.222, 0.707, 0.071));
+        vec3 fc = mix(vec3(0.0), uLens.rgb, clamp(l * 2.0, 0.0, 1.0));
+        fc = mix(fc, vec3(1.0), clamp(l - 0.5, 0.0, 1.0) * 2.0);
+        c = mix(c, fc, clamp(l * uLens.a, 0.0, 1.0));
+    }
+    if (uWB.x != 0.0 || uWB.y != 0.0) {   // WhiteBalance (temperature, tint) in LMS space
+        float t1 = uWB.x * 10.0 / 6.0, t2 = uWB.y * 10.0 / 6.0;
+        float x = 0.31271 - t1 * (t1 < 0.0 ? 0.1 : 0.05), y = 2.87 * x - 3.0 * x * x - 0.27509507 + t2 * 0.05;
+        float X = x / y, Z = (1.0 - x - y) / y;
+        vec3 w2 = vec3(0.7328 * X + 0.4296 - 0.1624 * Z, -0.7036 * X + 1.6975 + 0.0061 * Z, 0.0030 * X + 0.0136 + 0.9834 * Z);
+        vec3 bal = vec3(0.949237, 1.03542, 1.08728) / w2;
+        mat3 toL = mat3(3.90405e-1, 7.08416e-2, 2.31082e-2, 5.49941e-1, 9.63172e-1, 1.28021e-1, 8.92632e-3, 1.35775e-3, 9.36245e-1);
+        mat3 fromL = mat3(2.85847, -2.10182e-1, -4.18120e-2, -1.62879, 1.15820, -1.18169e-1, -2.48910e-2, 3.24281e-4, 1.06867);
+        c = max(fromL * ((toL * c) * bal), 0.0);
+    }
     c = c * (0.6 + uBright * 0.8);
     c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
     c = mix(vec3(lum(c)), c, uSat * 2.0);
     vec2 q = vUV - 0.5;
     c *= mix(1.0, 1.0 - dot(q, q) * 0.9, uVignette);
+    if (uGrain > 0.0) {   // film grain, strongest in the shadows
+        float n = fract(sin(dot(floor(vUV / uTexel) + fract(uTime * 7.31) * 113.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+        c += n * uGrain * (0.35 + 0.65 * (1.0 - lum(c)));
+    }
     oCol = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
 )";
