@@ -1,0 +1,242 @@
+// Zumiez - GLSL ES 3.00 shaders.
+#pragma once
+
+// ---------------------------------------------------------------- skinned characters
+static const char* kSkinVS = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec4 aNrm;
+layout(location=2) in vec2 aUV;
+layout(location=3) in vec4 aBone;
+layout(location=4) in vec4 aW;
+uniform vec4 uBones[159];          // 53 bones x mat3x4 rows
+uniform mat4 uModel;
+uniform mat4 uVP;
+uniform mat4 uLightVP;
+out vec3 vWPos; out vec3 vN; out vec2 vUV; out vec4 vLPos;
+vec3 sk(vec3 p, float w, int b, out vec3 n, vec3 nn) {
+    vec4 r0 = uBones[b*3], r1 = uBones[b*3+1], r2 = uBones[b*3+2];
+    vec4 h = vec4(p, 1.0);
+    n = vec3(dot(r0.xyz, nn), dot(r1.xyz, nn), dot(r2.xyz, nn)) * w;
+    return vec3(dot(r0, h), dot(r1, h), dot(r2, h)) * w;
+}
+void main() {
+    vec3 p = vec3(0.0), n = vec3(0.0), tn;
+    vec3 nn = aNrm.xyz;
+    p += sk(aPos, aW.x, int(aBone.x), tn, nn); n += tn;
+    p += sk(aPos, aW.y, int(aBone.y), tn, nn); n += tn;
+    p += sk(aPos, aW.z, int(aBone.z), tn, nn); n += tn;
+    p += sk(aPos, aW.w, int(aBone.w), tn, nn); n += tn;
+    vec4 wp = uModel * vec4(p, 1.0);
+    vWPos = wp.xyz;
+    vN = mat3(uModel) * n;
+    vUV = aUV;
+    vLPos = uLightVP * wp;
+    gl_Position = uVP * wp;
+}
+)";
+
+static const char* kShadowFS = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uTex; uniform int uFlags;
+in vec2 vUV;
+void main() { if ((uFlags & 1) != 0 && texture(uTex, vUV).a < 0.5) discard; }
+)";
+
+// Shared lighting for characters and terrain (sun + hemisphere ambient + fog + ACES).
+#define ZLIGHT_COMMON R"(
+uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyCol; uniform vec3 uGndCol;
+uniform vec3 uCamPos; uniform vec3 uFogCol; uniform float uFogDen;
+uniform highp sampler2DShadow uShadow; uniform float uShadowOn; uniform float uShadowTexel; uniform int uShadowTaps;
+float shadowAt(vec4 lp, float nl) {
+    if (uShadowOn < 0.5) return 1.0;
+    vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
+    if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
+    float bias = 0.0008 + 0.0025 * (1.0 - clamp(nl, 0.0, 1.0));
+    c.z -= bias;
+    float s = 0.0;
+    if (uShadowTaps <= 1) return texture(uShadow, c);
+    float t = uShadowTexel;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+        s += texture(uShadow, vec3(c.xy + vec2(float(x), float(y)) * t, c.z));
+    return s / 9.0;
+}
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+vec3 finish(vec3 col, vec3 wpos) {
+    float d = length(wpos - uCamPos);
+    float f = 1.0 - exp(-d * uFogDen);
+    col = mix(col, uFogCol, clamp(f, 0.0, 1.0));
+    return pow(aces(col * 0.85), vec3(1.0 / 2.2));
+}
+)"
+
+static const char* kSkinFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+uniform sampler2D uTex; uniform sampler2D uNrm; uniform float uHasNrm; uniform int uFlags;
+in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vLPos;
+out vec4 oCol;
+void main() {
+    vec4 tex = texture(uTex, vUV);
+    if ((uFlags & 1) != 0 && tex.a < 0.42) discard;
+    vec3 N = normalize(vN);
+    if (!gl_FrontFacing) N = -N;
+    if (uHasNrm > 0.5) {
+        vec3 dp1 = dFdx(vWPos), dp2 = dFdy(vWPos); vec2 du1 = dFdx(vUV), du2 = dFdy(vUV);
+        vec3 p2 = cross(dp2, N), p1 = cross(N, dp1);
+        vec3 T = p2 * du1.x + p1 * du2.x, B = p2 * du1.y + p1 * du2.y;
+        float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+        vec3 tn = texture(uNrm, vUV).xyz * 2.0 - 1.0;
+        N = normalize(mat3(T * im, -B * im, N) * tn);
+    }
+    vec3 alb = pow(tex.rgb, vec3(2.2));
+    vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
+    float nl = dot(N, L);
+    float sh = shadowAt(vLPos, nl);
+    vec3 diff;
+    float spec, rough;
+    if ((uFlags & 2) != 0) {                 // skin: wrap light + subsurface tint
+        float w = (nl + 0.45) / 1.45;
+        diff = uSunCol * (max(w, 0.0) * sh) * vec3(1.0, 0.93, 0.88);
+        diff += uSunCol * vec3(0.24, 0.06, 0.03) * max(1.0 - abs(nl), 0.0) * 0.6 * sh;
+        rough = 0.45; spec = 0.028;
+    } else if ((uFlags & 8) != 0) {         // eyes: wet
+        diff = uSunCol * max(nl, 0.0) * sh; rough = 0.08; spec = 0.12;
+    } else if ((uFlags & 1) != 0) {         // hair: Kajiya-ish soft
+        diff = uSunCol * (max(nl * 0.7 + 0.3, 0.0) * sh); rough = 0.35; spec = 0.04;
+    } else {                                  // cloth
+        diff = uSunCol * max(nl, 0.0) * sh; rough = 0.8; spec = 0.02;
+    }
+    float sp = pow(max(dot(N, H), 0.0), 2.0 / (rough * rough * rough + 0.002));
+    float fres = spec + (1.0 - spec) * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5);
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.12;
+    vec3 col = alb * (diff + amb) + uSunCol * sp * fres * sh * (1.0 - rough) * 0.6 + amb * rim;
+    oCol = vec4(finish(col, vWPos), 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- terrain
+static const char* kTerrainVS = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+uniform mat4 uVP; uniform mat4 uLightVP;
+out vec3 vWPos; out vec3 vN; out vec4 vLPos;
+void main() { vWPos = aPos; vN = aNrm; vLPos = uLightVP * vec4(aPos, 1.0); gl_Position = uVP * vec4(aPos, 1.0); }
+)";
+
+static const char* kTerrainFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+in vec3 vWPos; in vec3 vN; in vec4 vLPos;
+out vec4 oCol;
+float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; ++i) { s += a * vn(p); p *= 2.03; a *= 0.5; } return s; }
+void main() {
+    vec3 N = normalize(vN);
+    vec2 p = vWPos.xz;
+    float n1 = fbm(p * 0.08), n2 = fbm(p * 0.9), n3 = vn(p * 7.0);
+    float slope = 1.0 - N.y;
+    float dist = length(vWPos - uCamPos);
+    vec3 grass = mix(vec3(0.060, 0.095, 0.028), vec3(0.135, 0.150, 0.055), n1);
+    grass = mix(grass, vec3(0.15, 0.125, 0.065), smoothstep(0.5, 0.8, fbm(p * 0.02)) * 0.75);
+    grass *= 0.78 + 0.44 * n2;
+    // close-range detail: clumps and blade speckle, faded out with distance
+    float near = 1.0 - smoothstep(6.0, 40.0, dist);
+    float clump = vn(p * 2.3) * 0.6 + vn(p * 6.1) * 0.4;
+    float blade = h21(floor(p * 38.0)) * 0.55 + h21(floor(p * 17.0 + 3.1)) * 0.45;
+    grass *= mix(1.0, 0.72 + 0.5 * clump * (0.6 + 0.7 * blade), near);
+    grass = mix(grass, vec3(0.17, 0.15, 0.08), near * smoothstep(0.82, 0.98, blade) * 0.5);
+    vec3 dirt = mix(vec3(0.20, 0.15, 0.10), vec3(0.30, 0.24, 0.17), n2) * mix(1.0, 0.75 + 0.5 * n3, near);
+    vec3 rock = mix(vec3(0.23, 0.22, 0.21), vec3(0.38, 0.36, 0.33), n1) * (0.75 + 0.5 * n3);
+    vec3 snow = vec3(0.82, 0.85, 0.9) * (0.92 + 0.08 * n2);
+    float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
+    float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
+    float tSnow = smoothstep(120.0, 150.0, vWPos.y + n1 * 25.0) * (1.0 - smoothstep(0.45, 0.6, slope));
+    vec3 alb = mix(grass, dirt, tDirt);
+    alb = mix(alb, rock, tRock);
+    alb = mix(alb, snow, tSnow);
+    // micro normal variation
+    vec2 e = vec2(0.15, 0.0);
+    float g = (1.0 - tSnow) * 0.6;
+    N = normalize(N + vec3(vn(p * 3.0 + e.xy) - vn(p * 3.0 - e.xy), 0.0, vn(p * 3.0 + e.yx) - vn(p * 3.0 - e.yx)) * g);
+    vec3 L = normalize(uSunDir);
+    float nl = max(dot(N, L), 0.0);
+    float sh = shadowAt(vLPos, nl);
+    vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * (0.85 + 0.15 * n2);
+    vec3 V = normalize(uCamPos - vWPos), H = normalize(L + V);
+    float sp = pow(max(dot(N, H), 0.0), 40.0) * (tSnow * 0.5 + tRock * 0.1);
+    vec3 col = alb * (uSunCol * nl * sh + amb) + uSunCol * sp * sh;
+    oCol = vec4(finish(col, vWPos), 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- sky
+static const char* kSkyVS = R"(#version 300 es
+out vec2 vNdc;
+void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, 0.9999, 1.0); }
+)";
+static const char* kSkyFS = R"(#version 300 es
+precision highp float;
+uniform mat4 uInvVP; uniform vec3 uSunDir; uniform vec3 uFogCol; uniform vec3 uZenith;
+in vec2 vNdc; out vec4 oCol;
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+void main() {
+    vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
+    vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+    float h = max(d.y, 0.0);
+    vec3 col = mix(uFogCol, uZenith, pow(h, 0.45));
+    float s = max(dot(d, normalize(uSunDir)), 0.0);
+    col += vec3(1.0, 0.85, 0.6) * (pow(s, 8.0) * 0.25 + pow(s, 64.0) * 0.6) + vec3(18.0, 16.0, 13.0) * smoothstep(0.9994, 0.9997, s);
+    if (d.y < 0.0) col = mix(uFogCol, uFogCol * 0.8, min(-d.y * 4.0, 1.0));
+    oCol = vec4(pow(aces(col * 0.85), vec3(1.0 / 2.2)), 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- post (color grading, FXAA, vignette)
+static const char* kPostVS = R"(#version 300 es
+out vec2 vUV;
+void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); vUV = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }
+)";
+static const char* kPostFS = R"(#version 300 es
+precision highp float;
+uniform sampler2D uScene; uniform vec2 uTexel; uniform int uFxaa;
+uniform float uBright; uniform float uContrast; uniform float uSat; uniform float uVignette;
+in vec2 vUV; out vec4 oCol;
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 fxaa(vec2 uv) {
+    vec3 rgbNW = texture(uScene, uv + vec2(-1, -1) * uTexel).rgb, rgbNE = texture(uScene, uv + vec2(1, -1) * uTexel).rgb;
+    vec3 rgbSW = texture(uScene, uv + vec2(-1, 1) * uTexel).rgb, rgbSE = texture(uScene, uv + vec2(1, 1) * uTexel).rgb;
+    vec3 rgbM = texture(uScene, uv).rgb;
+    float lNW = lum(rgbNW), lNE = lum(rgbNE), lSW = lum(rgbSW), lSE = lum(rgbSE), lM = lum(rgbM);
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE))), lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), ((lNW + lSW) - (lNE + lSE)));
+    float red = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
+    float rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + red);
+    dir = clamp(dir * rcp, -8.0, 8.0) * uTexel;
+    vec3 A = 0.5 * (texture(uScene, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture(uScene, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+    vec3 B = A * 0.5 + 0.25 * (texture(uScene, uv - dir * 0.5).rgb + texture(uScene, uv + dir * 0.5).rgb);
+    float lB = lum(B);
+    return (lB < lMin || lB > lMax) ? A : B;
+}
+void main() {
+    vec3 c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
+    c = c * (0.6 + uBright * 0.8);
+    c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
+    c = mix(vec3(lum(c)), c, uSat * 2.0);
+    vec2 q = vUV - 0.5;
+    c *= mix(1.0, 1.0 - dot(q, q) * 0.9, uVignette);
+    oCol = vec4(clamp(c, 0.0, 1.0), 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- 2D UI
+static const char* kUiVS = R"(#version 300 es
+layout(location=0) in vec2 aPos; layout(location=1) in vec2 aUV; layout(location=2) in vec4 aCol;
+uniform vec2 uScreen;
+out vec2 vUV; out vec4 vCol;
+void main() { vUV = aUV; vCol = aCol; gl_Position = vec4(aPos.x / uScreen.x * 2.0 - 1.0, 1.0 - aPos.y / uScreen.y * 2.0, 0.0, 1.0); }
+)";
+static const char* kUiFS = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uAtlas;
+in vec2 vUV; in vec4 vCol; out vec4 oCol;
+void main() { oCol = vec4(vCol.rgb, vCol.a * texture(uAtlas, vUV).r); }
+)";

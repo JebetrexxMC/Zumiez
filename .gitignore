@@ -1,0 +1,5 @@
+build_assets/
+dist/
+Game/build/
+Game/debug.keystore
+*.blend1

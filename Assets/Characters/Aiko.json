@@ -1,0 +1,198 @@
+{
+ "name": "Aiko",
+ "bones": 53,
+ "lod0": {
+  "vertices": 166480,
+  "triangles": 320552,
+  "sculpted_vertex_edits": 151146,
+  "parts": [
+   {
+    "name": "Aiko.body",
+    "object": "Aiko.body",
+    "kind": "skin",
+    "vertices": 139067,
+    "triangles": 272192,
+    "texture": "young_lightskinned_female_diffuse3.jpg",
+    "normal": "",
+    "flags": 2
+   },
+   {
+    "name": "Aiko.bob02",
+    "object": "Aiko.bob02",
+    "kind": "hair",
+    "vertices": 5601,
+    "triangles": 8992,
+    "texture": "bob02_diffuse.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Aiko.eyebrow010",
+    "object": "Aiko.eyebrow010",
+    "kind": "hair",
+    "vertices": 124,
+    "triangles": 192,
+    "texture": "eyebrow010.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Aiko.eyelashes03",
+    "object": "Aiko.eyelashes03",
+    "kind": "hair",
+    "vertices": 250,
+    "triangles": 368,
+    "texture": "eyelashes03.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Aiko.female_casualsuit01",
+    "object": "Aiko.female_casualsuit01",
+    "kind": "cloth",
+    "vertices": 9037,
+    "triangles": 16944,
+    "texture": "female_casualsuit01_diffuse.jpg",
+    "normal": "female_casualsuit01_normal.jpg",
+    "flags": 0
+   },
+   {
+    "name": "Aiko.high-poly",
+    "object": "Aiko.high-poly",
+    "kind": "part",
+    "vertices": 1076,
+    "triangles": 2040,
+    "texture": "brown_eye.jpg",
+    "normal": "",
+    "flags": 8
+   },
+   {
+    "name": "Aiko.shoes02",
+    "object": "Aiko.shoes02",
+    "kind": "cloth",
+    "vertices": 6578,
+    "triangles": 12256,
+    "texture": "shoes02_diffuse.jpg",
+    "normal": "",
+    "flags": 0
+   },
+   {
+    "name": "Aiko.teeth_base",
+    "object": "Aiko.teeth_base",
+    "kind": "part",
+    "vertices": 4494,
+    "triangles": 7120,
+    "texture": "teeth.jpg",
+    "normal": "",
+    "flags": 0
+   },
+   {
+    "name": "Aiko.tongue01",
+    "object": "Aiko.tongue01",
+    "kind": "part",
+    "vertices": 253,
+    "triangles": 448,
+    "texture": "tongue01_diffuse.jpg",
+    "normal": "",
+    "flags": 0
+   }
+  ]
+ },
+ "lod1": {
+  "vertices": 21247,
+  "triangles": 36728,
+  "sculpted_vertex_edits": 0,
+  "parts": [
+   {
+    "name": "Aiko.body",
+    "object": "Aiko.body",
+    "kind": "skin",
+    "vertices": 9247,
+    "triangles": 17012,
+    "texture": "young_lightskinned_female_diffuse3.jpg",
+    "normal": "",
+    "flags": 2
+   },
+   {
+    "name": "Aiko.bob02",
+    "object": "Aiko.bob02",
+    "kind": "hair",
+    "vertices": 1688,
+    "triangles": 2248,
+    "texture": "bob02_diffuse.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Aiko.eyebrow010",
+    "object": "Aiko.eyebrow010",
+    "kind": "hair",
+    "vertices": 124,
+    "triangles": 192,
+    "texture": "eyebrow010.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Aiko.eyelashes03",
+    "object": "Aiko.eyelashes03",
+    "kind": "hair",
+    "vertices": 250,
+    "triangles": 368,
+    "texture": "eyelashes03.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Aiko.female_casualsuit01",
+    "object": "Aiko.female_casualsuit01",
+    "kind": "cloth",
+    "vertices": 2377,
+    "triangles": 4236,
+    "texture": "female_casualsuit01_diffuse.jpg",
+    "normal": "female_casualsuit01_normal.jpg",
+    "flags": 0
+   },
+   {
+    "name": "Aiko.high-poly",
+    "object": "Aiko.high-poly",
+    "kind": "part",
+    "vertices": 1076,
+    "triangles": 2040,
+    "texture": "brown_eye.jpg",
+    "normal": "",
+    "flags": 8
+   },
+   {
+    "name": "Aiko.shoes02",
+    "object": "Aiko.shoes02",
+    "kind": "cloth",
+    "vertices": 1738,
+    "triangles": 3064,
+    "texture": "shoes02_diffuse.jpg",
+    "normal": "",
+    "flags": 0
+   },
+   {
+    "name": "Aiko.teeth_base",
+    "object": "Aiko.teeth_base",
+    "kind": "part",
+    "vertices": 4494,
+    "triangles": 7120,
+    "texture": "teeth.jpg",
+    "normal": "",
+    "flags": 0
+   },
+   {
+    "name": "Aiko.tongue01",
+    "object": "Aiko.tongue01",
+    "kind": "part",
+    "vertices": 253,
+    "triangles": 448,
+    "texture": "tongue01_diffuse.jpg",
+    "normal": "",
+    "flags": 0
+   }
+  ]
+ }
+}
