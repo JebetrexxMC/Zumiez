@@ -1,9 +1,14 @@
 # Zumiez
 
-A native Android 3D game. It has realistic characters (about 300,000 vertices each at Ultra detail), an endless terrain-only open world with streamed grass, sun rays, a 24-hour day/night cycle and clouds, survival stats, a hotbar and inventory, a radar, a menu screen on an empty black background, a touch joystick, drag-to-look, and third-person (over the shoulder) and first-person cameras.
+A native Android 3D game. It has realistic characters (about 300,000 vertices each at Ultra detail), a real-elevation open world (the Chukotka coast of Russia, across the Bering Strait from Alaska) with beaches, an open sea and streamed grass, sun rays, a 24-hour day/night cycle and clouds, survival stats, a hotbar and inventory, a radar, a menu screen on an empty black background, a touch joystick, drag-to-look, and third-person (over the shoulder) and first-person cameras.
 
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
+![Map preview](Docs/screenshots/map_preview.png)
+![Beach](Docs/screenshots/beach.jpg)
+![Swimming](Docs/screenshots/swim.jpg)
+![Underwater](Docs/screenshots/underwater.jpg)
+![Pause menu](Docs/screenshots/pause.jpg)
 ![Loading screen](Docs/screenshots/loading.jpg)
 ![Volumetric clouds](Docs/screenshots/clouds_noon.jpg)
 ![Rain and mud puddles](Docs/screenshots/rain.jpg)
@@ -17,6 +22,22 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![First person](Docs/screenshots/game_fpp.jpg)
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.5.0
+
+- **New map: the Chukotka coast** (Russia, near Alaska), built from the real elevation data in `terrain-4904.stl` (terrain2stl export). The 900 x 440 elevation grid becomes a 19.4 x 24.7 km play area on a 20 m grid. The coastline and land shape stay those of the real place; the inland relief is reshaped with sharper ridges and carved valleys (peaks up to about 420 m). You start in a valley on the western land mass. `Tools/map/make_map.py` does the conversion.
+- **Connected edges**: the export was a square selection, so the land used to stop at a straight cut. Past each edge the terrain now carries on: the edge heights continue outward with generated hills, slope down toward the sea, and break up into a ragged coastline.
+- **The sea**: open water around the map out to the horizon, with moving waves, sky reflections, sun glint and see-through shallows. The sea floor darkens with depth and has caustics. There are sandy beaches, wet sand and foam where the waves run up, and no grass on the sand. The radar shows the sea.
+- **Sun on the water**: the sun reflects off the waves as a bright glint path with sparkles, and the sea floor in the shallows shows moving caustics (the bright light patterns waves focus onto the bottom).
+- **Diving and underwater**: in deep water tap DIVE to swim under the surface (AIR bar, 40 s of breath, then drowning). Under water the view fades into blue-green murk (red light is absorbed first), the picture wobbles slightly, and light shafts hang down from the moving surface along the refracted sun direction. They are made differently from the sun rays in air, the way they look in real life. Looking up you see the bright surface (Snell's window).
+- **Smooth 120 fps on any device**: new ADAPTIVE PERFORMANCE option (Graphics, on by default). The game measures the frame time against the chosen frame rate. When frames run late it lowers the render resolution first (down to 50 %), then trims the expensive effects: cloud updates, cloud and sun-ray steps, shadow filtering and grass density. It raises them again when there is headroom. Even at ultra settings on a high-end phone, 120 fps holds instead of stuttering, and low-end phones stay smooth at 30 or 60 fps. Terrain and grass streaming now uses a time budget tied to the frame rate. On a 60 Hz screen the game detects that 120 fps cannot be shown and stops lowering quality. The FPS counter shows the current resolution and effect level.
+- **Water physics**: wading slows you down. In chest-deep water you swim (breaststroke when moving, treading water when still; sprint swims faster). Swimming drains stamina, and when stamina runs out you start drowning. The Arctic water cools your body temperature fast. You can only climb out where the shore is not too steep. Falling or tumbling into deep water ends the fall in the sea instead of on the ground.
+- **Pause menu** in the style of the Resident Evil 4 remake: the game stays behind a dark blur, with a plain list on the left (RETURN TO GAME, SAVE GAME, OPTIONS, MAIN MENU, QUIT GAME). The highlighted entry is larger and white. A status line at the bottom left shows the day, time and survivor, and a line at the bottom center describes the highlighted entry. There are no controller button hints because it is touch only.
+- **Ground stripes fixed**: the long stripes across the ground came from a hard grass-gap mask and a diagonal shader hash. Both are replaced, so grass thins out softly.
+- **Texture lens flare**: the flare now uses a texture atlas (`Game/assets/ui/flare.png`, made by `Tools/ui/make_flare.py`), like real-life lens flares. It has a starburst on the sun, an anamorphic streak, hexagonal aperture ghosts along the flare axis and a chromatic halo ring.
+- **Held items**: the ice axe is held in a proper hammer grip (shaft in the fist, pick down, no twist). The apple rests on the upturned palm instead of sinking into the hand or body. Dropped items lie tilted to the ground surface.
+- **Falling and ragdoll**: climbing drains stamina, more so above 110 m. If you run out on a steep face you lose your grip and tumble down as a limp ragdoll. Without an ice axe, ground steeper than 50 degrees makes you slip. Hard impacts, fast slides and long drops cost health ("YOU FELL 46 M"). You get up again after you stop.
+- Saves from older versions keep your survivor, stats and items but start at the new map's spawn.
 
 ## What's new in 0.4.0
 
@@ -104,6 +125,8 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 | `Game/assets` | Data packed into the APK: `.zmesh` characters, textures, Oswald font, `ui/icons.png`, `anim/dayz_run.zanim` |
 | `Tools/dayz` | `rtm.py` (DayZ / Arma `RTM_0101` reader) and `rtm2zanim.py` (retargets an RTM clip to the game's `.zanim` format) |
 | `Tools/ui/make_icons.py` | Builds the HUD icon sheet from Material Symbols |
+| `Tools/ui/make_flare.py` | Builds the lens flare texture atlas |
+| `Tools/map/make_map.py` | Converts the terrain2stl STL (`terrain-4904.stl`) into the game heightmap `Game/assets/map/terrain.hm` |
 | `Game/build.sh` | Builds and signs `dist/Zumiez.apk` |
 | `Game/tools/posetest.cpp` | Desktop tool: poses a character with the game's animator and writes an OBJ |
 | `Game/tools/host` | Desktop harness that renders the real game screens offscreen with Mesa (the screenshots above) |

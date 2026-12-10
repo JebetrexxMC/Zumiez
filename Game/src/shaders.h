@@ -46,6 +46,7 @@ void main() { if ((uFlags & 1) != 0 && texture(uTex, vUV).a < 0.5) discard; }
 #define ZLIGHT_COMMON R"(
 uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyCol; uniform vec3 uGndCol;
 uniform vec3 uCamPos; uniform vec3 uFogCol; uniform float uFogDen;
+uniform float uUnder; uniform vec3 uUnderCol;   // camera under the sea: water fog instead of air haze
 uniform highp sampler2DShadow uShadow; uniform float uShadowW; uniform float uShadowOn; uniform float uShadowTexel; uniform int uShadowTaps;
 float shadowAt(vec4 lp, float nl) {
     if (uShadowOn < 0.5 || uShadowW < 0.01) return 1.0;
@@ -63,6 +64,11 @@ float shadowAt(vec4 lp, float nl) {
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 vec3 finish(vec3 col, vec3 wpos) {
     float d = length(wpos - uCamPos);
+    if (uUnder > 0.5) {   // sea water: red is absorbed first, then everything fades into blue-green murk
+        col *= exp(-d * vec3(0.32, 0.075, 0.055));
+        col = mix(col, uUnderCol, 1.0 - exp(-d * 0.075));
+        return pow(aces(col * 0.85), vec3(1.0 / 2.2));
+    }
     float f = 1.0 - exp(-d * uFogDen);
     f = max(f, smoothstep(0.72, 0.98, d * uFogDen / 1.9));     // fully hazed at the streaming edge: no hard cut
     col = mix(col, uFogCol, clamp(f, 0.0, 1.0));
@@ -189,7 +195,13 @@ uniform sampler2D uTexGrass; uniform sampler2D uTexMeadow; uniform sampler2D uTe
 uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime;
 in vec3 vWPos; in vec3 vN; in vec4 vLPos;
 out vec4 oCol;
-float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+// integer lattice hash (same as terrain::hash2 on the CPU): no diagonal row patterns, unlike fract-sin style hashes
+float h21(vec2 p) {
+    ivec2 i = ivec2(floor(p));
+    uint h = uint(i.x) * 374761393u + uint(i.y) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16;
+    return float(h & 0xffffffu) / 16777215.0;
+}
 float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
 float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; ++i) { s += a * vn(p); p *= 2.03; a *= 0.5; } return s; }
@@ -231,10 +243,21 @@ void main() {
     vec3 snow = vec3(0.82, 0.85, 0.9) * (0.92 + 0.08 * n2);
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
-    float tSnow = smoothstep(120.0, 150.0, vWPos.y + n1 * 25.0) * (1.0 - smoothstep(0.45, 0.6, slope));
+    float tSnow = smoothstep(185.0, 225.0, vWPos.y + n1 * 30.0) * (1.0 - smoothstep(0.45, 0.6, slope));
     vec3 alb = mix(grass, dirt, tDirt);
     alb = mix(alb, rock, tRock);
     alb = mix(alb, snow, tSnow);
+    // ---- beach: sand along the sea, darker wet sand where the waves run up, sea floor below
+    float yS = vWPos.y + (n1 - 0.5) * 1.2;
+    float tSand = (1.0 - smoothstep(1.4, 2.6, yS)) * (1.0 - smoothstep(0.30, 0.50, slope));
+    vec3 sandF = mix(vec3(0.30, 0.26, 0.19), vec3(0.42, 0.37, 0.28), n2) * (0.85 + 0.3 * n3);
+    vec3 sand = nearT > 0.0 ? mix(sandF, tex2(uTexDirt, p, 3.0) * vec3(2.3, 2.15, 1.75), nearT * 0.55) : sandF;
+    float swash = sin(uTime * 0.55 + dot(p, vec2(0.011, 0.017)) + n1 * 5.0) * 0.22 + 0.05;  // wave run-up line
+    float wetSand = 1.0 - smoothstep(swash - 0.05, swash + 0.25, vWPos.y);
+    sand *= mix(1.0, 0.55, wetSand);
+    alb = mix(alb, sand, tSand);
+    float foam = smoothstep(0.10, 0.0, abs(vWPos.y - swash)) * smoothstep(0.35, 0.65, vn(p * 1.3 + vec2(uTime * 0.2, 0.0))) * tSand;
+    alb = mix(alb, vec3(0.75, 0.78, 0.78), foam * 0.8);
     // ---- rain: darker wet ground, mud puddles in the flat spots (they fill up to their hollows, never flood)
     float wet = uWet * (1.0 - tSnow);
     float pn = vn(p * 0.16) * 0.65 + vn(p * 0.55 + vec2(7.1, -3.3)) * 0.35;
@@ -249,7 +272,8 @@ void main() {
     // micro normal variation
     vec2 e = vec2(0.15, 0.0);
     float gN2 = (1.0 - tSnow) * 0.6 * (1.0 - pud);
-    N = normalize(N + vec3(vn(p * 3.0 + e.xy) - vn(p * 3.0 - e.xy), 0.0, vn(p * 3.0 + e.yx) - vn(p * 3.0 - e.yx)) * gN2);
+    vec2 pr = mat2(0.8, -0.6, 0.6, 0.8) * p * 3.0;
+    N = normalize(N + vec3(vn(pr + e.xy) - vn(pr - e.xy), 0.0, vn(pr + e.yx) - vn(pr - e.yx)) * gN2 * 0.6);
     if (pud > 0.0) {   // still water: flat, with rain ripples
         vec2 rp = p * 6.0; vec2 ci = floor(rp); vec2 cf = fract(rp) - 0.5;
         float ph = fract(uTime * 0.9 + h21(ci));
@@ -262,7 +286,7 @@ void main() {
     float sh = shadowAt(vLPos, nl);
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * (0.85 + 0.15 * n2);
     vec3 V = normalize(uCamPos - vWPos), H = normalize(L + V);
-    float gloss = max(wet * 0.35, pud);
+    float gloss = max(max(wet * 0.35, pud), wetSand * tSand * 0.5);
     float sp = pow(max(dot(N, H), 0.0), mix(40.0, 900.0, gloss)) * (tSnow * 0.5 + tRock * 0.1 + wet * 0.15 + pud * 1.2);
     vec3 col = alb * (uSunCol * nl * sh + amb) + uSunCol * sp * sh;
     if (pud > 0.0) {   // reflect the sky (Fresnel), brown water underneath
@@ -271,8 +295,92 @@ void main() {
         vec3 refl = mix(uFogCol, uSkyCol, 0.5) * 0.75;
         col = mix(col, mix(mudCol * 0.35 * (uSunCol * nl + amb), refl, fr), pud * 0.92);
     }
+    if (vWPos.y < 0.0) {   // under the sea: light fades with depth (red first), dancing caustics in the shallows
+        float dep = -vWPos.y;
+        float c1 = vn(p * 0.9 + vec2(uTime * 0.35, uTime * 0.2)), c2 = vn(p * 0.9 * 1.37 - vec2(uTime * 0.25, -uTime * 0.31));
+        float caus = pow(1.0 - abs(c1 - c2), 8.0) * exp(-dep * 0.12) * sh * max(L.y, 0.0);
+        col += uSunCol * caus * 0.6 * alb;
+        vec3 deep = vec3(0.010, 0.050, 0.065) * (uSunCol * max(L.y, 0.0) * 0.6 + uSkyCol * 0.8);
+        vec3 absorb = exp(-dep * vec3(0.30, 0.07, 0.05));
+        col = mix(deep, col * absorb, exp(-dep * 0.05));
+    }
     oCol = vec4(finish(col, vWPos), 0.0);
 }
+)";
+
+// ---------------------------------------------------------------- sea: a flat surface at sea level around the camera,
+// waves in the normals (several moving wave trains + noise), sky reflection with Fresnel, sun glint; partly
+// transparent so the sandy shallows show through (the terrain shader darkens / tints the sea floor by depth).
+static const char* kWaterVS = R"(#version 300 es
+layout(location=0) in vec2 aPos;
+uniform mat4 uVP; uniform vec3 uCamPos; uniform float uRadius;
+out vec3 vWPos;
+void main() {
+    vec2 c = floor(uCamPos.xz / 8.0) * 8.0;          // snapped so the grid does not swim
+    vWPos = vec3(aPos.x * uRadius + c.x, 0.0, aPos.y * uRadius + c.y);
+    gl_Position = uVP * vec4(vWPos, 1.0);
+}
+)";
+static const char* kWaterFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+uniform float uTime; uniform vec3 uZenith; uniform float uRain;
+in vec3 vWPos; out vec4 oCol;
+float h21(vec2 p) { ivec2 i = ivec2(floor(p)); uint h = uint(i.x) * 374761393u + uint(i.y) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16; return float(h & 0xffffffu) / 16777215.0; }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+vec2 wave(vec2 p, vec2 d, float k, float a, float s) {   // slope (dh/dx, dh/dz) of one wave train
+    float ph = dot(p, d) * k + uTime * s;
+    return d * (cos(ph) * a * k);
+}
+void main() {
+    vec2 p = vWPos.xz;
+    float dist = length(vWPos - uCamPos);
+    float near = 1.0 - smoothstep(40.0, 600.0, dist);
+    vec2 sl = wave(p, normalize(vec2(1.0, 0.35)), 0.22, 0.20, 1.10) + wave(p, normalize(vec2(0.7, -0.7)), 0.37, 0.10, 1.45)
+            + wave(p, normalize(vec2(-0.2, 1.0)), 0.61, 0.05, 1.90) + wave(p, normalize(vec2(0.9, 0.2)), 1.3, 0.018, 2.9);
+    vec2 e = vec2(0.25, 0.0); vec2 q = p * 0.9 + vec2(uTime * 0.4, uTime * 0.15);
+    sl += vec2(vn(q + e.xy) - vn(q - e.xy), vn(q + e.yx) - vn(q - e.yx)) * (0.35 + 0.25 * uRain) * near;
+    sl *= mix(0.35, 1.0, near);
+    vec3 N = normalize(vec3(-sl.x, 1.0, -sl.y));
+    vec3 V = normalize(uCamPos - vWPos), L = normalize(uSunDir);
+    if (uCamPos.y < 0.0) {
+        // seen from below: Snell's window - straight up you see the bright sky and the sun through the rippled
+        // surface, beyond the critical angle (48.6 deg) the surface is a mirror of the dark water below
+        vec3 I = -V;                                   // camera -> surface, pointing up
+        vec3 Nd = -N;                                  // normal facing the camera
+        vec3 T = refract(I, -Nd, 1.0 / 1.333);         // water -> air
+        float win = smoothstep(0.62, 0.70, I.y + dot(sl, sl) * 0.0);
+        vec3 col;
+        if (dot(T, T) > 0.0 && win > 0.0) {
+            vec3 skyU = mix(uFogCol, uZenith, smoothstep(0.0, 0.5, T.y)) * 1.6;
+            float sunU = pow(max(dot(normalize(T), L), 0.0), 300.0) * 25.0 + pow(max(dot(normalize(T), L), 0.0), 12.0) * 0.6;
+            col = (skyU + uSunCol * sunU * step(0.0, L.y)) * win + uUnderCol * (1.0 - win);
+        } else col = uUnderCol * 0.8;
+        col += uUnderCol * 0.6 * (1.0 - win);
+        oCol = vec4(finish(col, vWPos), 1.0);
+        return;
+    }
+    vec3 R = reflect(-V, N); R.y = abs(R.y);
+    float fr = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    vec3 sky = mix(uFogCol, uZenith, smoothstep(0.0, 0.45, R.y));
+    vec3 body = vec3(0.012, 0.055, 0.07) * (uSunCol * max(L.y, 0.0) * 0.7 + uSkyCol);
+    float rl = max(dot(R, L), 0.0);
+    float sun = pow(rl, 900.0) * 30.0 + pow(rl, 90.0) * 0.6 + pow(rl, 12.0) * 0.08;
+    // sun glitter: tiny wave facets flashing in the path of the sun (strongest near, along the sun's reflection)
+    vec2 gc = floor(p * 3.0 + vec2(uTime * 0.7, uTime * 0.3));
+    float gl = step(0.985, h21(gc + floor(uTime * 6.0))) * pow(rl, 6.0) * near * 18.0;
+    sun += gl;
+    vec3 col = mix(body, sky, fr) + uSunCol * sun * step(0.0, L.y);
+    float a = mix(0.55, 1.0, fr);
+    a = mix(a, 1.0, smoothstep(30.0, 350.0, dist));
+    oCol = vec4(finish(col, vWPos), a);
+}
+)";
+
+static const char* kUnderBgFS = R"(#version 300 es
+precision mediump float;
+uniform vec3 uCol; in vec2 vNdc; out vec4 oCol;
+void main() { oCol = vec4(uCol * (0.75 + 0.35 * clamp(vNdc.y * 0.5 + 0.5, 0.0, 1.0)), 0.0); }
 )";
 
 // ---------------------------------------------------------------- sky
@@ -617,11 +725,48 @@ static const char* kPostFS = R"(#version 300 es
 precision highp float;
 uniform sampler2D uScene; uniform vec2 uTexel; uniform int uFxaa;
 uniform float uBright; uniform float uContrast; uniform float uSat; uniform float uVignette;
-uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol; uniform float uFlare;
+uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol; uniform float uFlare; uniform float uBlur;
+uniform float uUnder; uniform mat4 uInvVP; uniform vec3 uCamPos; uniform vec3 uLr; uniform float uTime; uniform vec3 uShaftCol;
 in vec2 vUV; out vec4 oCol;
+float ph21(vec2 p) { ivec2 i = ivec2(floor(p)); uint h = uint(i.x) * 374761393u + uint(i.y) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16; return float(h & 0xffffffu) / 16777215.0; }
+float pvn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(ph21(i), ph21(i + vec2(1, 0)), f.x), mix(ph21(i + vec2(0, 1)), ph21(i + vec2(1, 1)), f.x), f.y); }
+// Underwater light shafts. Unlike the sun rays in air (a radial blur toward the sun on screen), under the sea the
+// light comes through a moving, wavy surface: the waves focus it into bright sheets that hang down from the surface
+// along the refracted sun direction, flicker with the waves, and fade with depth and distance. Ray-marched in world
+// space: each sample is traced back up along the refracted sun ray to the surface, where a caustic-like focus
+// pattern decides how much light reaches it.
+vec3 underShafts(vec2 uv) {
+    vec4 f = uInvVP * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 dir = normalize(f.xyz / f.w - uCamPos);
+    float jit = ph21(uv * vec2(1733.0, 977.0) + uTime * 37.0);
+    const int N = 20; const float maxD = 26.0;
+    float acc = 0.0;
+    for (int i = 0; i < N; ++i) {
+        float t = (float(i) + jit) / float(N) * maxD;
+        vec3 p = uCamPos + dir * t;
+        if (p.y > 0.0) break;
+        float dep = -p.y;
+        vec2 s = p.xz + uLr.xz / max(uLr.y, 0.2) * dep;        // where this point's light entered the water
+        float a = pvn(s * 0.55 + vec2(uTime * 0.30, uTime * 0.11));
+        float b = pvn(s * 0.55 * 1.43 + vec2(-uTime * 0.21, uTime * 0.27) + 5.3);
+        float focus = pow(1.0 - abs(a - b), 9.0);                // thin bright sheets where two wave patterns meet
+        acc += focus * exp(-dep * 0.07) * exp(-t * 0.085);
+    }
+    return uShaftCol * acc * (maxD / float(N)) * 0.07;
+}
 float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
-// camera lens flare: how much of the sun is visible (open, bright sky around the sun's screen position; hills, the
-// character and thick clouds hide it), then ghosts mirrored through the screen centre, a halo ring and a starburst
+// camera lens flare from a texture atlas (ui/flare.png: starburst, hexagon aperture ghost, halo ring, streak), placed
+// like a real lens: the starburst and streak on the sun, ghosts mirrored along the sun -> screen centre axis and a
+// halo ring around the centre. Visibility = how much of the sun is open bright sky (hills, character, clouds hide it).
+uniform sampler2D uFlareTex;
+vec3 flareCell(int cell, vec2 q) {                      // q in -1..1 inside the sprite
+    if (abs(q.x) >= 1.0 || abs(q.y) >= 1.0) return vec3(0.0);
+    vec3 t = textureLod(uFlareTex, vec2((q.x * 0.5 + 0.5 + float(cell)) * 0.25, q.y * 0.5 + 0.5), 0.0).rgb;
+    return t * t;
+}
+vec2 rot2(vec2 v, float a) { float c = cos(a), s = sin(a); return vec2(c * v.x - s * v.y, s * v.x + c * v.y); }
 vec3 lensFlare(vec2 uv, vec2 sp, float asp) {
     float vis = 0.0;
     for (int i = 0; i < 12; ++i) {
@@ -631,33 +776,30 @@ vec3 lensFlare(vec2 uv, vec2 sp, float asp) {
     }
     vis /= 12.0;
     if (vis < 0.003) return vec3(0.0);
-    vec2 c = vec2(0.5);
-    vec2 axis = c - sp;                                 // ghosts lie on the line from the sun through the centre
-    vec3 f = vec3(0.0);
     vec2 pa = vec2(asp, 1.0);
-    // starburst / glare on the sun itself
-    vec2 d = (uv - sp) * pa; float r = length(d), ang = atan(d.y, d.x);
-    float rays = pow(abs(cos(ang * 6.0 + 0.4)), 30.0) * 0.6 + pow(abs(cos(ang * 9.0 - 0.9)), 60.0) * 0.4;
-    f += vec3(1.0, 0.92, 0.8) * (rays * exp(-r * 12.0) * 0.22 + exp(-r * 30.0) * 0.3);
-    // ghosts: soft discs of different size / colour (lens element reflections)
-    const int NG = 6;
-    float gp[6] = float[6](0.35, 0.62, 0.9, 1.25, 1.55, 1.85);
-    float gs[6] = float[6](0.030, 0.060, 0.022, 0.090, 0.040, 0.14);
-    vec3 gc[6] = vec3[6](vec3(0.9, 0.6, 0.3), vec3(0.3, 0.7, 0.5), vec3(0.8, 0.8, 1.0), vec3(0.4, 0.5, 0.9), vec3(0.9, 0.5, 0.7), vec3(0.5, 0.8, 0.9));
-    for (int i = 0; i < NG; ++i) {
+    vec2 c = vec2(0.5);
+    vec2 axis = c - sp;
+    float far = clamp(length(axis * pa) / 0.9, 0.0, 1.0);   // ghosts grow brighter as the sun nears the edge
+    vec3 f = vec3(0.0);
+    // starburst on the sun (turns slowly with the sun's screen position, like a real aperture)
+    vec2 d = (uv - sp) * pa;
+    f += flareCell(0, rot2(d, sp.x * 1.2 - sp.y * 0.7) / 0.32) * vec3(1.0, 0.95, 0.86) * 1.15;
+    // anamorphic streak through the sun
+    f += flareCell(3, vec2(d.x / 0.75, d.y / 0.10)) * 0.55;
+    // aperture ghosts along the axis: position (0 = sun, 1 = centre, 2 = mirrored), size, tint
+    float gp[7] = float[7](0.22, 0.48, 0.74, 1.12, 1.38, 1.62, 1.95);
+    float gs[7] = float[7](0.020, 0.045, 0.030, 0.070, 0.028, 0.110, 0.180);
+    vec3 gc[7] = vec3[7](vec3(1.0, 0.75, 0.45), vec3(0.45, 0.85, 0.60), vec3(0.85, 0.85, 1.0), vec3(0.45, 0.55, 1.0),
+                         vec3(1.0, 0.55, 0.75), vec3(0.55, 0.90, 1.0), vec3(0.90, 0.70, 0.45));
+    float gi[7] = float[7](0.40, 0.18, 0.30, 0.14, 0.32, 0.09, 0.06);
+    for (int i = 0; i < 7; ++i) {
         vec2 gpos = sp + axis * gp[i];
-        float gd = length((uv - gpos) * pa);
-        float disc = smoothstep(gs[i], gs[i] * 0.7, gd) * (0.6 + 0.4 * smoothstep(gs[i] * 0.4, gs[i], gd));
-        f += gc[i] * disc * 0.06;
+        f += flareCell(1, rot2((uv - gpos) * pa, 0.26) / gs[i]) * gc[i] * gi[i] * 1.6 * (0.55 + 0.45 * far);
     }
-    // halo ring around the centre, opposite the sun, with a little chromatic split
-    vec2 hv = (uv - c) * pa; float hr = length(hv);
-    float hrad = 0.42;
-    float side = smoothstep(0.0, 0.7, dot(normalize(hv + 1e-5), normalize(-axis * pa + 1e-5)));
-    vec3 halo = vec3(exp(-pow((hr - hrad * 1.00) / 0.012, 2.0)), exp(-pow((hr - hrad * 0.985) / 0.012, 2.0)), exp(-pow((hr - hrad * 0.97) / 0.012, 2.0)));
-    f += halo * side * 0.05;
-    // streak across the lens
-    f += vec3(0.6, 0.7, 1.0) * exp(-abs(d.y) * 220.0) * exp(-abs(d.x) * 3.0) * 0.12;
+    // halo ring around the centre, strongest on the side opposite the sun
+    vec2 hv = (uv - c) * pa;
+    float side = 0.35 + 0.65 * smoothstep(-0.2, 0.8, dot(normalize(hv + 1e-5), normalize(axis * pa + 1e-5)));
+    f += flareCell(2, hv / 0.55) * side * 0.16 * (0.4 + 0.6 * far);
     return f * vis;
 }
 vec3 fxaa(vec2 uv) {
@@ -676,7 +818,12 @@ vec3 fxaa(vec2 uv) {
     return (lB < lMin || lB > lMax) ? A : B;
 }
 void main() {
-    vec3 c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
+    vec3 c;
+    if (uUnder > 0.5) {   // under water: the picture wobbles a little (refraction in moving water)
+        vec2 w = vec2(sin(vUV.y * 38.0 + uTime * 2.1), cos(vUV.x * 31.0 + uTime * 1.7)) * 0.0018;
+        c = texture(uScene, vUV + w).rgb;
+        c += underShafts(vUV);
+    } else c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
     // sun rays (god rays): radial blur of the bright, open sky toward the sun; terrain, grass and the character
     // block it (alpha 0), so light shafts stream past hills, grass blades and the body at sunrise / sunset
     if (uRays > 0.001) {
@@ -697,6 +844,17 @@ void main() {
         c += uRayCol * acc * uRays * (0.6 + 0.4 / (1.0 + r * 6.0));
     }
     if (uFlare > 0.001) c += lensFlare(vUV, uSunUV, uTexel.y / uTexel.x) * uRayCol * uFlare;
+    if (uBlur > 0.001) {   // pause menu background: wide, soft blur from the mip chain, darkened
+        vec3 bl = vec3(0.0); float wsum = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 16.0) * 0.035;
+            vec2 o = vec2(cos(a) * uTexel.x / uTexel.y, sin(a)) * r;
+            float wt = 1.0 - r / 0.04;
+            bl += textureLod(uScene, vUV + o, 4.0).rgb * wt; wsum += wt;
+        }
+        bl /= wsum;
+        c = mix(c, bl * 0.42, uBlur);
+    }
     c = c * (0.6 + uBright * 0.8);
     c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
     c = mix(vec3(lum(c)), c, uSat * 2.0);

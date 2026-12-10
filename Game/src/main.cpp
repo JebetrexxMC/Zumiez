@@ -45,7 +45,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.4.0";
+static const char* kVersion = "v0.5.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -75,6 +75,7 @@ struct Settings {
     int startTime = 0;     // new game: 0 morning, 1 noon, 2 evening, 3 night
     int clouds = 2;                   // 0 off, 1 low (16 steps, 1/3 res), 2 high (32 steps, 1/2 res)
     float fov = 0.5f; int showFps = 0;
+    int dynPerf = 1;       // adaptive performance: keeps the chosen frame rate by lowering the render scale / effects
     int anim = 1;          // run animation: 0 procedural, 1 motion capture (retargeted)
     int grassQ = 2;        // grass quality: 0 off, 1 low, 2 medium, 3 high, 4 ultra
     int grassDist = 1;     // grass streaming distance: 30 / 60 / 100 / 150 m
@@ -130,9 +131,12 @@ struct App {
     std::unordered_map<long long, grass::Tile> grassTiles;
     GLuint radarTex = 0; float radarX = 1e9f, radarZ = 1e9f;
     GLuint emptyVao = 0, terrainVao = 0;
+    GLuint progUnderBg = 0, progWater = 0, waterVao = 0, waterVbo = 0, waterIbo = 0; GLsizei waterIdx = 0;
     GLuint terrainIbo5[5] = { 0, 0, 0, 0, 0 }; GLsizei terrainIdx5[5] = { 0, 0, 0, 0, 0 };
     std::unordered_map<long long, terrain::Chunk> chunks;
     GLuint shadowFbo = 0, shadowTex = 0; int shadowSize = 0;
+    // adaptive performance: render scale multiplier (0.5..1) and effect level (0 full .. 3 lightest), driven by frame time
+    struct Perf { float scale = 1.f; int level = 0; double avg = 0, busy = 0, lastChange = 0, lastDrop = -100, avgStart = 0, ceil = 0; int fpsSet = -1; uint32_t frame = 0; } perf;
     GLuint sceneFbo = 0, sceneTex = 0, sceneDepth = 0, msFbo = 0, msColor = 0, msDepth = 0; int sceneW = 0, sceneH = 0, sceneSamples = 0;
     float maxAniso = 0;
     UI ui;
@@ -147,7 +151,7 @@ struct App {
     int pendingLoad = -1; int loadingFrames = 0; Screen afterLoad = Screen::Game;
     // loading screen: entering the world shows it for 24 s + 20 ticks (20 ticks = 1 s); tips change every 9 s + 20 ticks
     bool loading = false; float loadT = 0, loadDur = 0; int tipIdx = 0, tipStep = 1; bool fastLoad = false;
-    GLuint loadTex = 0, progBlit = 0; int loadTexW = 1, loadTexH = 1;
+    GLuint loadTex = 0, flareTex = 0, progBlit = 0; int loadTexW = 1, loadTexH = 1;
     V3 pos; float yaw = 0, speed = 0, turnRate = 0;
     AnimState animState; Pose pose;
     float camYaw = PI, camPitch = rad(14.f), camDist = 3.2f;
@@ -174,6 +178,13 @@ struct App {
     // survival
     Stats stats;
     bool dead = false;
+    int pauseSel = 0;                 // highlighted pause menu entry
+    float blur = 0;                   // pause background blur 0..1
+    // falling / ragdoll: the body tumbles as one rigid piece (hips = centre) while the animator makes the limbs limp
+    float swimLean = 0;
+    bool swim = false; float drownToastT = 0, splashT = 0;   // swimming in the sea
+    bool dive = false; float breath = 1.f, diveY = -1.3f, divePitch = 0;   // diving under the surface
+    struct Fall { bool on = false; V3 c, vel, w; Q q; float startY = 0, topY = 0, stillT = 0, upT = 0, flail = 0; } fall;
     Slot hotbar[kHotbar], bag[kBag];
     int hotSel = 0;                  // selected hotbar slot
     int invSel = -1;                 // inventory selection: 0..31 bag, 32..38 hotbar
@@ -260,11 +271,7 @@ static void UpdateWeather(float dh)
 // same puddle mask as the terrain shader (hash noise in world metres): > 0 inside a puddle
 static float PuddleNoise(float x, float z)
 {
-    auto h21 = [](float px, float py) {
-        px = px * 123.34f - std::floor(px * 123.34f); py = py * 456.21f - std::floor(py * 456.21f);
-        const float d = px * (px + 45.32f) + py * (py + 45.32f);
-        px += d; py += d; const float r = px * py; return r - std::floor(r);
-    };
+    auto h21 = [](float px, float py) { return terrain::hash2((int)std::floor(px), (int)std::floor(py)); };
     auto vn = [&](float px, float py) {
         const float ix = std::floor(px), iy = std::floor(py); float fx = px - ix, fy = py - iy;
         fx = fx * fx * (3.f - 2.f * fx); fy = fy * fy * (3.f - 2.f * fy);
@@ -291,7 +298,7 @@ static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
     X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
-    X(grassQ, i) X(grassDist, i) X(rays, i)
+    X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i)
 static void SaveSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "w"); if (!f) return;
@@ -345,7 +352,7 @@ static void SaveGame()
     SaveWeather(f);
     std::fprintf(f, " %d", (int)std::min<size_t>(g.drops.size(), 64));
     for (size_t i = 0; i < g.drops.size() && i < 64; ++i) { const WorldItem& d = g.drops[i]; std::fprintf(f, " %d %d %f %f %f", d.id, d.n, d.p.x, d.p.z, d.yaw); }
-    std::fprintf(f, "\n");
+    std::fprintf(f, " M5\n");   // 0.5.0: the Chukotka map (older positions belong to the old procedural world)
     std::fclose(f);
     g.hasSave = true;
 }
@@ -363,7 +370,7 @@ static bool LoadGame()
         if (std::fscanf(f, "%d %d", &sl.id, &sl.n) != 2) hasItems = false;
         if (sl.id <= 0 || sl.id >= IT_COUNT || sl.n <= 0) sl = Slot();
     }
-    char tok[8] = { 0 }; int held = -1; bool v4 = false; std::vector<WorldItem> drops;
+    char tok[8] = { 0 }; int held = -1; bool v4 = false, newMap = false; std::vector<WorldItem> drops;
     if (hasItems && std::fscanf(f, "%7s %d", tok, &held) == 2 && !std::strcmp(tok, "Z4")) {
         v4 = LoadWeather(f);
         int nd = 0;
@@ -372,6 +379,8 @@ static bool LoadGame()
                 WorldItem d{}; if (std::fscanf(f, "%d %d %f %f %f", &d.id, &d.n, &d.p.x, &d.p.z, &d.yaw) != 5) break;
                 if (d.id > IT_NONE && d.id < IT_COUNT && d.n > 0) { d.p.y = terrain::groundAt(d.p.x, d.p.z); drops.push_back(d); }
             }
+        char mk[8] = { 0 };
+        newMap = std::fscanf(f, "%7s", mk) == 1 && !std::strcmp(mk, "M5");
     }
     std::fclose(f);
     if (nread < 6 || c < 0 || c >= kRosterN) return false;
@@ -396,6 +405,7 @@ static bool LoadGame()
     }
     g.drops = drops;
     g.held = (held >= 0 && held < kHotbar && g.hotbar[held].id) ? held : -1;
+    if (!newMap) { x = z = 0; g.drops.clear(); }   // save from the old world: start at the new map's spawn
     g.charIndex = c; g.pos = V3(x, 0, z); g.yaw = y; g.camYaw = cy; g.camPitch = cp;
     g.tod = nread >= 7 ? std::fmod(std::fabs(tod), 24.f) : 8.f;
     g.fpp = nread >= 8 ? fp != 0 : g.set.fppDefault == 1;
@@ -555,7 +565,7 @@ static void EnsureCloudTarget()
 
 static void EnsureSceneTargets()
 {
-    const float sc = g.set.resScale == 0 ? 0.5f : g.set.resScale == 1 ? 0.75f : 1.f;
+    const float sc = (g.set.resScale == 0 ? 0.5f : g.set.resScale == 1 ? 0.75f : 1.f) * (g.set.dynPerf ? g.perf.scale : 1.f);
     const int w = std::max(16, (int)(g.W * sc)), h = std::max(16, (int)(g.H * sc));
     int samples = g.set.aa == 2 ? 2 : g.set.aa == 3 ? 4 : 0;
     GLint maxS = 0; glGetIntegerv(GL_MAX_SAMPLES, &maxS); samples = std::min(samples, (int)maxS);
@@ -762,12 +772,14 @@ static void BuildRadar(float cx, float cz)
             const float slope = 1.f - n.y;
             V3 col = mixc(V3(0.20f, 0.30f, 0.14f), V3(0.34f, 0.38f, 0.20f), smooth01((y - 20.f) / 60.f));   // grass, drier higher up
             col = mixc(col, V3(0.42f, 0.40f, 0.37f), smooth01((slope - 0.10f) / 0.08f));                  // rock on slopes
-            col = mixc(col, V3(0.85f, 0.87f, 0.90f), smooth01((y - 108.f) / 10.f));                       // snow
+            col = mixc(col, V3(0.85f, 0.87f, 0.90f), smooth01((y - 180.f) / 14.f));                       // snow
+            col = mixc(col, V3(0.62f, 0.56f, 0.42f), smooth01((2.6f - y) / 1.2f));                        // sand beach
             const float shade = 0.55f + 0.6f * std::max(0.f, dot(n, L));
             col = col * shade;
+            if (y < 0.f) col = mixc(V3(0.20f, 0.42f, 0.50f), V3(0.05f, 0.16f, 0.30f), smooth01(-y / 25.f));   // sea, darker deeper
             // contour lines every 10 m (index line every 50 m)
             const float c0 = std::floor(y / 10.f);
-            const bool line = std::floor(H(i + 1, j) / 10.f) != c0 || std::floor(H(i, j + 1) / 10.f) != c0;
+            const bool line = y > 0.f && (std::floor(H(i + 1, j) / 10.f) != c0 || std::floor(H(i, j + 1) / 10.f) != c0);
             if (line) col = col * (std::fmod(c0 + 1000.f, 5.f) < 0.5f ? 0.55f : 0.75f);
             uint8_t* o = &px[((size_t)j * kRadarPx + i) * 4];
             o[0] = (uint8_t)clampf(col.x * 255, 0, 255); o[1] = (uint8_t)clampf(col.y * 255, 0, 255); o[2] = (uint8_t)clampf(col.z * 255, 0, 255); o[3] = 255;
@@ -799,6 +811,31 @@ static bool InitGL()
     g.progProp = LinkProgram(kPropVS, kPropFS);
     g.progRain = LinkProgram(kRainVS, kRainFS);
     g.progSteam = LinkProgram(kSteamVS, kSteamFS);
+    g.progWater = LinkProgram(kWaterVS, kWaterFS);
+    g.progUnderBg = LinkProgram(kSkyVS, kUnderBgFS);
+    {   // sea surface: a disk of rings around the camera, dense near, sparse far (unit radius, scaled in the VS)
+        const int K = 56, M = 96;
+        std::vector<float> vtx; std::vector<uint32_t> idx;
+        vtx.push_back(0); vtx.push_back(0);
+        for (int k = 1; k <= K; ++k) {
+            const float r = std::pow((float)k / K, 2.6f);
+            for (int m = 0; m < M; ++m) { const float a = 2.f * PI * m / M; vtx.push_back(std::cos(a) * r); vtx.push_back(std::sin(a) * r); }
+        }
+        for (int m = 0; m < M; ++m) idx.insert(idx.end(), { 0u, (uint32_t)(1 + (m + 1) % M), (uint32_t)(1 + m) });
+        for (int k = 1; k < K; ++k)
+            for (int m = 0; m < M; ++m) {
+                const uint32_t a = 1 + (k - 1) * M + m, b = 1 + (k - 1) * M + (m + 1) % M, c = a + M, d = b + M;
+                idx.insert(idx.end(), { a, b, c, b, d, c });
+            }
+        glGenVertexArrays(1, &g.waterVao); glBindVertexArray(g.waterVao);
+        glGenBuffers(1, &g.waterVbo); glBindBuffer(GL_ARRAY_BUFFER, g.waterVbo);
+        glBufferData(GL_ARRAY_BUFFER, vtx.size() * 4, vtx.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void*)0);
+        glGenBuffers(1, &g.waterIbo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.waterIbo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * 4, idx.data(), GL_STATIC_DRAW);
+        g.waterIdx = (GLsizei)idx.size();
+        glBindVertexArray(0);
+    }
     glGenVertexArrays(1, &g.emptyVao);
     for (int id = 1; id < IT_COUNT; ++id) {   // item models
         const props::Mesh m = id == IT_WATER ? props::Bottle() : id == IT_APPLE ? props::Apple() : id == IT_BEANS ? props::Can()
@@ -845,11 +882,17 @@ static bool InitGL()
         if (ip) stbi_image_free(ip);
     }
     {
+        const std::vector<uint8_t> md = LoadAsset("map/terrain.hm");
+        if (!terrain::loadMap(md.data(), md.size())) ZERR("map/terrain.hm: load failed (procedural world)");
+    }
+    {
         static const char* tn[4] = { "terrain/grass.jpg", "terrain/meadow.jpg", "terrain/dirt.jpg", "terrain/rock.jpg" };
         for (int i = 0; i < 4; ++i) if (!(g.terrTex[i] = LoadTextureAsset(tn[i]))) ZERR("%s: load failed", tn[i]);
         if (!(g.loadTex = LoadTextureAsset("ui/loading.jpg", &g.loadTexW, &g.loadTexH))) ZERR("loading.jpg: load failed");
         else { glBindTexture(GL_TEXTURE_2D, g.loadTex);
                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
+        if (!(g.flareTex = LoadTextureAsset("ui/flare.png"))) ZERR("flare.png: load failed");
+        else { glBindTexture(GL_TEXTURE_2D, g.flareTex); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
     }
     InitTerrain();
     InitGrass();
@@ -972,6 +1015,14 @@ static void ComputeEnv(float tod)
     }
 }
 
+// colour of the sea water itself (linear), lit by the sun / sky from above, darker the deeper the camera is
+static V3 UnderwaterCol(float camY)
+{
+    const App::Env& e = g.env;
+    const V3 lit = e.lightCol * (std::max(0.f, e.light.y) * 0.7f) + e.sky;
+    const float k = std::exp(std::min(0.f, camY) * 0.045f);
+    return V3(0.006f * lit.x, 0.035f * lit.y, 0.045f * lit.z) * k;
+}
 static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool studio)
 {
     const App::Env& e = g.env;
@@ -991,12 +1042,18 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
         glUniform3f(glGetUniformLocation(p, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
     }
     glUniform3f(glGetUniformLocation(p, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
+    {
+        const bool under = v.world && !studio && v.eye.y < terrain::kSeaLevel;
+        const V3 uc = UnderwaterCol(v.eye.y);
+        glUniform1f(glGetUniformLocation(p, "uUnder"), under ? 1.f : 0.f);
+        glUniform3f(glGetUniformLocation(p, "uUnderCol"), uc.x, uc.y, uc.z);
+    }
     glUniformMatrix4fv(glGetUniformLocation(p, "uLightVP"), 1, GL_FALSE, lightVP.m);
     glUniformMatrix4fv(glGetUniformLocation(p, "uVP"), 1, GL_FALSE, v.vp.m);
     glUniform1f(glGetUniformLocation(p, "uShadowOn"), g.shadowSize ? 1.f : 0.f);
     glUniform1f(glGetUniformLocation(p, "uShadowW"), studio ? 1.f : e.shadowW);
     glUniform1f(glGetUniformLocation(p, "uShadowTexel"), g.shadowSize ? 1.f / g.shadowSize : 0.f);
-    glUniform1i(glGetUniformLocation(p, "uShadowTaps"), g.set.shadows >= 2 ? 9 : 1);
+    glUniform1i(glGetUniformLocation(p, "uShadowTaps"), g.set.shadows >= 2 && !(g.set.dynPerf && g.perf.level >= 3) ? 9 : 1);
     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g.shadowTex);
     glUniform1i(glGetUniformLocation(p, "uShadow"), 2);
 }
@@ -1081,12 +1138,18 @@ static bool HeldMatrix(const M4& charModel, int id, M4& out)
     if (p.world.empty() || as.holdW < 0.05f) return false;
     const int kind = HoldKind(id);
     const V3 Z(0, 0, 1);
-    if (kind == 3) {   // ice axe: carried by the head (shaft down) when walking; gripped low and swung when climbing
+    if (kind == 3) {   // ice axe: the shaft gripped in the fist (like a hammer), head forward and up, pick down;
+                       // when climbing the same fist grip swings the pick into the slope (pick forward)
         const float cw = smooth01(as.climbW);
-        V3 y = norm(lerp(-p.gripDir[1], p.gripThumb[1], cw));
-        V3 z = Z - y * dot(Z, y); z = len(z) > 1e-3f ? norm(z) : p.gripN[1];
+        const V3 d = p.gripDir[1], th = p.gripThumb[1];
+        // shaft out of the thumb side of the fist, pointing forward (never across the thigh)
+        V3 yw = Z * 0.9f + th * 0.35f - d * 0.3f; yw = yw - d * (dot(yw, d) * 0.6f);
+        V3 y = norm(lerp(norm(yw), th, cw));
+        V3 zw = d - y * dot(d, y), zc = Z - y * dot(Z, y);
+        V3 z = lerp(len(zw) > 1e-3f ? norm(zw) : p.gripN[1], len(zc) > 1e-3f ? norm(zc) : p.gripN[1], cw);
+        z = norm(z - y * dot(z, y));
         const V3 x = norm(cross(y, z));
-        const V3 o = p.grip[1] - y * lerpf(0.37f, -0.02f, cw) - V3(1, 0, 0) * (0.03f * (1.f - cw));   // a little away from the leg
+        const V3 o = p.grip[1] + p.gripN[1] * 0.018f - y * 0.10f;        // inside the closed fingers, gripped near the spike end
         out = charModel * FrameM(o, x, y, z);
         return true;
     }
@@ -1101,7 +1164,8 @@ static bool HeldMatrix(const M4& charModel, int id, M4& out)
     const V3 y = p.gripThumb[1];
     V3 z = p.gripN[1]; z = norm(z - y * dot(z, y));
     const V3 x = norm(cross(y, z));
-    out = charModel * FrameM(p.grip[1] - z * 0.02f, x, y, z);
+    // round apple: on the upturned palm (its frame sits the apple 4 cm off the palm); bottles / bandage: in the fist
+    out = charModel * FrameM(p.grip[1] + z * (id == IT_APPLE ? -0.004f : 0.012f), x, y, z);
     return true;
 }
 static void DrawProp(int id, const M4& m)
@@ -1122,7 +1186,12 @@ static void DrawProps(const View& v, const M4& lightVP, const M4& charModel, boo
         for (const WorldItem& d : g.drops) {
             if (len(d.p - v.eye) > 120.f) continue;
             // lying on the ground: the long axis flat, the "palm" side down (the axe on its side)
-            M4 m = translate(d.p) * rotY(d.yaw);
+            // resting on the ground surface (tilted with the slope), never sunk into it
+            const float e = 0.25f;
+            const V3 N = norm(V3(terrain::groundAt(d.p.x - e, d.p.z) - terrain::groundAt(d.p.x + e, d.p.z), 2.f * e,
+                                 terrain::groundAt(d.p.x, d.p.z - e) - terrain::groundAt(d.p.x, d.p.z + e)));
+            const V3 tz = norm(cross(V3(1, 0, 0), N)), tx = cross(N, tz);
+            M4 m = translate(d.p + N * 0.006f) * FrameM(V3(0, 0, 0), tx, N, tz) * rotY(d.yaw);
             if (d.id == IT_ICEAXE) m = m * FrameM(V3(0, 0.02f, 0), V3(0, 1, 0), V3(1, 0, 0), V3(0, 0, -1));
             else if (d.id != IT_APPLE) m = m * FrameM(V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0), V3(0, 1, 0));
             else m = m * FrameM(V3(0, 0, 0), V3(1, 0, 0), V3(0, 0, -1), V3(0, 1, 0));
@@ -1168,7 +1237,10 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
 
     // ---- volumetric clouds (reduced resolution, composited by the sky shader)
     const bool cloudsOn = v.world && g.set.clouds > 0;
-    if (cloudsOn) {
+    // clouds drift slowly: at high frame rates (or when the frame rate drops) they are updated every 2nd / 3rd frame
+    const int cloudEvery = !g.set.dynPerf ? 1 : g.perf.level >= 2 ? 3 : (g.perf.level >= 1 || TargetFps() > 90.f) ? 2 : 1;
+    const bool cloudFresh = !g.cloudFbo || (g.perf.frame % cloudEvery) == 0 || !g.cloudW;
+    if (cloudsOn && cloudFresh) {
         EnsureCloudTarget();
         glBindFramebuffer(GL_FRAMEBUFFER, g.cloudFbo);
         glViewport(0, 0, g.cloudW, g.cloudH);
@@ -1186,8 +1258,9 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform1f(glGetUniformLocation(g.progCloud, "uTime"), (float)std::fmod(g.skyTime, 20000.0));
         glUniform1f(glGetUniformLocation(g.progCloud, "uCoverage"), 0.38f + 0.5f * smooth01(g.wx.rain));
         glUniform1f(glGetUniformLocation(g.progCloud, "uDark"), smooth01(g.wx.rain));
-        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), g.set.clouds >= 2 ? 32 : 16);
-        glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 2 ? 4 : 3);
+        const int pl = g.set.dynPerf ? g.perf.level : 0;
+        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), (g.set.clouds >= 2 ? 32 : 16) >> (pl >= 2 ? 1 : 0));
+        glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 2 && pl < 1 ? 4 : pl >= 3 ? 2 : 3);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progCloud, "uNoise"), 5);
         glBindVertexArray(g.emptyVao);
@@ -1247,7 +1320,8 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
                 const grass::Tile& t = kv.second;
                 const float d = TileDist(t.tx, t.tz, g.pos);
                 if (d > R || t.count <= 0 || !SphereVisible(v.vp, t.center, t.radius)) continue;
-                const int n = std::min(t.count, (int)std::ceil(t.full * grass::Fraction(d, q.nearR)));
+                const float pm = g.set.dynPerf ? (g.perf.level >= 3 ? 0.45f : g.perf.level >= 2 ? 0.7f : 1.f) : 1.f;   // thinner grass when struggling
+                const int n = std::min(t.count, (int)std::ceil(t.full * grass::Fraction(d, q.nearR) * pm));
                 if (n <= 0) continue;
                 glUniform1f(uW, std::min(3.f, std::sqrt((float)t.full / n)));
                 glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
@@ -1265,7 +1339,18 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     DrawCharacter(g.progSkin, charModel, false, hideHead);
     DrawProps(v, lightVP, charModel, studio, g.held >= 0 ? g.hotbar[g.held].id : g.heldPreview);
 
-    if (v.world) {   // sky last, only where nothing was drawn (depth 0.9999 with LEQUAL)
+    const bool underCam = v.world && v.eye.y < terrain::kSeaLevel;
+    if (v.world && underCam) {   // under the sea there is no sky: fill the background with the water colour
+        const V3 uc = UnderwaterCol(v.eye.y) * 0.85f;
+        auto tm = [](float x) { x = clampf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.f, 1.f); return std::pow(x, 1.f / 2.2f); };
+        glDisable(GL_CULL_FACE);
+        glUseProgram(g.progUnderBg);   // full-screen triangle at the far plane: only where nothing was drawn
+        glUniform3f(glGetUniformLocation(g.progUnderBg, "uCol"), tm(uc.x), tm(uc.y), tm(uc.z));
+        glBindVertexArray(g.emptyVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+    }
+    if (v.world && !underCam) {   // sky last, only where nothing was drawn (depth 0.9999 with LEQUAL)
         glDisable(GL_CULL_FACE);
         glUseProgram(g.progSky);
         M4 inv = InverseGeneral(v.vp);
@@ -1294,6 +1379,19 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         // rain streaks + steam from drying puddles (blended, depth tested, alpha channel kept for the lens flare)
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+        if (g.waterIdx) {   // the sea (two-sided: from below when diving)
+            glDisable(GL_CULL_FACE);
+            glUseProgram(g.progWater);
+            SetLightUniforms(g.progWater, v, lightVP, false);
+            const App::Env& e = g.env;
+            glUniform3f(glGetUniformLocation(g.progWater, "uZenith"), e.zenith.x, e.zenith.y, e.zenith.z);
+            glUniform1f(glGetUniformLocation(g.progWater, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
+            glUniform1f(glGetUniformLocation(g.progWater, "uRain"), g.wx.rain);
+            glUniform1f(glGetUniformLocation(g.progWater, "uRadius"), v.farZ * 0.97f);
+            glBindVertexArray(g.waterVao);
+            glDrawElements(GL_TRIANGLES, g.waterIdx, GL_UNSIGNED_INT, nullptr);
+            glBindVertexArray(0);
+        }
         if (g.wx.rain > 0.02f) {
             glUseProgram(g.progRain);
             glUniformMatrix4fv(glGetUniformLocation(g.progRain, "uVP"), 1, GL_FALSE, v.vp.m);
@@ -1339,7 +1437,18 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
     glUseProgram(g.progPost);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g.sceneTex);
+    {
+        // pause: the frozen game behind a dark blur (mip chain of the scene, sampled wide in the post shader)
+        const bool paused = v.world && (g.screen == Screen::Pause || (g.screen == Screen::Settings && g.settingsReturn == Screen::Pause));
+        g.blur = paused ? std::min(1.f, g.blur + 0.12f) : 0.f;
+        if (g.blur > 0.f) { glGenerateMipmap(GL_TEXTURE_2D); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); }
+        else glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glUniform1f(glGetUniformLocation(g.progPost, "uBlur"), smooth01(g.blur));
+    }
     glUniform1i(glGetUniformLocation(g.progPost, "uScene"), 0);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g.flareTex);
+    glUniform1i(glGetUniformLocation(g.progPost, "uFlareTex"), 1);
+    glActiveTexture(GL_TEXTURE0);
     glUniform2f(glGetUniformLocation(g.progPost, "uTexel"), 1.f / g.sceneW, 1.f / g.sceneH);
     glUniform1i(glGetUniformLocation(g.progPost, "uFxaa"), g.set.aa == 1 ? 1 : 0);
     glUniform1f(glGetUniformLocation(g.progPost, "uBright"), g.set.bright);
@@ -1350,7 +1459,22 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         // sun rays: project the sun, fade at the screen edges, behind the camera and at night; strongest at dusk / dawn
         float amt = 0, su = 0.5f, sv = 0.5f, flare = 0;
         const V3 sun = g.env.sun;
-        if (v.world && !studio && g.set.rays > 0 && sun.y > -0.06f) {
+        const bool under = v.world && !studio && v.eye.y < terrain::kSeaLevel;
+        {
+            // under water: refracted sun (Snell, n = 1.33) for the light shafts, which replace the air sun rays
+            const float hx = sun.x / 1.33f, hz = sun.z / 1.33f;
+            const float ly = std::sqrt(std::max(0.05f, 1.f - hx * hx - hz * hz));
+            const M4 inv = InverseGeneral(v.vp);
+            const float day = smooth01((sun.y + 0.02f) / 0.2f) * (1.f - 0.7f * smooth01(g.wx.rain));
+            const V3 sc = V3(0.55f, 0.85f, 0.80f) * (0.25f + 0.75f * day) * (0.35f + 0.65f * std::exp(v.eye.y * 0.05f));
+            glUniform1f(glGetUniformLocation(g.progPost, "uUnder"), under ? 1.f : 0.f);
+            glUniformMatrix4fv(glGetUniformLocation(g.progPost, "uInvVP"), 1, GL_FALSE, inv.m);
+            glUniform3f(glGetUniformLocation(g.progPost, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
+            glUniform3f(glGetUniformLocation(g.progPost, "uLr"), hx, ly, hz);
+            glUniform1f(glGetUniformLocation(g.progPost, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
+            glUniform3f(glGetUniformLocation(g.progPost, "uShaftCol"), sc.x, sc.y, sc.z);
+        }
+        if (!under && v.world && !studio && g.set.rays > 0 && sun.y > -0.06f) {
             const V3 p = v.eye + sun * 1000.f;
             const M4& m = v.vp;
             const float cx = m(0, 0) * p.x + m(0, 1) * p.y + m(0, 2) * p.z + m(0, 3);
@@ -1373,7 +1497,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform2f(glGetUniformLocation(g.progPost, "uSunUV"), su, sv);
         glUniform1f(glGetUniformLocation(g.progPost, "uRays"), amt);
         glUniform1f(glGetUniformLocation(g.progPost, "uFlare"), flare);
-        glUniform1i(glGetUniformLocation(g.progPost, "uRaySteps"), g.set.rays == 1 ? 16 : 40);
+        glUniform1i(glGetUniformLocation(g.progPost, "uRaySteps"), (g.set.rays == 1 ? 16 : 40) / (g.set.dynPerf && g.perf.level >= 1 ? 2 : 1));
         glUniform3f(glGetUniformLocation(g.progPost, "uRayCol"), rc.x, rc.y, rc.z);
     }
     glBindVertexArray(g.emptyVao);
@@ -1387,7 +1511,7 @@ static float Fov() { return rad(55.f + 30.f * g.set.fov); }
 static void SpawnNew(int index)
 {
     g.charIndex = index;
-    g.pos = V3(0, 0, 0); g.yaw = 0; g.speed = 0;
+    g.pos = V3(0, 0, 0); g.yaw = 0; g.speed = 0; g.swim = false; g.swimLean = 0; g.dive = false; g.breath = 1.f;
     g.camYaw = 0; g.camPitch = rad(10.f);
     g.animState = AnimState(); g.animState.seed = (float)index;
     static const float starts[4] = { 7.5f, 12.f, 17.6f, 22.f };
@@ -1459,9 +1583,13 @@ static void UpdateStats(float dt)
     if (run) s.energy -= dt * 0.030f * m;
     else if (walk) s.energy -= dt * 0.008f * m;
     else if (s.food > 0.1f && s.hydration > 0.1f) s.energy += dt * 0.025f * m;
-    const float envT = lerpf(12.f, 24.f, g.env.day) - 18.f * smooth01((g.pos.y - 100.f) / 50.f);
-    const float target = 36.8f + (envT - 20.f) * 0.09f + (run ? 0.7f : walk ? 0.2f : 0.f);
-    s.temp += (target - s.temp) * clampf(dt / 90.f, 0.f, 1.f);
+    const float envT = lerpf(12.f, 24.f, g.env.day) - 18.f * smooth01((g.pos.y - 170.f) / 80.f);
+    float target = 36.8f + (envT - 20.f) * 0.09f + (run ? 0.7f : walk ? 0.2f : 0.f);
+    float rate = 90.f;
+    const float wade = -terrain::groundAt(g.pos.x, g.pos.z);
+    if (g.swim) { target = 31.f; rate = 45.f; }                         // the Chukchi sea is ice cold
+    else if (wade > 0.3f) { target -= 2.5f * smooth01(wade / 1.2f); rate = 70.f; }
+    s.temp += (target - s.temp) * clampf(dt / rate, 0.f, 1.f);
     if (s.hydration > 0.3f && s.food > 0.3f) s.blood += dt * 0.02f * m;
     float hurt = 0;
     if (s.hydration <= 0.f) hurt += 0.10f;
@@ -1522,6 +1650,122 @@ static void UpdateSteam(float dt)
     g.steamAcc = std::min(g.steamAcc, 2.f);
 }
 
+// world matrix of the character: standing (feet at g.pos, facing g.yaw) or tumbling about the hips while falling
+constexpr float kHipY = 0.95f;
+static Q QNlerp(Q a, Q b, float t)
+{
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) b = { -b.x, -b.y, -b.z, -b.w };
+    Q r{ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t };
+    const float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    return { r.x / l, r.y / l, r.z / l, r.w / l };
+}
+static M4 CharModel()
+{
+    if (!g.fall.on) {
+        const float sw = g.swimLean;   // swimming: the body tips forward about the chest as you swim faster
+        if (sw > 0.001f) return translate(g.pos + V3(0, 1.25f, 0)) * rotY(g.yaw) * fromQ(qaxis(V3(1, 0, 0), rad(72.f) * sw + (g.dive ? rad(18.f) + g.divePitch : 0.f))) * translate(V3(0, -1.25f, 0));
+        return translate(g.pos) * rotY(g.yaw);
+    }
+    return translate(g.fall.c) * fromQ(g.fall.q) * translate(V3(0, -kHipY, 0));
+}
+static void StartFall(const char* why)
+{
+    if (g.fall.on || g.dead) return;
+    auto& f = g.fall;
+    f.on = true; f.stillT = 0; f.upT = 0;
+    const V3 Ng = terrain::normalAt(g.pos.x, g.pos.z);
+    const V3 down = len(V3(Ng.x, 0, Ng.z)) > 1e-4f ? norm(V3(Ng.x, 0, Ng.z)) : V3(std::sin(g.yaw), 0, std::cos(g.yaw));
+    f.c = g.pos + V3(0, kHipY, 0);
+    f.vel = down * 2.2f + V3(std::sin(g.yaw), 0, std::cos(g.yaw)) * (g.speed * 0.3f) + V3(0, 0.6f, 0);
+    f.q = qaxis(V3(0, 1, 0), g.yaw);
+    f.w = cross(V3(0, 1, 0), down) * 3.0f;      // tip over toward the drop
+    f.startY = f.topY = g.pos.y;
+    g.speed = 0; g.useT = -1;
+    ShowToast(why);
+}
+// rigid-body tumble with ground contact (heightfield): gravity, sliding with slope-dependent friction, rolling,
+// impact damage; settles when the ground is gentle and the body has stopped, then the character gets back up
+static void UpdateFall(float dt)
+{
+    auto& f = g.fall;
+    if (!f.on) return;
+    const float h = std::min(dt, 1.f / 30.f);
+    const V3 up = qrot(f.q, V3(0, 1, 0));
+    if (f.upT <= 0) {
+        f.vel.y -= 9.81f * h;
+        f.c = f.c + f.vel * h;
+        const float gy = terrain::groundAt(f.c.x, f.c.z);
+        const V3 N = terrain::normalAt(f.c.x, f.c.z);
+        if (f.c.y < -0.4f && gy < -1.4f) {   // fell into the sea: the water catches you, swim on
+            const float drop = f.startY - (f.c.y - kHipY);
+            const float hit = -f.vel.y;
+            if (hit > 14.f) g.stats.health -= (hit - 14.f) * 0.03f;     // only a very high fall hurts on the water
+            if (drop > 3.f) { char b[64]; std::snprintf(b, sizeof b, "YOU FELL %.0f M INTO THE SEA", drop); ShowToast(b); }
+            const V3 fw = qrot(f.q, V3(0, 1, 0));
+            g.yaw = std::atan2(f.vel.x + fw.x * 0.01f, f.vel.z + fw.z * 0.01f);
+            f.on = false; f.vel = V3(); f.w = V3();
+            g.pos = V3(f.c.x, gy, f.c.z); g.swim = true; g.splashT = 1.f;
+            return;
+        }
+        // hips above the ground: 0.95 m when upright, 0.14 m lying (body thickness)
+        const float rest = 0.14f + (kHipY - 0.14f) * std::fabs(dot(up, N)) * 0.9f;
+        bool contact = false;
+        if (f.c.y < gy + rest) {
+            contact = true;
+            f.c.y = gy + rest;
+            const float vn = dot(f.vel, N);
+            if (vn < 0) {
+                const float impact = -vn;
+                if (impact > 6.5f) {
+                    g.stats.health -= std::pow(impact - 6.5f, 1.35f) * 0.04f;
+                    g.stats.blood -= (impact - 6.5f) * 0.01f;
+                    if (g.stats.health <= 0.f) { g.stats.health = 0; g.dead = true; }
+                }
+                f.vel = f.vel - N * (vn * 1.25f);           // small bounce
+            }
+            const float slopeA = std::acos(clampf(N.y, 0.f, 1.f));
+            const float fr = lerpf(4.0f, 0.5f, smooth01((slopeA - rad(28.f)) / rad(25.f)));   // steep = slides on
+            const V3 vt = f.vel - N * dot(f.vel, N);
+            f.vel = f.vel - vt * (1.f - std::exp(-fr * h));
+            // roll with the motion, and fall flat (body axis along the ground)
+            const V3 roll = cross(N, f.vel) * (1.f / 0.35f);
+            f.w = lerp(f.w, roll, 1.f - std::exp(-6.f * h));
+            const float upright = dot(up, N);
+            if (len(cross(up, N)) > 1e-3f) f.w = f.w + norm(cross(up, N)) * (-upright * 6.f * h);
+            // bumping down the rocks hurts the faster you go
+            const float vs = len(f.vel);
+            if (vs > 8.f) { g.stats.health -= (vs - 8.f) * 0.012f * h; if (g.stats.health <= 0.f) { g.stats.health = 0; g.dead = true; } }
+            if (slopeA < rad(32.f) && vs < 0.9f) f.stillT += h; else f.stillT = 0;
+            if (slopeA < rad(32.f)) f.vel = f.vel * std::exp(-1.5f * h);   // grass / gentle ground stops the slide
+        } else f.w = f.w * std::exp(-0.4f * h);
+        (void)contact;
+        const float wl = len(f.w);
+        if (wl > 1e-4f) f.q = qaxis(f.w, wl * h) * f.q;
+        { const float l = std::sqrt(f.q.x * f.q.x + f.q.y * f.q.y + f.q.z * f.q.z + f.q.w * f.q.w); f.q = { f.q.x / l, f.q.y / l, f.q.z / l, f.q.w / l }; }
+        f.topY = std::max(f.topY, f.c.y - kHipY);
+        f.flail = clampf(len(f.vel) / 6.f, 0.15f, 1.f) * (g.dead ? 0.2f : 1.f);
+        if (f.stillT > 1.2f) {
+            f.vel = V3(); f.w = V3(); f.flail = 0;
+            const float drop = f.startY - (f.c.y - kHipY);
+            if (drop > 8.f) { g.stats.health -= (drop - 8.f) * 0.008f; if (g.stats.health <= 0.f) { g.stats.health = 0; g.dead = true; } }
+            if (drop > 3.f) { char b[64]; std::snprintf(b, sizeof b, g.dead ? "YOU FELL %.0f M AND DIED" : "YOU FELL %.0f M", drop); ShowToast(b); }
+            if (!g.dead) f.upT = 0.001f;                     // get up
+            f.stillT = -1e9f;
+        }
+    } else {
+        // getting up: back to standing on the ground under the hips, facing the way the body lies
+        f.upT += h;
+        const V3 fw = qrot(f.q, V3(0, 1, 0));
+        const float yaw = std::atan2(fw.x, fw.z);
+        const float k = smooth01(f.upT / 1.6f);
+        const float gy = terrain::groundAt(f.c.x, f.c.z);
+        f.q = QNlerp(f.q, qaxis(V3(0, 1, 0), yaw), clampf(h * 3.f + k * 0.08f, 0.f, 1.f));
+        f.c = lerp(f.c, V3(f.c.x, gy + kHipY, f.c.z), clampf(h * 3.f, 0.f, 1.f));
+        if (f.upT > 1.6f) { f.on = false; g.yaw = yaw; g.pos = V3(f.c.x, gy, f.c.z); }
+    }
+    if (f.on) g.pos = V3(f.c.x, terrain::groundAt(f.c.x, f.c.z), f.c.z);
+}
+
 static void UpdateGame(float dt)
 {
     const float sens = (0.0025f + 0.009f * g.set.sens) / std::max(0.5f, g.ui.S);
@@ -1536,7 +1780,7 @@ static void UpdateGame(float dt)
     // joystick value (screen up = forward)
     float jx = g.joyX, jy = -g.joyY;
     float mag = std::min(1.f, std::sqrt(jx * jx + jy * jy));
-    if (mag < 0.08f || g.dead || g.screen != Screen::Game) { jx = jy = 0; mag = 0; }
+    if (mag < 0.08f || g.dead || g.fall.on || g.screen != Screen::Game) { jx = jy = 0; mag = 0; }
     AnimState& as = g.animState;
 
     g.camYaw -= g.lookDX * sens;
@@ -1549,10 +1793,15 @@ static void UpdateGame(float dt)
     float runSpeed = lerpf(2.9f, 4.0f, smooth01(as.stamina / 0.35f)) * lerpf(0.85f, 1.f, smooth01(g.stats.energy / 0.3f));
     float target = wantRun && !as.exhausted ? runSpeed : std::min(1.4f, 1.4f * (mag / 0.85f));
     if (as.exhausted) target = std::min(target, 1.0f);
+    // ---- water: wading slows you down, deeper than the chest you swim (slow, tiring; sprint = fast crawl)
+    const float depthHere = -terrain::groundAt(g.pos.x, g.pos.z);
+    if (g.swim) target = (wantRun && !as.exhausted ? 1.7f : std::min(1.05f, 1.05f * mag / 0.85f)) * (as.exhausted ? 0.6f : 1.f);
+    else if (depthHere > 0.3f) target *= lerpf(1.f, 0.45f, smooth01((depthHere - 0.3f) / 0.95f));
     if (g.fpp && jy < -0.1f) target = std::min(target, 1.6f);     // walking backwards is slower
     const float acc = target > g.speed ? 5.f : 7.f;
     g.speed += clampf(target - g.speed, -acc * dt, acc * dt);
-    if (g.speed > 2.4f) as.stamina -= dt * 0.105f;
+    if (g.swim) as.stamina -= dt * (g.speed > 1.3f ? 0.075f : 0.018f + 0.012f * smooth01(g.speed));
+    else if (g.speed > 2.4f) as.stamina -= dt * 0.105f;
     else as.stamina += dt * (g.speed < 0.2f ? 0.11f : 0.06f);
     as.stamina = clampf(as.stamina, 0.f, 1.f);
     if (as.stamina <= 0.01f) as.exhausted = true;
@@ -1566,6 +1815,12 @@ static void UpdateGame(float dt)
     auto gradeAlong = [&](V3 d) { return std::atan(tanSlope * dot(upHill, d)); };   // + uphill, - downhill
     const float maxGrade = axe ? rad(72.f) : rad(38.f);
     auto limitMove = [&](V3 d, float& spd) -> V3 {
+        if (g.swim) {   // swimming: free in the water, but climbing out needs ground that is not too steep
+            const V3 nx = g.pos + d * 0.6f;
+            const float gn = terrain::groundAt(nx.x, nx.z);
+            if (gn > -1.0f && std::atan(tanSlope) > rad(40.f)) { spd = std::min(spd, 0.3f); return V3(); }
+            return d;
+        }
         const float gr = gradeAlong(d);
         if (gr > maxGrade) {
             // too steep: only move along the contour (no going up), slowly
@@ -1606,16 +1861,71 @@ static void UpdateGame(float dt)
     }
     // the speed we really make on the slope feeds back so the animation matches (no running in place up a cliff)
     g.speed = std::min(g.speed, moveSpd + 0.25f);
+    if (g.fall.on) { g.speed = 0; g.pos = g.fall.c - V3(0, kHipY, 0); }
     g.pos.y = terrain::groundAt(g.pos.x, g.pos.z);
+    {   // swim when the water is chest deep (hysteresis so it does not flicker at the drop-off)
+        const float dep = -g.pos.y;
+        if (!g.fall.on && !g.dead) {
+            if (!g.swim && dep > 1.30f) { g.swim = true; if (g.held >= 0 && g.hotbar[g.held].id == IT_ICEAXE) g.held = -1; }
+            else if (g.swim && dep < 1.10f) g.swim = false;
+        }
+        if (!g.swim) g.dive = false;
+        const float surfY = -1.30f + 0.04f * std::sin((float)g.skyTime * 1.7f) + 0.08f * smooth01(g.speed / 1.2f);
+        if (g.dive) {
+            // under water: swim where the camera points (look down = dive deeper), slowly float up when still
+            const float floorY = terrain::groundAt(g.pos.x, g.pos.z) + 0.45f;
+            const float vy = mag > 0.05f ? -std::sin(g.camPitch) * g.speed * 1.1f : 0.25f;
+            g.diveY = clampf(g.diveY + vy * dt, floorY, surfY);
+            g.divePitch += (clampf(mag > 0.05f ? g.camPitch : 0.f, rad(-60.f), rad(70.f)) - g.divePitch) * clampf(dt * 3.f, 0.f, 1.f);
+            g.pos.y = g.diveY;
+            g.breath -= dt / 40.f;                         // about 40 s of air
+            if (g.breath <= 0.f) {
+                g.breath = 0;
+                g.stats.health -= dt * 0.06f;
+                if (g.drownToastT <= 0) { ShowToast("OUT OF AIR - SWIM UP"); g.drownToastT = 4.f; }
+                if (g.stats.health <= 0.f) { g.stats.health = 0; g.dead = true; }
+            }
+            if (g.diveY >= surfY - 0.02f && vy > 0.f && g.breath < 0.9f && mag > 0.05f) g.dive = false;   // swam back up
+        } else {
+            g.breath = std::min(1.f, g.breath + dt / 6.f);
+            g.divePitch *= std::max(0.f, 1.f - dt * 3.f);
+            g.diveY = surfY;
+        }
+        if (g.swim && !g.dive) {
+            // float with the head and shoulders out of the water, bobbing on the waves
+            g.pos.y = surfY;
+            if (as.stamina <= 0.01f) {   // too tired to stay up: drowning
+                g.stats.health -= dt * 0.035f;
+                if (g.drownToastT <= 0) { ShowToast("YOU ARE DROWNING - SWIM TO THE SHORE"); g.drownToastT = 5.f; }
+                if (g.stats.health <= 0.f) { g.stats.health = 0; g.dead = true; }
+            }
+        }
+        if (g.drownToastT > 0) g.drownToastT -= dt;
+    }
     {
         const V3 fwd(std::sin(g.yaw), 0, std::cos(g.yaw));
         const float gr = gradeAlong(fwd);
         as.slope = gr;
-        as.climb = (axe && gr > rad(31.f) && g.speed > 0.1f) ? 1.f : 0.f;
+        as.climb = (axe && gr > rad(31.f) && g.speed > 0.1f && !g.fall.on && !g.swim) ? 1.f : 0.f;
     }
+    // ---- falling: climbing is hard work (more so up high, in thin cold air); out of stamina on a steep face you
+    // lose your grip and tumble down. Without the ice axe very steep ground (> 50 deg) makes you slip.
+    if (!g.fall.on && !g.dead && !g.swim && g.screen == Screen::Game) {
+        const float slopeA = std::atan(tanSlope);
+        if (as.climb > 0) as.stamina -= dt * (0.035f + 0.055f * smooth01((g.pos.y - 110.f) / 90.f));
+        if (slopeA > rad(46.f) && (as.stamina <= 0.02f || as.exhausted) && (as.climb > 0 || (g.held >= 0 && g.hotbar[g.held].id == IT_ICEAXE)))
+            StartFall("YOU LOST YOUR GRIP");
+        else if (slopeA > rad(50.f) && !axe)
+            StartFall("YOU SLIPPED");
+    }
+    UpdateFall(dt);
+    as.ragdoll = g.fall.on && g.fall.upT <= 0 ? 1.f : 0.f;
+    as.ragFlail = g.fall.flail;
     // ---- item in the hands: pick-up animation, eating / drinking, items on the ground nearby
     if (g.held >= 0 && (!g.hotbar[g.held].id || g.dead)) { g.held = -1; g.useT = -1; }
-    as.holdItem = g.held >= 0 ? HoldKind(g.hotbar[g.held].id) : 0;
+    as.holdItem = g.held >= 0 && !g.fall.on && !g.swim ? HoldKind(g.hotbar[g.held].id) : 0;
+    as.swim = g.swim && !g.fall.on ? 1.f : 0.f;
+    as.holdPalmUp = g.held >= 0 && g.hotbar[g.held].id == IT_APPLE;
     if (as.climb > 0 && as.holdItem != 3) as.holdItem = 0;
     if (g.useT >= 0) {
         g.useT += dt / 1.9f;
@@ -1635,7 +1945,7 @@ static void UpdateGame(float dt)
         }
     }
     // environment feelings: cold up in the snow and at night, nervous in the dark
-    const float alt = smooth01((g.pos.y - 105.f) / 45.f);
+    const float alt = smooth01((g.pos.y - 175.f) / 60.f);
     UpdateStats(dt);
     as.cold = clampf(std::max((36.6f - g.stats.temp) / 1.4f, alt * 0.6f), 0.f, 1.f);
     as.fear = clampf(g.env.night * 0.85f, 0.f, 1.f);
@@ -1654,12 +1964,19 @@ static void UpdateGame(float dt)
             as.groundN[sd] = norm(xdir(rotY(-g.yaw), nw));
         }
     }
-    as.speed = g.speed; as.turn = g.turnRate;
+    {
+        const float want = g.swim && !g.fall.on ? (g.dive ? 1.f : smooth01(g.speed / 0.9f)) : 0.f;
+        g.swimLean += (want - g.swimLean) * clampf(dt * 3.f, 0.f, 1.f);
+    }
+    as.speed = g.swim ? 0.f : g.speed; as.turn = g.turnRate; as.swimSpd = g.swim ? (g.dive ? std::max(g.speed, 0.7f) : g.speed) : 0.f;
     if (g.character && g.character->ok) g.character->anim.Update(g.character->model, as, dt, g.pose);
     // head bob phase follows the steps (idle = breathing sway), like the Idle / Walk / Run states of a head bob component
     g.bobPh = as.phase;
-    StreamTerrain(g.pos, 3.0f);
-    StreamGrass(g.pos, 2.0f);
+    {
+        const float fms = 1000.f / TargetFps();
+        StreamTerrain(g.pos, std::min(3.0f, fms * 0.16f));
+        StreamGrass(g.pos, std::min(2.0f, fms * 0.11f));
+    }
     if (std::fabs(g.pos.x - g.radarX) > 50.f || std::fabs(g.pos.z - g.radarZ) > 50.f) BuildRadar(g.pos.x, g.pos.z);
     if (g.toastT > 0) g.toastT -= dt;
     UpdateSteam(dt);
@@ -1672,10 +1989,10 @@ static void GameView(View& v)
     v.proj = perspective(Fov(), aspect, g.fpp ? 0.05f : 0.08f, v.farZ);
     const V3 f(std::sin(g.camYaw) * std::cos(g.camPitch), -std::sin(g.camPitch), std::cos(g.camYaw) * std::cos(g.camPitch));
     const V3 right = norm(cross(f, V3(0, 1, 0)));
-    const M4 model = translate(g.pos) * rotY(g.yaw);
+    const M4 model = CharModel();
     const float sp = g.speed;
     const float walkW = smooth01(sp / 0.35f), runW = smooth01((sp - 2.0f) / 1.6f);
-    if (g.fpp && g.character && g.character->ok && !g.pose.world.empty()) {
+    if (g.fpp && !g.fall.on && g.character && g.character->ok && !g.pose.world.empty()) {
         // eyes: in front of the head bone; the skeleton already moves with every step, the bob adds a little camera shake
         const int hb = g.character->anim.head;
         const M4& hw = g.pose.world[hb];
@@ -1693,7 +2010,7 @@ static void GameView(View& v)
     } else {
         // third person, over the shoulder
         const float side = g.set.shoulder == 1 ? -1.f : 1.f;
-        const V3 target = g.pos + V3(0, 1.55f, 0);
+        const V3 target = g.fall.on ? g.fall.c + V3(0, 0.55f, 0) : g.pos + V3(0, 1.55f, 0);
         const float dist = 2.5f + 0.25f * runW;
         const V3 sh = right * (0.55f * side);
         V3 eye = target - f * dist + sh;
@@ -1710,7 +2027,9 @@ static void GameView(View& v)
             }
             eye = from + seg * keep;
         }
-        const float gy = terrain::groundAt(eye.x, eye.z) + 0.35f;
+        float gy = terrain::groundAt(eye.x, eye.z) + 0.35f;
+        if (!g.dive) gy = std::max(gy, terrain::kSeaLevel + 0.3f);              // above the sea unless diving
+        else if (eye.y > -0.25f && eye.y < 0.25f) eye.y = -0.25f;               // diving: keep the lens off the surface
         if (eye.y < gy) eye.y = gy;
         v.eye = eye;
         v.view = lookAt(eye, target + sh + V3(0, bobY, 0), V3(0, 1, 0));
@@ -1870,6 +2189,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "ANTI-ALIASING", R_CHOICE, &s.aa, nullptr, { "OFF", "FXAA", "MSAA 2X", "MSAA 4X" } });
         r.push_back({ "FRAME RATE", R_DROP, &s.fps, nullptr, { "30 FPS", "60 FPS", "120 FPS" } });
         r.push_back({ "V-SYNC", R_TOGGLE, &s.vsync, nullptr, {} });
+        r.push_back({ "ADAPTIVE PERFORMANCE", R_TOGGLE, &s.dynPerf, nullptr, {} });
         r.push_back({ "WORLD STREAMING", R_CHOICE, &s.view, nullptr, { "450 M", "1 KM", "2 KM", "4.5 KM" } });
         r.push_back({ "GRASS QUALITY", R_CHOICE, &s.grassQ, nullptr, { "OFF", "LOW", "MEDIUM", "HIGH", "ULTRA" } });
         r.push_back({ "GRASS DISTANCE", R_CHOICE, &s.grassDist, nullptr, { "30 M", "60 M", "100 M", "150 M" } });
@@ -2026,20 +2346,61 @@ static void DrawSettings(App& a)
     if (Button({ bx, by, bw, bh }, "DISCARD CHANGES", 34 * S)) { a.edit = a.set; a.screen = a.settingsReturn; }
 }
 
+// pause menu in the style of the Resident Evil 4 remake: the game frozen behind a dark blur (post shader), a plain
+// vertical list on the left (the highlighted entry bigger and white, the rest grey), a status line bottom-left and a
+// description of the highlighted entry bottom-centre. Touch only: no controller button hints.
 static void DrawPause(App& a)
 {
     UI& u = a.ui; const float S = u.S;
-    u.RectF({ 0, 0, u.W, u.H }, rgba(0, 0, 0, 170));
-    u.RectF({ 0, 0, 760 * S, u.H }, rgba(0, 0, 0, 200));
-    const float x = 140 * S;
-    u.Text(x, 140 * S, 110 * S, "PAUSED", kWhite);
-    u.RectF({ x + 4 * S, 280 * S, 100 * S, 5 * S }, kAccent);
-    float y = 400 * S; const float step = 110 * S, size = 70 * S;
-    if (MenuItem(x, y, size, "RESUME")) a.screen = Screen::Game;
-    y += step;
-    if (MenuItem(x, y, size, "SETTINGS")) { a.edit = a.set; a.settingsReturn = Screen::Pause; a.screen = Screen::Settings; }
-    y += step;
-    if (MenuItem(x, y, size, "MAIN MENU")) { SaveGame(); a.screen = Screen::Menu; }
+    struct Entry { const char* label; const char* desc; };
+    static const Entry kE[5] = {
+        { "RETURN TO GAME", "Exit the pause menu and return to the game." },
+        { "SAVE GAME", "Save your survivor, the inventory and the world as they are right now." },
+        { "OPTIONS", "Change the graphics, controls, camera and gameplay settings." },
+        { "MAIN MENU", "Save the game and go back to the main menu." },
+        { "QUIT GAME", "Save the game and close Zumiez." },
+    };
+    // a soft dark band behind the list (fades out to the right)
+    for (int k = 0; k < 24; ++k) {
+        const float x0 = k * 40 * S;
+        u.RectF({ x0, 0, 40 * S, u.H }, rgba(0, 0, 0, (int)(120 * (1.f - k / 24.f) * (1.f - k / 24.f))));
+    }
+    const float x = 150 * S;
+    float y = u.H * 0.5f - 300 * S;
+    const float bigS = 58 * S, smallS = 40 * S, step = 96 * S;
+    int act = -1;
+    for (int k = 0; k < 5; ++k) {
+        const bool sel = a.pauseSel == k;
+        const float sz = sel ? bigS : smallS, xx = sel ? x : x + 34 * S;
+        const Rect r{ x - 40 * S, y - 14 * S, 760 * S, step };
+        if (u.Held(r)) a.pauseSel = k;
+        if (sel) {   // highlight: thin glowing bar under the entry, fading to the right
+            for (int b = 0; b < 16; ++b)
+                u.RectF({ xx - 20 * S + b * 34 * S, y + sz * 1.22f, 34 * S, 2 * S }, rgba(255, 255, 255, (int)(150 * (1.f - b / 16.f))));
+        }
+        u.Text(xx, y + (bigS - sz) * 0.5f, sz, kE[k].label, sel ? kWhite : rgba(165, 165, 165, 235));
+        if (u.Tapped(r)) { a.pauseSel = k; act = k; }
+        y += step;
+    }
+    // bottom-left status line: day | time of day | survivor (like CHAPTER | DIFFICULTY | clock)
+    {
+        char b[160];
+        const int day = (int)(a.wx.hours / 24.0) + 1;
+        const int hh = (int)a.tod, mm = (int)((a.tod - hh) * 60.f);
+        std::snprintf(b, sizeof b, "DAY %d   |   %02d:%02d   |   %s", day, hh, mm, kRoster[a.charIndex].name);
+        u.RectF({ 0, u.H - 92 * S, u.W, 1 * S }, rgba(255, 255, 255, 40));
+        u.Text(60 * S, u.H - 66 * S, 28 * S, b, rgba(225, 225, 225, 235));
+    }
+    // bottom-centre: what the highlighted entry does
+    u.Text(u.W * 0.5f + 120 * S, u.H - 160 * S, 30 * S, kE[std::clamp(a.pauseSel, 0, 4)].desc, rgba(235, 235, 235, 240), 1);
+    switch (act) {
+    case 0: a.screen = Screen::Game; break;
+    case 1: SaveGame(); ShowToast("GAME SAVED"); a.screen = Screen::Game; break;
+    case 2: a.edit = a.set; a.settingsReturn = Screen::Pause; a.screen = Screen::Settings; break;
+    case 3: SaveGame(); a.screen = Screen::Menu; break;
+    case 4: SaveGame(); ANativeActivity_finish(a.app->activity); break;
+    default: break;
+    }
 }
 
 static float JoyRadius() { return (105.f + 75.f * g.set.joySize) * g.ui.S; }
@@ -2145,7 +2506,7 @@ static void DrawHud(App& a)
         u.Icon(icon, r, u.Held(r) ? kAccent : rgba(255, 255, 255, 225));
         return !a.dead && u.Tapped(r);
     };
-    if (iconBtn(a.hudPause, 15)) { a.screen = Screen::Pause; SaveGame(); }
+    if (iconBtn(a.hudPause, 15)) { a.screen = Screen::Pause; a.pauseSel = 0; SaveGame(); }
     if (iconBtn(a.hudCam, a.fpp ? 16 : 17)) {   // switch first / third person
         a.fpp = !a.fpp;
         if (a.fpp) a.camPitch = clampf(a.camPitch - rad(8.f), rad(-70.f), rad(75.f));
@@ -2170,7 +2531,9 @@ static void DrawHud(App& a)
         u.Text(hx, y0, 44 * S, b, kWhite, al);
     }
     if (a.set.showFps) {
-        char b[64]; std::snprintf(b, sizeof b, "%.0f FPS", a.fpsShown);
+        char b[64];
+        if (a.set.dynPerf && (a.perf.scale < 0.999f || a.perf.level)) std::snprintf(b, sizeof b, "%.0f FPS  (RES %.0f%%  FX -%d)", a.fpsShown, a.perf.scale * 100.f, a.perf.level);
+        else std::snprintf(b, sizeof b, "%.0f FPS", a.fpsShown);
         u.Text(a.set.leftHanded ? u.W - 40 * S : 40 * S, 30 * S, 30 * S, b, kAccent, a.set.leftHanded ? 2 : 0);
     }
 
@@ -2191,6 +2554,13 @@ static void DrawHud(App& a)
         u.Icon(12, { x0, sy - ics * 0.5f + barH * 0.5f, ics, ics }, a.speed > 2.4f ? kAccent : sc);
         u.RectF({ barX, sy, barW, barH }, rgba(0, 0, 0, 120));
         u.RectF({ barX, sy, barW * a.animState.stamina, barH }, sc);
+        if (a.dive || a.breath < 0.999f) {   // breath while diving
+            const float by = sy - 30 * S;
+            const Col bc = a.breath < 0.25f ? rgba(235, 70, 55) : rgba(120, 200, 255, 230);
+            u.Text(x0, by - 12 * S, 22 * S, "AIR", bc);
+            u.RectF({ barX, by, barW, barH }, rgba(0, 0, 0, 120));
+            u.RectF({ barX, by, barW * a.breath, barH }, bc);
+        }
     }
 
     // ---- hotbar (bottom centre): 7 slots + inventory
@@ -2254,6 +2624,10 @@ static void DrawHud(App& a)
             }
             if (a.useT < 0 && action(-1, "X", "DROP")) DropHeld();
         }
+        if (a.swim && !a.fall.on) {   // dive under / come up for air
+            if (!a.dive) { if (-terrain::groundAt(a.pos.x, a.pos.z) > 2.2f && action(-1, "V", "DIVE")) { a.dive = true; a.diveY = a.pos.y; } }
+            else if (action(-1, "^", "SURFACE")) a.dive = false;
+        }
         if (a.nearDrop >= 0 && a.nearDrop < (int)a.drops.size()) {
             std::string l = std::string("TAKE ") + kItems[a.drops[a.nearDrop].id].name;
             if (action(29, "", l.c_str())) TakeNear();
@@ -2266,7 +2640,7 @@ static void DrawHud(App& a)
         u.Text(u.W * 0.5f, u.H * 0.5f - 140 * S, 110 * S, "YOU DIED", rgba(235, 70, 55), 1);
         if (Button(a.hudRespawn, "RESPAWN", 40 * S, true)) {
             ResetSurvival();
-            a.pos = V3(0, terrain::groundAt(0, 0), 0); a.speed = 0;
+            a.pos = V3(0, terrain::groundAt(0, 0), 0); a.speed = 0; a.swim = false; a.swimLean = 0; a.dive = false; a.breath = 1.f;
             a.animState.stamina = 1; a.animState.exhausted = false;
             StreamTerrain(a.pos, -1.f); StreamGrass(a.pos, -1.f);
             SaveGame();
@@ -2430,7 +2804,7 @@ static void PointerUp(int id, bool cancel)
 static void HandleBack()
 {
     switch (g.screen) {
-    case Screen::Game: g.screen = Screen::Pause; SaveGame(); break;
+    case Screen::Game: g.screen = Screen::Pause; g.pauseSel = 0; SaveGame(); break;
     case Screen::Pause: g.screen = Screen::Game; break;
     case Screen::Inventory: g.invSel = -1; g.screen = Screen::Game; break;
     case Screen::Settings: g.edit = g.set; g.screen = g.settingsReturn; break;
@@ -2482,7 +2856,7 @@ static void OnCmd(android_app* app, int32_t cmd)
     case APP_CMD_LOST_FOCUS:
         g.focused = false;
         while (!g.ptrs.empty()) PointerUp(g.ptrs.back().id, true);
-        if (g.screen == Screen::Game) { g.screen = Screen::Pause; SaveGame(); }
+        if (g.screen == Screen::Game) { g.screen = Screen::Pause; g.pauseSel = 0; SaveGame(); }
         break;
     case APP_CMD_PAUSE: case APP_CMD_SAVE_STATE: SaveGame(); break;
     case APP_CMD_CONFIG_CHANGED: case APP_CMD_WINDOW_RESIZED:
@@ -2568,8 +2942,8 @@ static void Frame()
             }
             ComputeEnv(g.tod);
             View v; GameView(v);
-            const M4 model = translate(g.pos) * rotY(g.yaw);
-            RenderScene(v, model, g.pos + V3(0, 0.9f, 0), false, g.fpp);
+            const M4 model = CharModel();
+            RenderScene(v, model, g.fall.on ? g.fall.c : g.pos + V3(0, 0.9f, 0), false, g.fpp && !g.fall.on);
         } else {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, g.W, g.H);
@@ -2623,6 +2997,31 @@ void android_main(android_app* app)
         }
         if (!g.glReady) continue;
         const double t0 = Now();
+        {   // adaptive performance: frame interval vs the target; drop the render scale fast, raise it slowly
+            static double last = 0;
+            auto& pf = g.perf; pf.frame++;
+            const double dtF = last > 0 ? t0 - last : 0; last = t0;
+            if (pf.fpsSet != g.set.fps) { pf.fpsSet = g.set.fps; pf.ceil = 0; pf.avgStart = 0; }
+            // a 60 Hz screen cannot show 120 fps: once lowering the quality is seen not to help, that rate is the ceiling
+            const double T = 1.0 / (pf.ceil > 0 ? std::min<double>(TargetFps(), pf.ceil) : TargetFps());
+            if (dtF > 0 && dtF < 0.5) pf.avg = pf.avg <= 0 ? dtF : pf.avg + (dtF - pf.avg) * 0.08;
+            const bool inGame = g.screen == Screen::Game || g.screen == Screen::Inventory;
+            if (g.set.dynPerf && inGame && pf.avg > 0 && t0 - pf.lastChange > 0.4) {
+                if (pf.avg > T * 1.12) {                                  // missing the target
+                    if (pf.scale >= 0.999f && pf.level == 0) pf.avgStart = pf.avg;
+                    if (pf.scale <= 0.55f && pf.level >= 3 && pf.avgStart > 0 && pf.avg > pf.avgStart * 0.9) {
+                        pf.ceil = 1.0 / pf.avg * 1.03; pf.scale = 1.f; pf.level = 0;   // display-limited, not GPU-limited
+                    } else if (pf.scale > 0.55f) pf.scale = std::max(0.5f, pf.scale - (pf.avg > T * 1.5 ? 0.1f : 0.05f));
+                    else if (pf.level < 3) pf.level++;
+                    pf.lastChange = pf.lastDrop = t0;
+                } else if (pf.busy < T * 0.62 && t0 - pf.lastDrop > 5.0 && t0 - pf.lastChange > 2.5) {   // headroom
+                    if (pf.level > 0) pf.level--;
+                    else if (pf.scale < 1.f) pf.scale = std::min(1.f, pf.scale + 0.05f);
+                    pf.lastChange = t0;
+                }
+            }
+            if (!g.set.dynPerf) { pf.scale = 1.f; pf.level = 0; }
+        }
         Frame();
         if (!eglSwapBuffers(g.dpy, g.surf)) {
             if (eglGetError() == EGL_CONTEXT_LOST) ZERR("EGL context lost");
@@ -2631,6 +3030,7 @@ void android_main(android_app* app)
         {
             const double target = 1.0 / TargetFps() - (g.set.vsync ? 0.002 : 0.0);
             const double spent = Now() - t0;
+            g.perf.busy = g.perf.busy <= 0 ? spent : g.perf.busy + (spent - g.perf.busy) * 0.08;
             if (spent < target) usleep((useconds_t)((target - spent) * 1e6));
         }
     }

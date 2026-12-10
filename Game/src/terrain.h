@@ -1,7 +1,10 @@
 // Zumiez - procedural terrain (no trees, terrain only). The same height function is used for the mesh and for
 // putting the characters' feet on the ground.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include "zmath.h"
 
@@ -42,20 +45,92 @@ inline float ridged(float x, float y, int oct)
     }
     return s;
 }
-// Analytic height (metres). Gentle meadow at the spawn, rolling hills everywhere, ridged mountain ranges (a ring around
-// the spawn valley plus ranges placed by low-frequency noise, so the horizon always has mountains on it).
+// ---------------------------------------------------------------------------------------------------------------
+// The world map: a real elevation model of the Chukotka coast (Russia, across the Bering Strait from Alaska), exported
+// with terrain2stl and converted by Tools/map/make_map.py into a 20 m grid (sea floor and beaches baked in, sea level
+// = 0 m). The export is a square selection, so past its edges the land is continued procedurally: the edge heights
+// carry on outward, fall gently toward the sea and break up into a noisy coastline, then the open Bering / Chukchi
+// sea goes on to the horizon.
+constexpr float kSeaLevel = 0.f;
+struct MapData {
+    int w = 0, h = 0; float cell = 20.f, x0 = 0, z0 = 0;
+    std::vector<float> m, blur;   // heights (m); blur = smoothed copy used for the continuation past the edges
+};
+inline MapData& map() { static MapData d; return d; }
+inline bool loadMap(const uint8_t* p, size_t n)
+{
+    MapData& d = map();
+    if (n < 24 || std::memcmp(p, "ZHM1", 4)) return false;
+    int32_t w, h; float c, x0, z0;
+    std::memcpy(&w, p + 4, 4); std::memcpy(&h, p + 8, 4); std::memcpy(&c, p + 12, 4); std::memcpy(&x0, p + 16, 4); std::memcpy(&z0, p + 20, 4);
+    if (w < 4 || h < 4 || n < 24 + (size_t)w * h * 2) return false;
+    d.w = w; d.h = h; d.cell = c; d.x0 = x0; d.z0 = z0;
+    d.m.resize((size_t)w * h);
+    for (size_t k = 0; k < d.m.size(); ++k) { int16_t v; std::memcpy(&v, p + 24 + k * 2, 2); d.m[k] = v * 0.01f; }
+    // separable box blur (radius 8 cells, twice) for the edge continuation
+    std::vector<float> t(d.m.size()); d.blur = d.m;
+    const int R = 8;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+            float s = 0; for (int k = -R; k <= R; ++k) s += d.blur[(size_t)j * w + std::clamp(i + k, 0, w - 1)];
+            t[(size_t)j * w + i] = s / (2 * R + 1);
+        }
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+            float s = 0; for (int k = -R; k <= R; ++k) s += t[(size_t)std::clamp(j + k, 0, h - 1) * w + i];
+            d.blur[(size_t)j * w + i] = s / (2 * R + 1);
+        }
+    }
+    return true;
+}
+// Catmull-Rom bicubic sample of a grid (clamped at the borders)
+inline float sampleGrid(const std::vector<float>& g, float gx, float gz)
+{
+    const MapData& d = map();
+    const int ix = (int)std::floor(gx), iz = (int)std::floor(gz);
+    const float fx = gx - ix, fz = gz - iz;
+    auto at = [&](int i, int j) { return g[(size_t)std::clamp(j, 0, d.h - 1) * d.w + std::clamp(i, 0, d.w - 1)]; };
+    auto cr = [](float a, float b, float c, float e, float t) {
+        return b + 0.5f * t * (c - a + t * (2.f * a - 5.f * b + 4.f * c - e + t * (3.f * (b - c) + e - a)));
+    };
+    float r[4];
+    for (int k = 0; k < 4; ++k) r[k] = cr(at(ix - 1, iz - 1 + k), at(ix, iz - 1 + k), at(ix + 1, iz - 1 + k), at(ix + 2, iz - 1 + k), fx);
+    return cr(r[0], r[1], r[2], r[3], fz);
+}
+// procedural hills / mountains used past the map edges
+inline float wildHeight(float x, float z)
+{
+    const float hills = fbm(x * 0.0035f, z * 0.0035f, 5) * 45.f;
+    const float mtn = ridged(x * 0.0024f + 5.f, z * 0.0024f + 9.f, 5) * 140.f * smooth01((fbm(x * 0.0007f + 3.7f, z * 0.0007f - 8.2f, 3) + 0.05f) / 0.3f);
+    return hills + mtn;
+}
+// Height (metres, sea level 0).
 inline float heightAt(float x, float z)
 {
-    const float d = std::sqrt(x * x + z * z);
-    const float hills = fbm(x * 0.0045f, z * 0.0045f, 5) * 26.f;
-    const float detail = fbm(x * 0.035f + 11.f, z * 0.035f - 7.f, 3) * 1.6f;
-    const float ring = smooth01((d - 140.f) / 260.f) * (1.f - 0.45f * smooth01((d - 700.f) / 500.f));
-    const float region = smooth01((fbm(x * 0.0009f + 3.7f, z * 0.0009f - 8.2f, 3) + 0.02f) / 0.30f) * smooth01((d - 300.f) / 400.f);
-    const float mtnMask = std::max(ring, region);
-    const float mtn = ridged(x * 0.0028f + 5.f, z * 0.0028f + 9.f, 6) * 230.f * mtnMask;
-    const float meadow = 1.f - smooth01((d - 15.f) / 60.f);
-    return (hills + detail) * (1.f - meadow * 0.8f) + mtn;
+    const MapData& d = map();
+    const float detail = fbm(x * 0.035f + 11.f, z * 0.035f - 7.f, 3) * 1.4f + fbm(x * 0.011f - 4.f, z * 0.011f + 2.f, 3) * 3.0f;
+    if (d.w == 0) return wildHeight(x, z) + detail;
+    const float gx = (x - d.x0) / d.cell, gz = (z - d.z0) / d.cell;
+    const float W = (float)(d.w - 1), Hh = (float)(d.h - 1);
+    const float cx = clampf(gx, 0.f, W), cz = clampf(gz, 0.f, Hh);
+    float h = sampleGrid(d.m, cx, cz);
+    const float out = std::sqrt((gx - cx) * (gx - cx) + (gz - cz) * (gz - cz)) * d.cell;   // metres past the map edge
+    if (out > 0.f) {
+        // continuation: smoothed edge height, rolling wild terrain fading in, the ground falling toward the sea, a
+        // ragged coastline; deep water further out
+        const float he = sampleGrid(d.blur, cx, cz);
+        const float fade = smooth01(out / 1100.f);
+        const float coast = fbm(x * 0.0009f + 1.3f, z * 0.0009f - 4.1f, 4) * 55.f;
+        const float landy = smooth01(he / 20.f + 0.2f);   // only carry the wild hills on where the edge is land
+        float c = he + (wildHeight(x, z) - 30.f) * fade * landy * 0.7f + coast * fade * (0.4f + 0.6f * landy) - out * 0.028f;
+        c = std::max(c, -48.f - 12.f * fbm(x * 0.002f, z * 0.002f, 2));
+        h = lerpf(h, c, smooth01(out / 260.f));
+    }
+    // fine detail on land; smooth sandy beaches and sea floor
+    const float landK = smooth01((h - 1.5f) / 6.f);
+    return h + detail * (0.15f + 0.85f * landK);
 }
+// water depth at a point (m, > 0 = under water)
+inline float waterDepth(float ground) { return kSeaLevel - ground; }
 
 struct Chunk { int cx = 0, cz = 0, level = 0; unsigned vbo = 0; V3 center; float radius = 0; bool used = false; };
 

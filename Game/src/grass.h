@@ -72,7 +72,7 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
     uint32_t seed = (uint32_t)tx * 73856093u ^ (uint32_t)tz * 19349663u ^ 0x9e3779b9u;
     auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (seed & 0xffffff) / 16777216.f; };
     for (int k = 0; k < count; ++k) {
-        const float lx = rnd() * kTile, lz = rnd() * kTile, rr = rnd(), rv = rnd();
+        const float lx = rnd() * kTile, lz = rnd() * kTile, rr = rnd(), rv = rnd(), rg = rnd();
         const float gx = lx / kSpacing, gz = lz / kSpacing;
         int i = (int)gx, j = (int)gz; if (i > G - 2) i = G - 2; if (j > G - 2) j = G - 2;
         const float fx = gx - i, fz = gz - j;
@@ -84,11 +84,16 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
         const float wx = ox + lx, wz = oz + lz;
         // where the terrain shader paints dirt / rock / snow there is no grass
         const float n1 = fbm(wx * 0.05f, wz * 0.05f, 2);
-        const bool bare = slope > 0.13f + n1 * 0.05f || y + n1 * 18.f > 112.f;
+        // soft edges (random per clump) so the bare areas never form straight lines
+        const bool bare = slope > 0.13f + n1 * 0.05f + (rg - 0.5f) * 0.05f || y + n1 * 18.f + (rg - 0.5f) * 4.f > 178.f
+                          || y + n1 * 0.8f + (rg - 0.5f) * 0.7f < 2.3f;   // sand beach / sea floor
         // patches: meadow patches grow tall seeded grass, between them short grass and some bare spots
         const float patch = fbm(wx * 0.045f + 7.f, wz * 0.045f - 3.f, 3) * 0.5f + 0.5f;
         const float tallness = clampf(patch * 1.25f - 0.1f + (rv - 0.5f) * 0.55f, 0.f, 0.999f);
-        const bool gap = fbm(wx * 0.11f - 2.f, wz * 0.11f + 5.f, 2) < -0.33f && rv < 0.7f;
+        // thinner grass in some spots: a smooth, light thinning (the old hard 70 % cut drew blocky bands / stripes)
+        const float gn = fbm(wx * 0.07f - 2.f, wz * 0.07f + 5.f, 3);
+        const float thin = clampf((-0.22f - gn) / 0.3f, 0.f, 1.f) * 0.4f;
+        const bool gap = rg < thin;
         float* o = &out[(size_t)k * 4];
         o[0] = wx; o[1] = y; o[2] = wz;
         o[3] = (bare || gap) ? -1.f : (float)(int)(tallness * kVariants) + rr * 0.999f;

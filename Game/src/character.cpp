@@ -391,7 +391,9 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         elbowA[side] = rad(lerpf(9.f, 14.f, walkW)) + rad(lerpf(8.f, 78.f, runW)) * walkW + std::max(0.f, -c) * rad(10.f) * walkW + rad(2.f) * std::max(0.f, breathe) * idleW;
         fingerCurl[side] = lerpf(1.f, 2.2f, runW * walkW) * (1.f - exW * 0.5f) + coldW * 0.8f;
         const bool grips = (s.holdItem == 1 && side == 1) || s.holdItem == 2 || (s.holdItem == 3 && side == 1);
-        if (grips) fingerCurl[side] = lerpf(fingerCurl[side], 2.6f, std::max(holdW, s.holdItem == 3 ? smooth01(s.holdW) : 0.f));
+        // closed fist around a shaft / can / bottle, a softer cup around a round apple
+        const float gripCurl = s.holdItem == 3 ? 3.7f : s.holdPalmUp ? 2.9f : 3.4f;
+        if (grips) fingerCurl[side] = lerpf(fingerCurl[side], gripCurl, std::max(holdW, s.holdItem == 3 ? smooth01(s.holdW) : 0.f));
         fingerCurl[side] = lerpf(fingerCurl[side], 2.4f, climbW);
         if (clav[side] >= 0) {
             const float roll = s.fidgetKind == 0 ? fid : 0.f;
@@ -419,6 +421,74 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         rr.y += clipLift - s.drop;
         root = lerp(root, rr, clipW);
     }
+
+    // ------------------------------------------------------------------ ragdoll: limp, flailing limbs while falling
+    approach(s.ragW, clampf(s.ragdoll, 0.f, 1.f), s.ragdoll > s.ragW ? 6.f : 0.7f);
+    s.ragT = s.ragW > 0.01f ? s.ragT + dt : 0.f;
+    const float ragW = smooth01(s.ragW);
+    if (ragW > 0.001f) {
+        const float t = s.ragT, fl = clampf(s.ragFlail, 0.f, 1.f);
+        auto osc = [&](float f, float ph) { return std::sin(t * f + ph + s.seed * 1.7f); };
+        for (int sd = 0; sd < 2; ++sd) {
+            const float sg = sd == 0 ? 1.f : -1.f, ph = sd * 2.1f;
+            if (upper[sd] >= 0)   // arms thrown out from the body (near the rest T / A pose), swinging
+                qm[upper[sd]] = qnlerp(qm[upper[sd]], qaxis(-X, rad(35.f) * osc(6.3f, ph) * fl + rad(20.f)) *
+                                                      qaxis(Z, sg * rad(-15.f + 30.f * osc(4.1f, ph + 1.f) * fl)), ragW);
+            if (thigh[sd] >= 0)   // legs apart, bent, kicking
+                qm[thigh[sd]] = qnlerp(qm[thigh[sd]], qaxis(Z, -sg * rad(12.f + 8.f * osc(3.7f, ph) * fl)) *
+                                       hinge(boneDir(m.bones[thigh[sd]]), Z, rad(22.f + 28.f * osc(5.2f, ph + 0.5f) * fl)), ragW);
+            if (calf[sd] >= 0)
+                qm[calf[sd]] = qnlerp(qm[calf[sd]], hinge(boneDir(m.bones[calf[sd]]), -Z, rad(35.f + 30.f * (0.5f + 0.5f * osc(5.9f, ph)) * fl)), ragW);
+        }
+        if (spine1 >= 0) qm[spine1] = qnlerp(qm[spine1], qaxis(X, rad(10.f + 12.f * osc(3.3f, 0.f) * fl)), ragW);
+        if (spine2 >= 0) qm[spine2] = qnlerp(qm[spine2], qaxis(X, rad(8.f)) * qaxis(Y, rad(10.f) * osc(2.9f, 1.f) * fl), ragW);
+        if (neck >= 0) qm[neck] = qnlerp(qm[neck], qaxis(X, rad(18.f) * osc(4.7f, 2.f) * fl + rad(10.f)), ragW);
+        if (head >= 0) qm[head] = qnlerp(qm[head], qaxis(Z, rad(14.f) * osc(3.9f, 0.3f) * fl), ragW);
+    }
+
+    // ------------------------------------------------------------------ swimming: breaststroke when moving (the game tips
+    // the whole body forward), treading water when still (sculling arms, slow cycling legs). Body-space targets.
+    approach(s.swimW, clampf(s.swim, 0.f, 1.f), 3.f);
+    const float swimW = smooth01(s.swimW) * (1.f - ragW);
+    if (swimW > 0.001f) {
+        const float mv = smooth01(s.swimSpd / 0.9f);
+        s.swimPh = std::fmod(s.swimPh + dt * lerpf(0.45f, 0.75f, mv) * (s.swimSpd > 1.3f ? 1.35f : 1.f), 1.f);
+        const float ph = s.swimPh;
+        // stroke: 0..0.35 glide (arms ahead), 0.35..0.65 sweep out and pull, 0.65..1 hands to the chest and shoot forward
+        const float sweep = smooth01((ph - 0.30f) / 0.25f) * (1.f - smooth01((ph - 0.62f) / 0.12f));
+        const float pull = smooth01((ph - 0.55f) / 0.15f) * (1.f - smooth01((ph - 0.82f) / 0.15f));
+        const float kick = smooth01((ph - 0.60f) / 0.18f) * (1.f - smooth01((ph - 0.88f) / 0.10f));
+        const float tr = std::sin(ph * 2.f * PI);
+        for (int sd = 0; sd < 2; ++sd) {
+            const float sg = sd == 0 ? 1.f : -1.f;
+            if (upper[sd] >= 0) {
+                // breaststroke arm direction (up = ahead of the head once the body lies flat)
+                V3 ahead = norm(V3(sg * 0.18f, 0.86f, 0.45f));
+                V3 outD = norm(V3(sg * 0.95f, 0.30f, 0.30f));
+                V3 chest = norm(V3(sg * 0.45f, -0.25f, 0.85f));
+                V3 dStroke = norm(lerp(lerp(ahead, outD, sweep), chest, pull));
+                // treading: arms out to the sides at chest height, sculling forward and back
+                V3 dTread = norm(V3(sg * 0.75f, -0.35f, 0.45f + 0.30f * tr));
+                const V3 dA = norm(lerp(dTread, dStroke, mv));
+                qm[upper[sd]] = qnlerp(qm[upper[sd]], fromTo(boneDir(m.bones[upper[sd]]), dA), swimW);
+            }
+            elbowA[sd] = lerpf(elbowA[sd], lerpf(rad(55.f) + rad(15.f) * tr, rad(10.f) + rad(115.f) * pull + rad(25.f) * sweep, mv), swimW);
+            fingerCurl[sd] = lerpf(fingerCurl[sd], 0.5f, swimW);
+            if (thigh[sd] >= 0) {   // frog kick: knees drawn up and out, then the legs snap together straight
+                const float draw = lerpf(0.5f + 0.5f * std::sin(ph * 2.f * PI + sd * PI), smooth01((ph - 0.45f) / 0.2f) * (1.f - kick), mv);
+                qm[thigh[sd]] = qnlerp(qm[thigh[sd]], qaxis(Z, -sg * rad(lerpf(6.f, 28.f, mv) * draw)) *
+                                       hinge(boneDir(m.bones[thigh[sd]]), Z, rad(lerpf(25.f, 45.f, mv) * draw + 5.f)), swimW);
+            }
+            if (calf[sd] >= 0) {
+                const float draw = lerpf(0.5f + 0.5f * std::sin(ph * 2.f * PI + sd * PI + 0.6f), smooth01((ph - 0.42f) / 0.2f) * (1.f - kick), mv);
+                qm[calf[sd]] = qnlerp(qm[calf[sd]], hinge(boneDir(m.bones[calf[sd]]), -Z, rad(lerpf(35.f, 95.f, mv) * draw + 8.f)), swimW);
+            }
+        }
+        // head up out of the water while the body lies flat
+        if (neck >= 0) qm[neck] = qnlerp(qm[neck], qaxis(X, rad(-40.f) * mv + rad(-8.f) * pull), swimW);
+        if (head >= 0) qm[head] = qnlerp(qm[head], qaxis(X, rad(-22.f) * mv), swimW);
+        if (spine2 >= 0) qm[spine2] = qnlerp(qm[spine2], qaxis(X, rad(-8.f) * pull * mv), swimW);
+    } else s.swimPh = 0;
 
     // ------------------------------------------------------------------ FK pass (reference) + constrained pass
     std::vector<M4> fk(n);
@@ -469,6 +539,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                 addArm(sd, exW, T3(fk[calf[sd]]) + Y * 0.15f - Z * 0.02f + X * (sg * 0.035f), X * (sg * 0.8f) - Z * 0.25f + Y * 0.1f);
         }
     }
+    for (int sd = 0; sd < 2; ++sd) armW[sd] *= (1.f - ragW) * (1.f - swimW);
     // leg targets: planted at rest when idle, gait trajectory when moving; plus the ground under each foot
     V3 ankleT[2], palmN[2] = { V3(-1, 0, 0), V3(1, 0, 0) };
     for (int side = 0; side < 2; ++side) {
@@ -478,7 +549,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         const float free = std::max(0.f, -s.weight * sg);
         V3 plant = restAnkle[side] + V3(sg * 0.01f * exW, gs + 0.02f * free, 0.05f * free + 0.02f * exW);
         V3 gait = T3(fk[foot[side]]) + V3(0, s.drop + gs, 0);
-        ankleT[side] = lerp(plant, gait, walkW);
+        ankleT[side] = lerp(lerp(plant, gait, walkW), T3(fk[foot[side]]), std::max(ragW, swimW));   // ragdoll: the legs go where they swing
     }
     for (size_t i = 0; i < n; ++i) {
         const ZBone& b = m.bones[i];
@@ -582,6 +653,17 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                     // the forearm already took half: the wrist only finishes it, never more than 70 deg
                     const float ang = clampf(std::atan2(dot(cross(th, wantT), d), dot(th, wantT)), rad(-70.f), rad(70.f));
                     RotAbout(w[i], qaxis(d, ang));
+                }
+                // apple: turn the palm up (about the forearm) so the apple rests on the hand, not between hand and body
+                if (side == 1 && s.holdItem == 1 && s.holdPalmUp && holdW > 0.01f) {
+                    const V3 th1 = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]);
+                    V3 pn = norm(cross(d, th1)) * sg, up = Y - d * dot(Y, d);
+                    pn = pn - d * dot(pn, d);
+                    if (len(pn) > 1e-4f && len(up) > 1e-4f) {
+                        pn = norm(pn); up = norm(up);
+                        const float ang = clampf(std::atan2(dot(cross(pn, up), d), dot(pn, up)), rad(-120.f), rad(120.f));
+                        RotAbout(w[i], qaxis(d, ang * holdW));
+                    }
                 }
                 V3 th2 = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]);
                 palmN[side] = norm(cross(d, th2)) * sg;

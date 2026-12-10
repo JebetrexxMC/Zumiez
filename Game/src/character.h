@@ -51,6 +51,13 @@ struct AnimState {
     float climb = 0;         // 0..1 climbing a steep slope with the ice axe (target, smoothed by the animator)
     float slope = 0;         // uphill angle along the facing direction, radians (+ up, - down)
     int holdItem = 0;        // 0 nothing, 1 small item in the right hand, 2 item in both hands, 3 ice axe (hangs / climbs)
+    float ragdoll = 0;       // 0..1 limp ragdoll body while falling / tumbling down a slope (target, smoothed)
+    float ragFlail = 0;      // 0..1 how hard the limbs flail (speed of the fall)
+    float ragW = 0, ragT = 0; // animator: smoothed ragdoll weight, time in the fall
+    float swim = 0;          // 0..1 swimming (target, smoothed by the animator)
+    float swimSpd = 0;       // swimming speed m/s (stroke rate)
+    float swimW = 0, swimPh = 0; // animator: smoothed swim weight, stroke phase 0..1
+    bool holdPalmUp = false; // round item (apple): rests on the upturned palm instead of a side grip
     float holdW = 0;         // 0..1 item raised in the hand (pick-up animation, set by the animator from holdItem)
     float useT = -1;         // 0..1 eating / drinking / bandaging (hand to the mouth), < 0 none
     // ---- behaviour state (owned by the animator)
