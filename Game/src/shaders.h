@@ -223,6 +223,82 @@ void main() {
 }
 )";
 
+// ---------------------------------------------------------------- trees (photo textured: bark, needle / leaf branch cards)
+// vertex: pos, normal, uv, m = (texture: 0-4 bark layers, 10-13 foliage layers; ambient occlusion; sway weight; -)
+// instance: iA = position + scale, iB = (yaw, sway, squash y, -), iC = tint rgb + -
+static const char* kTreeVS = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec2 aUV;
+layout(location=3) in vec4 aM;
+layout(location=4) in vec4 iA;
+layout(location=5) in vec4 iB;
+layout(location=6) in vec4 iC;
+uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar; uniform float uWind;
+out vec3 vWPos; out vec3 vN; out vec2 vUV; out vec4 vM; out vec3 vTint; out vec4 vLPos;
+void main() {
+    vec3 p = aPos; p.y *= iB.z;
+    float ph = iA.x * 0.37 + iA.z * 0.21;
+    float w = uWind;
+    // the whole tree leans with the gusts (more at the top), the branch tips flutter
+    vec2 sway = vec2(sin(uTime * 0.9 + ph) + 0.35 * sin(uTime * 2.3 + ph * 2.0), cos(uTime * 0.75 + ph * 1.7) * 0.6) * (iB.y * p.y * p.y) * w;
+    float fl = aM.z * (0.5 + w);
+    vec3 flut = vec3(sin(uTime * 3.7 + dot(aPos, vec3(1.3, 0.7, 1.1)) + ph), sin(uTime * 4.3 + dot(aPos, vec3(0.6, 1.7, 0.9))) * 0.6,
+                     cos(uTime * 3.1 + dot(aPos, vec3(1.1, 0.5, 1.6)) + ph)) * 0.05 * fl;
+    p.xz += sway; p += flut;
+    float c = cos(iB.x), s = sin(iB.x);
+    p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+    vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y, -s * aNrm.x + c * aNrm.z);
+    float d = length(iA.xz - uEye.xz);
+    float f = 1.0 - smoothstep(uFar * 0.82, uFar, d);
+    vec3 wp = iA.xyz + p * (iA.w * f);
+    vWPos = wp; vN = n; vUV = aUV; vM = aM; vTint = iC.rgb;
+    vLPos = uLightVP * vec4(wp, 1.0);
+    gl_Position = uVP * vec4(wp, 1.0);
+}
+)";
+static const char* kTreeFS = "#version 300 es\nprecision highp float;\nprecision mediump sampler2DArray;\n" ZLIGHT_COMMON R"(
+uniform sampler2DArray uLeaf; uniform sampler2DArray uBark; uniform sampler2DArray uBarkN;
+in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vM; in vec3 vTint; in vec4 vLPos;
+out vec4 oCol;
+void main() {
+    vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
+    float sh = cloudSh(vWPos);
+    vec3 amb;
+    vec3 col;
+    float ao = vM.y;
+    if (vM.x > 9.5) {   // foliage card: alpha tested photo of a needle / leaf spray
+        vec4 t = texture(uLeaf, vec3(vUV, vM.x - 10.0));
+        if (t.a < 0.42) discard;
+        vec3 N = normalize(vN);
+        vec3 alb = pow(t.rgb, vec3(2.2)) * vTint;
+        float nl = dot(N, L);
+        float diff = max(nl * 0.6 + 0.4, 0.0) * mix(0.35, 1.0, ao);             // wrapped: soft light through the crown
+        float trans = pow(max(dot(-V, L), 0.0), 4.0) * (0.55 + 0.45 * (1.0 - ao)) * 0.6;   // sun shining through the needles / leaves
+        amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * (0.35 + 0.65 * ao);
+        vec3 H = normalize(L + V);
+        float sp = pow(max(dot(N, H), 0.0), 24.0) * 0.06 * ao;
+        col = alb * (uSunCol * (diff + trans) * sh + amb) + uSunCol * sp * sh;
+    } else {            // bark: photo texture with its normal map (cotangent frame from the screen derivatives)
+        vec3 uvw = vec3(vUV, vM.x);
+        vec3 alb = pow(texture(uBark, uvw).rgb, vec3(2.2)) * vTint;
+        vec3 N = normalize(vN);
+        if (!gl_FrontFacing) N = -N;
+        vec3 tn = texture(uBarkN, uvw).xyz * 2.0 - 1.0;
+        vec3 dp1 = dFdx(vWPos), dp2 = dFdy(vWPos); vec2 du1 = dFdx(vUV), du2 = dFdy(vUV);
+        vec3 dp2p = cross(dp2, N), dp1p = cross(N, dp1);
+        vec3 T = dp2p * du1.x + dp1p * du2.x, B = dp2p * du1.y + dp1p * du2.y;
+        float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+        float nearB = 1.0 - smoothstep(25.0, 60.0, length(uCamPos - vWPos));
+        N = normalize(mix(N, normalize(T * im * tn.x + B * im * tn.y + N * tn.z), nearB * 0.9));
+        float nl = dot(N, L);
+        amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * ao;
+        col = alb * (uSunCol * max(nl, 0.0) * sh * mix(0.45, 1.0, ao) + amb);
+    }
+    oCol = vec4(finish(col, vWPos), 0.0);
+}
+)";
+
 // ---------------------------------------------------------------- terrain
 static const char* kTerrainVS = R"(#version 300 es
 layout(location=0) in vec3 aPos;
@@ -255,10 +331,11 @@ vec3 tex2(sampler2D t, vec2 p, float s) {
     vec2 q = p / s, r = mat2(0.8, -0.6, 0.6, 0.8) * p / (s * 3.7);
     return lin(mix(texture(t, q).rgb, texture(t, r).rgb, 0.35));
 }
-vec3 triRock(vec3 wp, vec3 n) {
+vec3 triRockS(vec3 wp, vec3 n, float sc) {
     vec3 w = pow(abs(n), vec3(4.0)); w /= dot(w, vec3(1.0));
-    return lin(texture(uTexRock, wp.zy / 5.0).rgb) * w.x + lin(texture(uTexRock, wp.xz / 5.0).rgb) * w.y + lin(texture(uTexRock, wp.xy / 5.0).rgb) * w.z;
+    return lin(texture(uTexRock, wp.zy / sc).rgb) * w.x + lin(texture(uTexRock, wp.xz / sc).rgb) * w.y + lin(texture(uTexRock, wp.xy / sc).rgb) * w.z;
 }
+vec3 triRock(vec3 wp, vec3 n) { return triRockS(wp, n, 5.0); }
 void main() {
     vec3 N = normalize(vN);
     vec2 p = vWPos.xz;
@@ -284,18 +361,34 @@ void main() {
         vec3 rN = triRock(vWPos, N) * 1.35;
         grass = mix(grassF, gN, nearT); dirt = mix(dirtF, dN, nearT); rock = mix(rockF, rN, nearT);
     }
+    // ---- middle / far distance: the same photos at large scales (meadow patches, rock faces and strata on the
+    // mountains), so distant slopes keep detail instead of flat colour; plus fine shading of gullies and ribs
+    if (nearT < 1.0) {
+        float farW = (1.0 - nearT) * (1.0 - smoothstep(2500.0, 4200.0, dist));
+        float gl = dot(tex2(uTexMeadow, p, 28.0), vec3(0.333)) / 0.06;
+        float gl2 = dot(tex2(uTexGrass, p, 95.0), vec3(0.333)) / 0.05;
+        grass *= mix(1.0, clamp(0.55 + 0.25 * gl + 0.2 * gl2, 0.55, 1.5), farW);
+        vec3 rM = triRockS(vWPos, N, 38.0) * 0.6 + triRockS(vWPos, N, 150.0) * 0.4;
+        rock = mix(rock, mix(rockF, rM * 1.35, 0.75), farW);
+        float dl = dot(tex2(uTexDirt, p, 30.0), vec3(0.333)) / 0.04;
+        dirt *= mix(1.0, clamp(0.6 + 0.4 * dl, 0.6, 1.4), farW);
+        // procedural relief shading where the far mesh is coarse (gullies / ribs of ~20 - 80 m)
+        vec2 q = p * 0.045; vec2 e2 = vec2(0.5, 0.0);
+        vec2 gq = vec2(fbm(q + e2.xy) - fbm(q - e2.xy), fbm(q + e2.yx) - fbm(q - e2.yx));
+        N = normalize(N + vec3(gq.x, 0.0, gq.y) * 0.5 * farW * smoothstep(0.08, 0.3, slope));
+    }
     vec3 snow = vec3(0.74, 0.77, 0.83) * (0.9 + 0.1 * n2);
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
     // alpine zone: above the tree line the slopes turn to bare scree and rock, snow caps the jagged peaks
-    float tAlp = smoothstep(270.0, 340.0, vWPos.y + n1 * 40.0);
-    float tSnow = smoothstep(395.0, 470.0, vWPos.y + n1 * 55.0 + (n2 - 0.5) * 25.0) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
-    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(420.0, 560.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
+    float tAlp = smoothstep(225.0, 290.0, vWPos.y + n1 * 35.0);
+    float tSnow = smoothstep(345.0, 420.0, vWPos.y + n1 * 45.0 + (n2 - 0.5) * 22.0) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
+    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(380.0, 480.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
     vec3 alb = mix(grass, dirt, max(tDirt, tAlp * 0.6));
     alb = mix(alb, rock, max(tRock, tAlp * smoothstep(0.08, 0.2, slope + (n2 - 0.5) * 0.1)));
     alb = mix(alb, snow, tSnow);
     // ---- beach: sand along the sea, darker wet sand where the waves run up, sea floor below
-    float yS = vWPos.y + (n1 - 0.5) * 1.2;
+    float yS = vWPos.y + (n1 - 0.5) * 1.2 + (fbm(p * 0.045) - 0.5) * 1.8;   // ragged, uneven shore line
     float tSand = (1.0 - smoothstep(1.4, 2.6, yS)) * (1.0 - smoothstep(0.30, 0.50, slope));
     vec3 sandF = mix(vec3(0.30, 0.26, 0.19), vec3(0.42, 0.37, 0.28), n2) * (0.85 + 0.3 * n3);
     vec3 sand = nearT > 0.0 ? mix(sandF, tex2(uTexDirt, p, 3.0) * vec3(2.3, 2.15, 1.75), nearT * 0.55) : sandF;

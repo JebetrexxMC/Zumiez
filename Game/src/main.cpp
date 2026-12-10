@@ -46,7 +46,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.7.0";
+static const char* kVersion = "v0.8.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -195,7 +195,7 @@ struct App {
     float invYaw = 0;
     std::string toast; float toastT = 0;
     // items in the hands / on the ground
-    GLuint progProp = 0, progScatter = 0;
+    GLuint progProp = 0, progScatter = 0, progTree = 0;
     struct PropGpu { GLuint vao = 0, vbo = 0, ibo = 0; GLsizei n = 0; } props[IT_COUNT];
     int held = -1;                    // hotbar slot in the hands (-1 none)
     int heldPreview = 0;              // item shown in the hands outside the game (harness / previews)
@@ -471,7 +471,7 @@ static GLuint LoadTextureAsset(const std::string& path, int* outW = nullptr, int
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    if (g.maxAniso > 1) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.f, g.maxAniso));
+    if (g.maxAniso > 1) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(16.f, g.maxAniso));   // sharp ground textures toward the horizon
     return t;
 }
 static GLuint LoadTexture(const std::string& name) { return name.empty() ? 0 : LoadTextureAsset("characters/textures/" + name); }
@@ -911,6 +911,7 @@ static bool InitGL()
     }
     g.progProp = LinkProgram(kPropVS, kPropFS);
     g.progScatter = LinkProgram(kScatterVS, kPropFS);
+    g.progTree = LinkProgram(kTreeVS, kTreeFS);
     g.progRain = LinkProgram(kRainVS, kRainFS);
     g.progSteam = LinkProgram(kSteamVS, kSteamFS);
     g.progWater = LinkProgram(kWaterVS, kWaterFS);
@@ -955,7 +956,7 @@ static bool InitGL()
         pg.n = (GLsizei)m.i.size();
     }
     birds::InitGpu();
-    scatter::InitGpu(g.progScatter);
+    scatter::InitGpu(g.progScatter, g.progTree);
     glGenVertexArrays(1, &g.steamVao); glBindVertexArray(g.steamVao);
     glGenBuffers(1, &g.steamVbo); glBindBuffer(GL_ARRAY_BUFFER, g.steamVbo);
     glBufferData(GL_ARRAY_BUFFER, 128 * 5 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
@@ -1451,6 +1452,9 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUseProgram(g.progScatter);
         SetLightUniforms(g.progScatter, v, lightVP, false);
         scatter::Draw(v.eye, v.vp, (float)std::fmod(g.skyTime, 10000.0));
+        glUseProgram(g.progTree);
+        SetLightUniforms(g.progTree, v, lightVP, false);
+        scatter::DrawTrees(v.eye, v.vp, (float)std::fmod(g.skyTime, 10000.0), 0.55f + 0.3f * g.wx.cov + 0.9f * g.wx.rain);
         glEnable(GL_CULL_FACE);
     }
 

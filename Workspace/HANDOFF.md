@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.7.0** (versionCode 8). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.8.0** (versionCode 9). Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -151,6 +151,12 @@ big island offshore (terrain.h `islandHeight`, `edgeCut` breaks the map edge int
 with gorge walls; written to rivers.txt). Spawn avoids rivers. Spawn at
 (0, 0) in a valley on the west side. Caves are impossible in a heightmap (one height per x, z); they need
 separate cave meshes (TODO).
+0.8.0: alpine term halved and heights above 330 m compressed (peak ~489 m, was ~1019 m), ridge domain warp,
+rivers with multi-scale meanders, variable width (rivers.txt lines are "x z halfwidth", every 3rd point), cut
+banks / point bars / gravel bars / floodplain terraces, then hydraulic droplet erosion + thermal weathering in
+`Tools/map/erode.c` (compiled on the fly to /tmp/zumiez_erode.so, `ERODE_N` env = droplets). Regenerate with
+`python3 Tools/map/make_map.py terrain-4904.stl` (~30 s). Terrain shader keeps photo detail far away
+(far/mid detail block, triplanar rock 38/150 m) - alpine 225-290 m, snow 345-480 m.
 
 ### Birds (birds.inl)
 - Species GULL / BUNTING / RAVEN (`kSp`: size, speed, flap rate, wariness, glide share, flock size). Models are
@@ -171,6 +177,13 @@ separate cave meshes (TODO).
   reef noise, not near river mouths.
 - Rendering: `kScatterVS` (per instance position/scale, yaw, sway, y squash, tint + gloss; vertex colour alpha > 0.9
   marks tinted parts) + `kPropFS`. Near trees full mesh (< 150 m), far tiles `TREE_FAR` silhouettes.
+- 0.8.0 trees (`kTreeVS/kTreeFS`, `scatter::DrawTrees`): kinds SPRUCE, PINE, LARCH, OAK, STUMP, LOG, 3 LODs each,
+  built procedurally in scatter.inl (bark tubes + crossed photo spray cards) from `Game/assets/trees/foliage.png`
+  (texture array: spruce, pine, oak, larch sprays) and `bark.jpg` / `bark_n.jpg` (spruce, pine, oak, stump, log),
+  made by `Tools/trees/make_tree_textures.py <polyhaven dir>`; stump.zms / log.zms (ZMS1: nv, ni, pos/nrm/uv,
+  u16 indices) from `Tools/trees/make_tree_meshes.py` (decimated Poly Haven scans, needs pyfqmr). Source assets
+  (CC0, polyhaven.com): fir_tree_01, pine_tree_01, island_tree_02, tree_stump_01, dead_tree_trunk,
+  jolcham_oak_bark_01. LOD per 32 m subcell; harness mode `trees` shoots each kind close up. Tree line 230 + 40 fbm.
 - `scatter::Collide(pos, r)` pushes the player out of trunks and boulders. Harness mode `nature` (forest, flowers,
   rivers, corals, peaks screenshots).
 
@@ -216,3 +229,5 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
   adaptive-performance cloud fix, this Workspace folder.
 - 0.7.0: visible bird flocks, islands + big offshore island, alpine snow peaks (forest photo), taiga trees,
   wild flowers, three rivers with rocks, corals.
+- 0.8.0: photo-textured trees (spruce, pine, larch, oak) + stumps and logs, eroded terrain, natural rivers,
+  sharper far terrain textures, main peak halved.

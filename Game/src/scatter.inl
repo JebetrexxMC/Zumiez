@@ -15,7 +15,7 @@
 namespace scatter {
 
 enum Kind {
-    SPRUCE = 0, LARCH, TREE_FAR,
+    SPRUCE = 0, PINE, LARCH, OAK, STUMP, LOG,
     FL_POPPY, FL_ARCTIC, FL_ROSE, FL_DAISY, FL_BUTTERCUP, FL_FORGETMENOT, FL_FIREWEED, FL_LUPINE, FL_COTTON, FL_HAREBELL,
     ROCK, CO_BRANCH, CO_FAN, CO_BRAIN, CO_TUBE, KIND_N
 };
@@ -43,10 +43,15 @@ static void LoadRivers()
         std::strtof(p, &e); p = e;   // bed depth (unused here)
         const int n = (int)std::strtol(p, &e, 10); p = e;
         float px = 0, pz = 0;
+        // points: x z [half width] (the width changes along the river)
+        float pw = hw;
         for (int k = 0; k < n; ++k) {
             const float x = std::strtof(p, &e); p = e; const float z = std::strtof(p, &e); p = e;
-            if (k) rsegs.push_back({ px, pz, x, z, hw });
-            px = x; pz = z;
+            const char* q = p; while (*q == ' ' || *q == '\t') ++q;
+            float w = hw;
+            if (*q && *q != '\n' && *q != '\r') { w = std::strtof(q, &e); p = e; }
+            if (k) rsegs.push_back({ px, pz, x, z, std::max(w, pw) });
+            px = x; pz = z; pw = w;
         }
     }
     for (int i = 0; i < (int)rsegs.size(); ++i) {
@@ -117,49 +122,235 @@ static void Jag(props::Mesh& m, size_t from, float amt, float phase, int lobes)
         p[0] *= f; p[2] *= f;
     }
 }
-static props::Mesh MakeSpruce()   // ~14 m Norway / Siberian spruce: narrow spire of drooping branch tiers
+// ---- trees: photo textured models -----------------------------------------------------------------------------------
+// Built here from the CC0 Poly Haven photo assets packed by Tools/trees/make_tree_textures.py: every branch is an
+// alpha-tested card showing a whole photographed needle / leaf spray (assets/trees/foliage.png), the trunks and limbs
+// carry the photo bark (bark.jpg + normal map bark_n.jpg). Stumps and fallen logs are decimated Poly Haven scans.
+// Three detail levels per tree: near (every branch), mid (fewer, bigger cards) and far (a few big cards).
+struct TVtx { float p[3], n[3], uv[2], m[4]; };   // m = (texture, ambient occlusion, sway weight, -)
+struct TMesh { std::vector<TVtx> v; std::vector<uint16_t> i; };
+enum { BK_SPRUCE = 0, BK_PINE, BK_OAK, BK_STUMP, BK_LOG };
+enum { LF_SPRUCE = 10, LF_PINE, LF_OAK, LF_LARCH };
+constexpr int kTreeKinds = 6, kLods = 3;
+
+static void TPush(TMesh& m, V3 p, V3 n, float u, float v, float tex, float ao, float sway)
 {
-    props::Mesh m;
-    mseed = 12345u;
-    const V3 bark(0.30f, 0.22f, 0.15f), barkD(0.20f, 0.15f, 0.11f);
-    props::lathe(m, V3(), { { 0.30f, 0.f }, { 0.22f, 2.f }, { 0.12f, 8.f }, { 0.04f, 13.5f } }, { barkD, bark }, 0.05f, 7);
-    const int N = 15;
-    for (int k = 0; k < N; ++k) {
-        const float t = k / (float)(N - 1);
-        const float yb = 0.9f + t * 12.2f, R = 2.6f * std::pow(1.f - t, 0.9f) * (0.85f + 0.3f * mr()) + 0.3f, th = 1.45f - t * 0.55f;
-        const size_t from = m.v.size();
-        props::lathe(m, V3(), { { 0.12f, yb + th * 0.35f }, { R * 0.55f, yb - 0.05f }, { R, yb - 0.45f - R * 0.08f }, { R * 0.72f, yb + th * 0.05f }, { R * 0.32f, yb + th * 0.6f }, { 0.06f, yb + th * 1.3f } },
-                     { V3(0.30f, 0.32f, 0.30f), V3(0.55f, 0.57f, 0.53f), V3(1.0f, 1.0f, 0.95f), V3(0.9f, 0.93f, 0.88f), V3(0.75f, 0.79f, 0.73f), V3(0.68f, 0.72f, 0.66f) }, kTint, 11);
-        Jag(m, from, 0.26f + 0.08f * mr(), k * 1.7f + mr() * 3.f, 4 + (k % 3));
+    n = norm(n);
+    m.v.push_back({ { p.x, p.y, p.z }, { n.x, n.y, n.z }, { u, v }, { tex, ao, sway, 0 } });
+}
+// bark tube from a to b, radii ra / rb; the bark texture tiles every `tile` metres along and around
+static void BarkTube(TMesh& m, V3 a, V3 b, float ra, float rb, int seg, float tex, float tile, float aoA, float aoB, float swayA, float swayB, float v0 = 0)
+{
+    const V3 ax = norm(b - a);
+    const V3 t1 = norm(cross(ax, std::fabs(ax.y) < 0.9f ? V3(0, 1, 0) : V3(1, 0, 0))), t2 = cross(ax, t1);
+    const float L = len(b - a), circ = 2.f * PI * std::max(ra, 0.02f);
+    const float ur = std::max(1.f, std::round(circ / tile));
+    const int rings = std::max(1, (int)std::ceil(L / 1.6f));
+    const uint16_t base = (uint16_t)m.v.size();
+    for (int r = 0; r <= rings; ++r) {
+        const float t = r / (float)rings, rad = ra + (rb - ra) * t;
+        const V3 c = a + (b - a) * t;
+        for (int s = 0; s <= seg; ++s) {
+            const float an = 2.f * PI * s / seg;
+            const V3 d = t1 * std::cos(an) + t2 * std::sin(an);
+            TPush(m, c + d * rad, d + ax * ((ra - rb) / std::max(L, 0.01f)), ur * s / seg, v0 + t * L / tile, tex, aoA + (aoB - aoA) * t, swayA + (swayB - swayA) * t);
+        }
     }
-    props::lathe(m, V3(), { { 0.30f, 13.0f }, { 0.12f, 14.0f }, { 0.01f, 14.9f } }, { V3(0.9f, 0.92f, 0.88f) }, kTint, 6);
+    for (int r = 0; r < rings; ++r)
+        for (int s = 0; s < seg; ++s) {
+            const uint16_t p = base + r * (seg + 1) + s, q = p + 1, u = p + seg + 1, w = u + 1;
+            m.i.insert(m.i.end(), { p, q, u, q, w, u });
+        }
+}
+// a branch card: the photo spray starts at `base` and runs along `dir` for L metres (texture u), W wide (v); it droops
+// and is folded a little along its stem (an umbrella shape, so it does not vanish edge-on). Normals blend toward
+// "outward from the crown centre" so the crown is lit as one soft volume.
+static void Card(TMesh& m, V3 base, V3 dir, float L, float W, float rise, float droop, float roll, float fold, int seg, float tex,
+                 V3 crownC, float aoIn, float aoOut, float sway, float vC = 0.5f, float u0 = 0.015f)
+{
+    const V3 d = norm(dir);
+    V3 side = cross(d, V3(0, 1, 0)); if (len(side) < 1e-3f) side = V3(1, 0, 0); side = norm(side);
+    V3 up = cross(side, d);
+    const float cr = std::cos(roll), sr = std::sin(roll);
+    const V3 s2 = side * cr + up * sr; up = norm(cross(s2, d)); side = s2;
+    const uint16_t base0 = (uint16_t)m.v.size();
+    for (int i = 0; i <= seg; ++i) {
+        const float t = i / (float)seg;
+        const V3 c = base + d * (L * t) + up * (L * (rise * t - droop * t * t));
+        for (int j = 0; j < 3; ++j) {
+            const float vv = j == 0 ? 0.f : j == 1 ? vC : 1.f;
+            const float off = (vv - vC) * W;
+            const V3 p = c + side * off - up * (std::fabs(off) * fold);
+            V3 out = p - crownC; out.y *= 0.6f;
+            V3 n = norm(up) * (up.y >= 0 ? 1.f : -1.f);
+            n = norm(n * 0.35f + norm(out) * 0.65f);
+            TPush(m, p, n, u0 + (0.985f - u0) * t, vv, tex, aoIn + (aoOut - aoIn) * t, sway * (0.3f + 0.7f * t));
+        }
+    }
+    for (int i = 0; i < seg; ++i)
+        for (int j = 0; j < 2; ++j) {
+            const uint16_t a = base0 + i * 3 + j, b = a + 1, c = a + 3, e = c + 1;
+            m.i.insert(m.i.end(), { a, c, b, b, c, e });
+        }
+}
+// conifers: spruce (dense drooping whorls), larch (open, airy), pine (tall bare trunk, crown on top)
+struct ConiferSpec { float H, rBase, crownLo, crownR, whorl, perWhorl, droop, rise, cardW; float bark, leaf; };
+static TMesh MakeConifer(const ConiferSpec& c, int lod, uint32_t seed)
+{
+    TMesh m;
+    mseed = seed;
+    const int seg = lod == 0 ? 9 : lod == 1 ? 6 : 4;
+    BarkTube(m, V3(0, -0.4f, 0), V3(0, c.H * 0.97f, 0), c.rBase, 0.03f, seg, c.bark, 1.1f, 0.55f, 0.85f, 0.f, 0.3f);
+    if (lod == 0) {   // root flare
+        for (int k = 0; k < 4; ++k) {
+            const float a = k * 1.57f + 0.4f;
+            BarkTube(m, V3(0, 0.55f, 0), V3(std::cos(a) * c.rBase * 2.6f, -0.12f, std::sin(a) * c.rBase * 2.6f), c.rBase * 0.55f, c.rBase * 0.15f, 5, c.bark, 1.1f, 0.5f, 0.45f, 0, 0);
+        }
+    }
+    // every branch is a flat spray (seen from above / below) crossed with an upright one along the same stem (seen
+    // from the side), so the crown looks full from every angle; the far levels have fewer, bigger branches
+    const float step = c.whorl * (lod == 0 ? 1.f : lod == 1 ? 1.9f : 3.2f);
+    const int per = std::max(3, (int)std::round(c.perWhorl * (lod == 0 ? 1.f : lod == 1 ? 0.8f : 0.7f)));
+    const float scaleL = lod == 0 ? 1.f : lod == 1 ? 1.08f : 1.15f;
+    const float wMul = lod == 0 ? 1.f : lod == 1 ? 1.35f : 1.9f;
+    const int segs = lod == 0 ? 3 : lod == 1 ? 2 : 1;
+    const V3 crownC(0, c.crownLo + (c.H - c.crownLo) * 0.4f, 0);
+    float rot = mr() * 6.28f;
+    for (float y = c.crownLo; y < c.H - 0.5f; y += step * (0.8f + 0.4f * mr())) {
+        const float t = (y - c.crownLo) / (c.H - c.crownLo);
+        const float R = c.crownR * std::pow(1.f - t, 0.85f) * (0.85f + 0.3f * mr()) + 0.35f;
+        rot += 2.4f;   // golden angle between the whorls
+        for (int k = 0; k < per; ++k) {
+            const float a = rot + 6.283f * k / per + (mr() - 0.5f) * 0.6f;
+            const V3 dir(std::cos(a), 0, std::sin(a));
+            const float L = R * scaleL * (0.85f + 0.3f * mr());
+            const float dro = c.droop * (1.f - 0.6f * t) * (0.8f + 0.4f * mr());
+            const float ao0 = 0.18f + 0.35f * t, ao1 = 0.55f + 0.45f * t;
+            const float W = L * 0.5f * c.cardW * wMul;
+            Card(m, V3(0, y, 0) + dir * 0.05f, dir, L, W, c.rise, dro, (mr() - 0.5f) * 0.8f, 0.3f, segs, c.leaf, crownC, ao0, ao1, 1.f);
+            if (lod < 2 || (k & 1) == 0)
+                Card(m, V3(0, y, 0) + dir * 0.05f, dir, L * 0.95f, W * 0.8f, c.rise, dro, 1.571f + (mr() - 0.5f) * 0.5f, 0.1f, segs, c.leaf, crownC, ao0, ao1, 1.f);
+        }
+    }
+    // leader: crossed upright sprays at the top
+    for (int k = 0; k < (lod == 2 ? 1 : 2); ++k) {
+        const float a = k * 1.571f + 0.3f;
+        Card(m, V3(0, c.H - 1.6f, 0), V3(std::cos(a) * 0.08f, 1, std::sin(a) * 0.08f), 1.9f, 0.9f, 0.f, 0.f, 1.571f, 0.f, 2, c.leaf, crownC, 0.8f, 1.f, 1.f);
+    }
+    if (lod == 0 && c.crownLo > 4.f) {   // dead branch stubs on the bare trunk
+        for (float y = 1.8f; y < c.crownLo; y += 0.9f + mr()) {
+            const float a = mr() * 6.28f;
+            BarkTube(m, V3(0, y, 0), V3(std::cos(a) * (0.5f + mr() * 0.6f), y - 0.15f + mr() * 0.3f, std::sin(a) * (0.5f + mr() * 0.6f)), 0.035f, 0.01f, 3, c.bark, 0.6f, 0.5f, 0.6f, 0, 0);
+        }
+    }
     return m;
 }
-static props::Mesh MakeLarch()   // Siberian larch: taller bare trunk, open, airy tiers (golden in autumn)
+// pine: Scots pine, crown of up-curved limbs with needle tufts at their ends
+static TMesh MakePine(int lod)
 {
-    props::Mesh m;
-    const V3 bark(0.36f, 0.25f, 0.17f);
-    props::lathe(m, V3(), { { 0.28f, 0.f }, { 0.2f, 3.f }, { 0.1f, 10.f }, { 0.03f, 14.f } }, { bark }, 0.05f, 7);
-    mseed = 777u;
-    const int N = 11;
-    for (int k = 0; k < N; ++k) {
-        const float t = k / (float)(N - 1);
-        const float yb = 2.6f + t * 10.4f, R = 2.1f * (1.f - t) * (0.7f + 0.5f * mr()) + 0.3f, th = 1.1f - t * 0.4f;
-        const size_t from = m.v.size();
-        props::lathe(m, V3(), { { 0.12f, yb + th * 0.3f }, { R, yb - 0.3f }, { R * 0.6f, yb + th * 0.3f }, { 0.06f, yb + th * 1.1f } },
-                     { V3(0.45f, 0.45f, 0.43f), V3(1.f, 1.f, 0.96f), V3(0.85f, 0.85f, 0.8f), V3(0.7f, 0.7f, 0.66f) }, kTint, 9);
-        Jag(m, from, 0.38f, k * 2.3f + mr() * 3.f, 3 + (k & 1));
+    TMesh m;
+    mseed = 4242u;
+    const float H = 19.f;
+    const int seg = lod == 0 ? 9 : lod == 1 ? 6 : 4;
+    BarkTube(m, V3(0, -0.4f, 0), V3(0, H * 0.96f, 0), 0.36f, 0.04f, seg, BK_PINE, 1.2f, 0.6f, 0.9f, 0.f, 0.3f);
+    const V3 crownC(0, 15.f, 0);
+    const int limbs = lod == 0 ? 28 : lod == 1 ? 16 : 10;
+    for (int k = 0; k < limbs; ++k) {
+        const float t = k / (float)(limbs - 1);
+        const float y = 9.5f + 8.5f * t + mr() * 0.5f, a = k * 2.4f + mr() * 0.5f;
+        const float L = (3.4f * (1.f - t) + 1.0f) * (0.8f + 0.4f * mr());
+        const V3 dir = norm(V3(std::cos(a), 0.35f + 0.5f * t, std::sin(a)));
+        const V3 tip = V3(0, y, 0) + dir * L;
+        if (lod < 2) BarkTube(m, V3(0, y, 0), tip, 0.09f * (1.f - t * 0.5f), 0.03f, 4, BK_PINE, 0.6f, 0.6f, 0.85f, 0.3f, 0.6f);
+        // needle tufts: only the needled end of the photo spray (u from 0.45), several crossed around the limb end
+        const int cards = lod == 0 ? 8 : lod == 1 ? 5 : 3;
+        for (int c = 0; c < cards; ++c) {
+            const float b = a + (mr() - 0.5f) * 2.2f;
+            const V3 d2 = norm(dir * 0.8f + V3(std::cos(b), 0.3f + 0.6f * mr(), std::sin(b)) * 0.7f);
+            const float cl = (lod == 0 ? 2.6f : lod == 1 ? 3.1f : 3.8f) * (0.8f + 0.4f * mr());
+            Card(m, tip - d2 * (cl * 0.45f), d2, cl, cl * 0.95f, 0.1f, 0.12f, mr() * 3.14f, 0.15f, lod == 2 ? 1 : 2, LF_PINE, crownC, 0.45f, 1.f, 1.f, 0.5f, 0.45f);
+        }
     }
-    props::lathe(m, V3(), { { 0.22f, 13.4f }, { 0.01f, 14.6f } }, { V3(0.9f, 0.9f, 0.86f) }, kTint, 6);
+    Card(m, V3(0, H - 1.5f, 0), V3(0.05f, 1, 0), 2.2f, 1.9f, 0, 0, 1.57f, 0, 2, LF_PINE, crownC, 0.8f, 1.f, 1.f, 0.5f, 0.45f);
+    if (lod == 0)
+        for (float y = 2.f; y < 10.5f; y += 1.0f + mr()) {
+            const float a = mr() * 6.28f;
+            BarkTube(m, V3(0, y, 0), V3(std::cos(a) * 0.6f, y - 0.1f, std::sin(a) * 0.6f), 0.035f, 0.01f, 3, BK_PINE, 0.6f, 0.5f, 0.6f, 0, 0);
+        }
     return m;
 }
-static props::Mesh MakeTreeFar()   // silhouette for far tiles (~60 triangles)
+// oak: short thick trunk, crooked limbs splitting twice, a broad round crown of photo leaf sprays at the limb ends
+static void OakLimb(TMesh& m, V3 a, V3 dir, float L, float r, int depth, int lod, V3 crownC, std::vector<std::pair<V3, V3>>& ends)
 {
-    props::Mesh m;
-    props::lathe(m, V3(), { { 0.3f, 0.f }, { 0.2f, 2.f } }, { V3(0.26f, 0.2f, 0.14f) }, 0.05f, 5);
-    props::lathe(m, V3(), { { 0.1f, 1.5f }, { 2.8f, 1.8f }, { 1.5f, 5.5f }, { 1.9f, 5.8f }, { 0.8f, 9.8f }, { 1.0f, 10.0f }, { 0.04f, 14.6f } },
-                 { V3(0.75f, 0.78f, 0.72f), V3(1.f, 1.f, 0.95f), V3(0.85f, 0.88f, 0.82f), V3(1.f, 1.f, 0.95f), V3(0.85f, 0.88f, 0.82f), V3(1.f, 1.f, 0.95f), V3(0.9f, 0.9f, 0.86f) }, kTint, 6);
+    V3 b = a + dir * L;
+    BarkTube(m, a, b, r, r * 0.68f, depth == 0 ? (lod == 0 ? 8 : 5) : (lod == 0 ? 6 : 4), BK_OAK, 1.2f, 0.45f, 0.65f, 0.05f * depth, 0.05f * (depth + 1));
+    if (depth >= (lod == 0 ? 2 : 1)) { ends.push_back({ b, dir }); return; }
+    const int n = depth == 0 ? 3 : 2 + (mr() < 0.5f);
+    for (int k = 0; k < n; ++k) {
+        const float az = std::atan2(dir.z, dir.x) + (k - (n - 1) * 0.5f) * 0.9f + (mr() - 0.5f) * 0.6f;
+        const float el = 0.25f + 0.5f * mr() - depth * 0.15f;
+        V3 d2 = norm(V3(std::cos(az), el, std::sin(az)));
+        OakLimb(m, b, d2, L * (0.6f + 0.15f * mr()), r * 0.62f, depth + 1, lod, crownC, ends);
+        if (depth == 1) ends.push_back({ b + d2 * (L * 0.3f), d2 });   // sprays along the limbs too
+    }
+}
+static TMesh MakeOak(int lod)
+{
+    TMesh m;
+    mseed = 9091u;
+    const V3 crownC(0, 8.5f, 0);
+    BarkTube(m, V3(0, -0.4f, 0), V3(0.15f, 3.6f, 0.05f), 0.62f, 0.46f, lod == 0 ? 10 : 6, BK_OAK, 1.2f, 0.5f, 0.6f, 0, 0.02f);
+    if (lod == 0)
+        for (int k = 0; k < 5; ++k) {
+            const float a = k * 1.26f + 0.2f;
+            BarkTube(m, V3(0, 0.8f, 0), V3(std::cos(a) * 1.5f, -0.15f, std::sin(a) * 1.5f), 0.32f, 0.08f, 5, BK_OAK, 1.2f, 0.45f, 0.4f, 0, 0);
+        }
+    std::vector<std::pair<V3, V3>> ends;
+    for (int k = 0; k < 4; ++k) {
+        const float a = k * 1.65f + 0.3f + mr() * 0.4f;
+        OakLimb(m, V3(0.15f, 3.3f + k * 0.35f, 0.05f), norm(V3(std::cos(a), 0.9f + 0.3f * mr(), std::sin(a))), 3.4f + mr(), 0.3f, 0, lod, crownC, ends);
+    }
+    OakLimb(m, V3(0.15f, 3.5f, 0.05f), norm(V3(0.1f, 1, -0.1f)), 3.2f, 0.28f, 0, lod, crownC, ends);
+    const int perEnd = lod == 0 ? 11 : lod == 1 ? 10 : 6;
+    const float cl = lod == 0 ? 2.9f : lod == 1 ? 3.6f : 4.8f;
+    for (auto& e : ends) {
+        for (int k = 0; k < perEnd; ++k) {
+            V3 d = norm(e.second * 0.6f + V3(mr() - 0.5f, mr() * 0.9f - 0.3f, mr() - 0.5f) * 1.6f);
+            V3 out = norm(e.first - crownC);
+            const float ao = clampf(0.35f + 0.65f * (len(e.first - crownC) / 6.f), 0.3f, 1.f) * (0.75f + 0.25f * std::max(0.f, out.y));
+            Card(m, e.first - d * (cl * 0.25f), d, cl * (0.8f + 0.4f * mr()), cl * 0.55f, 0.05f, 0.2f, (mr() - 0.5f) * 2.f, 0.12f, 2, LF_OAK, crownC, ao * 0.7f, ao, 1.f, 0.62f);
+        }
+    }
     return m;
+}
+// decimated scans (stump.zms / log.zms)
+static TMesh LoadScan(const char* path, float tex)
+{
+    TMesh m;
+    const std::vector<uint8_t> d = LoadAsset(path);
+    if (d.size() < 12 || std::memcmp(d.data(), "ZMS1", 4)) { ZERR("%s: load failed", path); return m; }
+    uint32_t nv, ni; std::memcpy(&nv, d.data() + 4, 4); std::memcpy(&ni, d.data() + 8, 4);
+    if (d.size() < 12 + nv * 32 + ni * 2) return m;
+    const float* f = (const float*)(d.data() + 12);
+    for (uint32_t k = 0; k < nv; ++k, f += 8) {
+        const float ao = clampf(0.55f + f[1] * 0.9f, 0.5f, 1.f);
+        m.v.push_back({ { f[0], f[1], f[2] }, { f[3], f[4], f[5] }, { f[6], f[7] }, { tex, ao, 0, 0 } });
+    }
+    m.i.resize(ni); std::memcpy(m.i.data(), d.data() + 12 + nv * 32, ni * 2);
+    return m;
+}
+static TMesh MakeTree(int kind, int lod)
+{
+    static const ConiferSpec spruce{ 16.f, 0.34f, 0.9f, 3.0f, 0.42f, 5.f, 0.32f, 0.08f, 1.0f, (float)BK_SPRUCE, (float)LF_SPRUCE };
+    static const ConiferSpec larch{ 17.f, 0.32f, 3.2f, 2.6f, 0.62f, 4.f, 0.12f, 0.12f, 1.0f, (float)BK_SPRUCE, (float)LF_LARCH };
+    switch (kind) {
+    case SPRUCE: return MakeConifer(spruce, lod, 12345u);
+    case LARCH: return MakeConifer(larch, lod, 777u);
+    case PINE: return MakePine(lod);
+    case OAK: return MakeOak(lod);
+    case STUMP: return LoadScan("trees/stump.zms", BK_STUMP);
+    default: return LoadScan("trees/log.zms", BK_LOG);
+    }
 }
 
 struct FlowerLook { V3 petal, centre; float h, petalL, petalW, cup; int petals, heads; int style; };   // style 0 cup, 1 spike, 2 tuft, 3 bell
@@ -318,10 +509,10 @@ static GLuint vao = 0, prog = 0;
 
 // ---- placement ---------------------------------------------------------------------------------------------------
 enum LayerId { L_TREE = 0, L_FLOWER, L_ROCK, L_CORAL, LAYER_N };
-struct Tile { int tx, tz; GLuint vbo = 0; int first[KIND_N] = {}, count[KIND_N] = {}; V3 center; float radius = 0; std::vector<Inst> cpu; };
+struct Tile { int tx, tz; GLuint vbo = 0; int first[KIND_N] = {}, count[KIND_N] = {}; int sub[kTreeKinds][17] = {}; V3 center; float radius = 0; std::vector<Inst> cpu; };   // sub: tree instances per 32 m cell (4 x 4)
 struct Layer { float size, radius; int kLo, kHi; std::unordered_map<int64_t, Tile> tiles; };
 static Layer layers[LAYER_N] = {
-    { 128.f, 1000.f, SPRUCE, LARCH + 1, {} },
+    { 128.f, 1000.f, SPRUCE, LOG + 1, {} },
     { 24.f, 62.f, FL_POPPY, FL_HAREBELL + 1, {} },
     { 64.f, 380.f, ROCK, ROCK + 1, {} },
     { 32.f, 90.f, CO_BRANCH, CO_TUBE + 1, {} },
@@ -331,7 +522,7 @@ static float qualityMul = 1.f;
 struct Rng { uint32_t s; float operator()() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s & 0xffffff) / 16777216.f; } };
 static Inst MakeInst(float x, float y, float z, float s, float yaw, float sway, float squash, V3 tint, float gloss)
 {
-    return Inst{ { x, y, z, s }, { yaw, sway, squash, 0 }, { tint.x, tint.y, tint.z, gloss } };
+    return Inst{ { x, y, z, s }, { yaw, sway, squash, gloss }, { tint.x, tint.y, tint.z, gloss } };   // b.w: tree kind (collisions)
 }
 static V3 Mix3(V3 a, V3 b, float t) { return a + (b - a) * t; }
 
@@ -339,7 +530,7 @@ static V3 Mix3(V3 a, V3 b, float t) { return a + (b - a) * t; }
 static float ForestAt(float x, float z, float h, float slope)
 {
     if (h < 5.f) return 0.f;
-    const float tl = 255.f + 45.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);   // tree line
+    const float tl = 230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);   // tree line
     if (h > tl) return 0.f;
     const float rough = std::fabs(terrain::heightAt(x + 35.f, z) + terrain::heightAt(x - 35.f, z) + terrain::heightAt(x, z + 35.f) + terrain::heightAt(x, z - 35.f) - 4.f * h) * 0.03f;
     float f = smooth01((slope - 0.07f) / 0.16f) * 0.9f + smooth01(rough - 0.25f) * 0.5f + smooth01((h - 70.f) / 90.f) * 0.35f;
@@ -373,24 +564,49 @@ static void BuildTile(int L, Tile& t)
     if (L == L_TREE) {
         tile(6.5f, [&](float x, float z) {
             const float pr = r(), h0 = terrain::heightAt(x, z);
-            if (h0 < 4.f || h0 > 320.f) return;
+            if (h0 < 4.f || h0 > 300.f) return;
             float h; const float s = SlopeAt(x, z, h0, h);
             const float f = ForestAt(x, z, h, s) * 0.85f;
-            if (pr >= f) return;
-            if (RiverDist(x, z) < 7.f) return;
-            const float y = terrain::groundAt(x, z) - 0.15f;
-            const float tl = 255.f + 45.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);
+            // oak groves on the low, gentle ground (the groves of the flat fields), single oaks out on the meadows
+            const float grove = smooth01((terrain::fbm(x * 0.006f - 4.f, z * 0.006f + 9.f, 3) - 0.30f) / 0.12f) * smooth01((140.f - h) / 30.f) * (1.f - smooth01((s - 0.12f) / 0.1f));
+            const float rd = RiverDist(x, z);
+            const float y0 = terrain::groundAt(x, z);
+            if (pr >= f) {
+                if (h < 130.f && s < 0.1f && rd > 14.f && pr > 0.994f && ForestAt(x, z, h, s) < 0.2f)
+                    by[OAK].push_back(MakeInst(x, y0 - 0.2f, z, 0.85f + 0.35f * r(), r() * 6.283f, 0.00012f, 0.92f + 0.16f * r(), V3(0.95f + 0.1f * r(), 1.f, 0.9f + 0.1f * r()), OAK));
+                return;
+            }
+            if (rd < 7.f) return;
+            const float tl = 230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);
             const float sc = (0.55f + 0.7f * r()) * (0.55f + 0.45f * smooth01((tl - h) / 70.f));   // stunted near the tree line
+            const float u = r();
+            if (u < 0.03f) { by[STUMP].push_back(MakeInst(x, y0 - 0.06f, z, 0.75f + 0.5f * r(), r() * 6.283f, 0.f, 0.8f + 0.4f * r(), V3(1, 1, 1), STUMP)); return; }
+            if (u < 0.065f) { if (s < 0.22f) by[LOG].push_back(MakeInst(x, y0 - 0.12f - s * 1.5f, z, 1.9f + 0.8f * r(), r() * 6.283f, 0.f, 1.f, V3(1, 1, 1), LOG)); return; }
+            if (grove > 0.5f && r() < 0.75f) {
+                by[OAK].push_back(MakeInst(x, y0 - 0.2f, z, 0.75f + 0.4f * r(), r() * 6.283f, 0.00012f, 0.9f + 0.2f * r(), V3(0.92f + 0.12f * r(), 1.f, 0.88f + 0.12f * r()), OAK));
+                return;
+            }
             const float larchP = 0.07f + 0.25f * smooth01((terrain::fbm(x * 0.004f + 30.f, z * 0.004f, 2) - 0.2f) / 0.25f);
-            if (r() < larchP) {
-                const V3 gold = Mix3(V3(0.56f, 0.42f, 0.16f), V3(0.70f, 0.54f, 0.20f), r());
-                by[LARCH].push_back(MakeInst(x, y, z, sc, r() * 6.283f, 0.0004f, 0.95f + r() * 0.15f, Mix3(gold, V3(0.36f, 0.40f, 0.15f), r() * r() * 0.6f), 0.06f));
+            const float pineP = 0.12f * smooth01((170.f - h) / 60.f) * (1.f - smooth01((s - 0.3f) / 0.2f)) + 0.08f * smooth01((terrain::fbm(x * 0.005f - 17.f, z * 0.005f + 3.f, 2) - 0.25f) / 0.2f);
+            const float v = r();
+            const float y = y0 - 0.15f;
+            if (v < larchP) {
+                by[LARCH].push_back(MakeInst(x, y, z, sc, r() * 6.283f, 0.0004f, 0.95f + r() * 0.15f, Mix3(V3(1.0f, 0.95f, 0.85f), V3(0.8f, 1.0f, 0.75f), r() * r()), LARCH));
+            } else if (v < larchP + pineP) {
+                by[PINE].push_back(MakeInst(x, y, z, sc * 0.95f, r() * 6.283f, 0.00025f, 0.9f + r() * 0.2f, Mix3(V3(0.95f, 1.0f, 0.9f), V3(1.05f, 1.0f, 0.85f), r()), PINE));
             } else {
-                const V3 c = Mix3(V3(0.11f, 0.17f, 0.10f), V3(0.16f, 0.23f, 0.12f), r());
-                const V3 fir(0.10f, 0.17f, 0.14f);
-                by[SPRUCE].push_back(MakeInst(x, y, z, sc, r() * 6.283f, 0.0003f, 0.9f + r() * 0.25f, r() < 0.25f ? fir : c, 0.06f));
+                const float g = 0.85f + 0.3f * r();
+                by[SPRUCE].push_back(MakeInst(x, y, z, sc, r() * 6.283f, 0.0003f, 0.9f + r() * 0.25f, r() < 0.25f ? V3(0.8f * g, 0.95f * g, 0.95f * g) : V3(g, g, g * 0.95f), SPRUCE));
             }
         });
+        // group the instances of each kind by 32 m cell, so the detail level can be picked per cell
+        for (int k = 0; k < kTreeKinds; ++k) {
+            auto cellOf = [&](const Inst& i) { return std::clamp((int)((i.a[0] - ox) / 32.f), 0, 3) + 4 * std::clamp((int)((i.a[2] - oz) / 32.f), 0, 3); };
+            std::stable_sort(by[k].begin(), by[k].end(), [&](const Inst& p, const Inst& q) { return cellOf(p) < cellOf(q); });
+            int n = 0;
+            for (int c = 0; c < 16; ++c) { t.sub[k][c] = n; while (n < (int)by[k].size() && cellOf(by[k][n]) == c) ++n; }
+            t.sub[k][16] = n;
+        }
     } else if (L == L_FLOWER) {
         tile(0.7f / std::sqrt(qualityMul), [&](float x, float z) {
             const float pr = r();
@@ -398,7 +614,7 @@ static void BuildTile(int L, Tile& t)
             const float dens = smooth01((patch + 0.1f) / 0.35f) * 0.7f + 0.05f;
             if (pr >= dens) return;
             const float h0 = terrain::heightAt(x, z);
-            if (h0 < 3.2f || h0 > 270.f) return;
+            if (h0 < 3.2f || h0 > 250.f) return;
             float h; const float s = SlopeAt(x, z, h0, h);
             if (s > 0.075f) return;                                    // flat fields only
             if (ForestAt(x, z, h, s) > 0.3f || RiverDist(x, z) < 6.f) return;
@@ -423,7 +639,7 @@ static void BuildTile(int L, Tile& t)
             const float h0 = terrain::heightAt(x, z);
             float h; const float s = SlopeAt(x, z, h0, h);
             if (p == 0.f) {
-                if (h > 270.f) { p = 0.03f; smin = 0.6f; smax = 2.2f; }                        // scree above the tree line
+                if (h > 235.f) { p = 0.03f; smin = 0.6f; smax = 2.2f; }                        // scree above the tree line
                 else if (s > 0.35f && h > 20.f) { p = 0.012f; smin = 0.8f; smax = 2.8f; }        // boulders on the slopes
                 else if (h > 0.2f && h < 2.4f) { p = 0.004f; smin = 0.3f; smax = 1.2f; }         // beach stones
                 else if (h < -1.f && h > -12.f) { p = 0.004f; smin = 0.5f; smax = 1.8f; }        // sea floor
@@ -458,7 +674,7 @@ static void BuildTile(int L, Tile& t)
     float ymin = 1e9f, ymax = -1e9f;
     for (int k = ly.kLo; k < ly.kHi; ++k) {
         t.first[k] = (int)all.size(); t.count[k] = (int)by[k].size();
-        for (const Inst& i : by[k]) { all.push_back(i); ymin = std::min(ymin, i.a[1]); ymax = std::max(ymax, i.a[1] + i.a[3] * (L == L_TREE ? 15.f : 1.5f)); }
+        for (const Inst& i : by[k]) { all.push_back(i); ymin = std::min(ymin, i.a[1]); ymax = std::max(ymax, i.a[1] + i.a[3] * (L == L_TREE ? 19.f : 1.5f)); }
     }
     if (all.empty()) { ymin = ymax = 0; }
     t.center = V3(ox + S * 0.5f, (ymin + ymax) * 0.5f, oz + S * 0.5f);
@@ -532,7 +748,18 @@ static void Collide(V3& pos, float rad)
             auto it = ly.tiles.find(CellKey(tx + dx, tz + dz));
             if (it == ly.tiles.end()) continue;
             for (const Inst& i : it->second.cpu) {
-                const float rr = L == L_TREE ? 0.3f * i.a[3] + rad : (i.a[3] < 0.9f ? -1.f : 0.75f * i.a[3] + rad);
+                const int kind = (int)i.b[3];
+                if (L == L_TREE && kind == LOG) {   // fallen log: push out of the capsule along its axis
+                    if (pos.y > i.a[1] + 0.55f * i.a[3] * 0.28f + 0.4f) continue;
+                    const float c = std::cos(i.b[0]), sn = std::sin(i.b[0]);
+                    const float ax = c, az = -sn, half = 1.5f * i.a[3];
+                    const float ex = pos.x - i.a[0], ez = pos.z - i.a[2];
+                    const float tt = std::clamp(ex * ax + ez * az, -half, half);
+                    const float qx = ex - ax * tt, qz = ez - az * tt, d2 = qx * qx + qz * qz, rr = 0.15f * i.a[3] + rad;
+                    if (d2 < rr * rr && d2 > 1e-8f) { const float d = std::sqrt(d2), k = (rr - d) / d; pos.x += qx * k; pos.z += qz * k; }
+                    continue;
+                }
+                const float rr = L == L_TREE ? (kind == OAK ? 0.55f : kind == STUMP ? 0.55f : 0.3f) * i.a[3] + rad : (i.a[3] < 0.9f ? -1.f : 0.75f * i.a[3] + rad);
                 if (rr <= 0) continue;
                 if (L == L_ROCK && pos.y > i.a[1] + i.a[3] * i.b[2] * 0.8f) continue;   // standing on top of / above it
                 const float ex = pos.x - i.a[0], ez = pos.z - i.a[2], d2 = ex * ex + ez * ez;
@@ -543,17 +770,91 @@ static void Collide(V3& pos, float rad)
 }
 
 // ---- GPU ----------------------------------------------------------------------------------------------------------
-static void InitGpu(GLuint program)
+// texture array from a vertical strip of `layers` square-ish images; for cut-out foliage the mip maps keep the alpha
+// coverage of the full size image (otherwise the branch cards thin out and vanish in the distance)
+static GLuint LoadArray(const char* path, int layers, bool coverage)
 {
-    prog = program;
+    const std::vector<uint8_t> d = LoadAsset(path);
+    if (d.empty()) { ZERR("%s: load failed", path); return 0; }
+    int w, h, n;
+    uint8_t* px = stbi_load_from_memory(d.data(), (int)d.size(), &w, &h, &n, 4);
+    if (!px) { ZERR("%s: decode failed", path); return 0; }
+    const int lh = h / layers;
+    int levels = 1; while ((std::max(w, lh) >> levels) > 0) ++levels;
+    GLuint t; glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, t);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, levels, GL_RGBA8, w, lh, layers);
+    std::vector<uint8_t> cur(px, px + (size_t)w * h * 4), nxt;
+    stbi_image_free(px);
+    std::vector<float> cov0(layers, 0.f);
+    auto coverageOf = [&](const std::vector<uint8_t>& im, int W, int Hh, int L, float k) {
+        size_t c = 0; const uint8_t* q = im.data() + (size_t)L * W * Hh * 4;
+        for (int i = 0; i < W * Hh; ++i) c += q[i * 4 + 3] * k >= 107.f;   // the shader cuts at 0.42
+        return c / (float)(W * Hh);
+    };
+    int cw = w, ch = lh;
+    if (coverage) for (int L = 0; L < layers; ++L) cov0[L] = coverageOf(cur, cw, ch, L, 1.f);
+    for (int lv = 0; lv < levels; ++lv) {
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, lv, 0, 0, 0, cw, ch, layers, GL_RGBA, GL_UNSIGNED_BYTE, cur.data());
+        if (lv + 1 == levels) break;
+        const int nw = std::max(1, cw / 2), nh = std::max(1, ch / 2);
+        nxt.assign((size_t)nw * nh * layers * 4, 0);
+        for (int L = 0; L < layers; ++L)
+            for (int y = 0; y < nh; ++y) for (int x = 0; x < nw; ++x)
+                for (int c = 0; c < 4; ++c) {
+                    int sum = 0;
+                    for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+                        const int sx = std::min(cw - 1, x * 2 + dx), sy = std::min(ch - 1, y * 2 + dy);
+                        sum += cur[(((size_t)L * ch + sy) * cw + sx) * 4 + c];
+                    }
+                    nxt[(((size_t)L * nh + y) * nw + x) * 4 + c] = (uint8_t)((sum + 2) / 4);
+                }
+        if (coverage)
+            for (int L = 0; L < layers; ++L) {
+                float lo = 0.5f, hi = 6.f;
+                for (int it = 0; it < 10; ++it) { const float m = (lo + hi) * 0.5f; (coverageOf(nxt, nw, nh, L, m) < cov0[L] ? lo : hi) = m; }
+                uint8_t* q = nxt.data() + (size_t)L * nw * nh * 4;
+                for (int i = 0; i < nw * nh; ++i) q[i * 4 + 3] = (uint8_t)std::min(255.f, q[i * 4 + 3] * hi);
+            }
+        cur.swap(nxt); cw = nw; ch = nh;
+    }
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, coverage ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, coverage ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    if (g.maxAniso > 1) glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.f, g.maxAniso));
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    return t;
+}
+struct TreeGpu { GLuint vbo = 0, ibo = 0; GLsizei n = 0; };
+static TreeGpu tmesh[kTreeKinds][kLods];
+static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0;
+static int treeTris = 0;
+static void InitGpu(GLuint program, GLuint treeProgram)
+{
+    prog = program; treeProg = treeProgram;
     LoadRivers();
     glGenVertexArrays(1, &vao);
-    for (int k = 0; k < KIND_N; ++k) {
+    glGenVertexArrays(1, &treeVao);
+    texLeaf = LoadArray("trees/foliage.png", 4, true);
+    texBark = LoadArray("trees/bark.jpg", 5, false);
+    texBarkN = LoadArray("trees/bark_n.jpg", 5, false);
+    for (int k = 0; k < kTreeKinds; ++k)
+        for (int l = 0; l < kLods; ++l) {
+            const TMesh m = (k == STUMP || k == LOG) && l > 0 ? TMesh() : MakeTree(k, l);
+            TreeGpu& t = tmesh[k][l];
+            if (m.v.empty()) { t = tmesh[k][0]; continue; }   // stumps / logs: one level
+            glGenBuffers(1, &t.vbo); glGenBuffers(1, &t.ibo);
+            glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+            glBufferData(GL_ARRAY_BUFFER, m.v.size() * sizeof(TVtx), m.v.data(), GL_STATIC_DRAW);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t.ibo);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * 2, m.i.data(), GL_STATIC_DRAW);
+            t.n = (GLsizei)m.i.size();
+            ZLOG("tree %d lod %d: %d verts, %d tris", k, l, (int)m.v.size(), (int)m.i.size() / 3);
+        }
+    for (int k = FL_POPPY; k < KIND_N; ++k) {
         props::Mesh m;
-        if (k == SPRUCE) m = MakeSpruce();
-        else if (k == LARCH) m = MakeLarch();
-        else if (k == TREE_FAR) m = MakeTreeFar();
-        else if (k >= FL_POPPY && k <= FL_HAREBELL) m = MakeFlower(k - FL_POPPY);
+        if (k >= FL_POPPY && k <= FL_HAREBELL) m = MakeFlower(k - FL_POPPY);
         else if (k == ROCK) m = MakeRock();
         else m = MakeCoral(k - CO_BRANCH);
         glGenBuffers(1, &mesh[k].vbo); glGenBuffers(1, &mesh[k].ibo);
@@ -587,23 +888,18 @@ static void Draw(V3 eye, const M4& vp, float time)
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh[k].ibo);
     };
     const bool under = eye.y < terrain::kSeaLevel;
-    for (int L = 0; L < LAYER_N; ++L) {
+    for (int L = L_FLOWER; L < LAYER_N; ++L) {
         const Layer& ly = layers[L];
         const float R = LayerRadius(L);
         if (L == L_CORAL && eye.y > 60.f) continue;
         glUniform1f(uFar, R);
-        for (int k = ly.kLo; k <= (L == L_TREE ? (int)TREE_FAR : ly.kHi - 1); ++k) {
+        for (int k = ly.kLo; k < ly.kHi; ++k) {
             for (const auto& kv : ly.tiles) {
                 const Tile& t = kv.second;
                 if (!t.vbo) continue;
                 const float d = TileDistXZ(ly, t.tx, t.tz, eye);
                 if (d > R || !SphereVisible(vp, t.center, t.radius)) continue;
-                int first, count;
-                if (L == L_TREE) {
-                    const bool nearT = d < 150.f;
-                    if (k == TREE_FAR) { if (nearT) continue; first = t.first[SPRUCE]; count = t.count[SPRUCE] + t.count[LARCH]; }
-                    else { if (!nearT) continue; first = t.first[k]; count = t.count[k]; }
-                } else { first = t.first[k]; count = t.count[k]; }
+                const int first = t.first[k], count = t.count[k];
                 if (count <= 0) continue;
                 if (L == L_CORAL && !under && d > 40.f) continue;   // seen from above the surface only close by
                 bindMesh(k);
@@ -618,6 +914,77 @@ static void Draw(V3 eye, const M4& vp, float time)
         }
     }
     for (int a = 3; a <= 5; ++a) { glVertexAttribDivisor(a, 0); glDisableVertexAttribArray(a); }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+// trees: the tree program is bound and its light uniforms are set by the caller
+static void DrawTrees(V3 eye, const M4& vp, float time, float wind)
+{
+    if (!treeProg || !treeVao || !texLeaf) return;
+    glUniform1f(glGetUniformLocation(treeProg, "uTime"), time);
+    glUniform1f(glGetUniformLocation(treeProg, "uWind"), wind);
+    glUniform3f(glGetUniformLocation(treeProg, "uEye"), eye.x, eye.y, eye.z);
+    const Layer& ly = layers[L_TREE];
+    const float R = LayerRadius(L_TREE);
+    glUniform1f(glGetUniformLocation(treeProg, "uFar"), R);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D_ARRAY, texLeaf);
+    glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D_ARRAY, texBark);
+    glActiveTexture(GL_TEXTURE12); glBindTexture(GL_TEXTURE_2D_ARRAY, texBarkN);
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(glGetUniformLocation(treeProg, "uLeaf"), 3);
+    glUniform1i(glGetUniformLocation(treeProg, "uBark"), 4);
+    glUniform1i(glGetUniformLocation(treeProg, "uBarkN"), 12);
+    const float d0 = curQ <= 0 ? 28.f : curQ == 1 ? 42.f : 55.f, d1 = curQ <= 0 ? 120.f : curQ == 1 ? 160.f : 200.f;
+    glBindVertexArray(treeVao);
+    for (int a = 4; a <= 6; ++a) { glEnableVertexAttribArray(a); glVertexAttribDivisor(a, 1); }
+    int bound = -1; treeTris = 0;
+    auto draw = [&](const Tile& t, int k, int lod, int first, int count) {
+        if (count <= 0) return;
+        const TreeGpu& m = tmesh[k][lod];
+        if (!m.n) return;
+        const int id = k * kLods + lod;
+        if (bound != id) {
+            bound = id;
+            glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+            glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)0);
+            glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)12);
+            glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)24);
+            glEnableVertexAttribArray(3); glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)32);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+        const size_t o = (size_t)first * sizeof(Inst);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o));
+        glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o + 16));
+        glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o + 32));
+        glDrawElementsInstanced(GL_TRIANGLES, m.n, GL_UNSIGNED_SHORT, nullptr, count);
+        ++lastDraws; lastInst += count; treeTris += m.n / 3 * count;
+    };
+    for (int k = 0; k < kTreeKinds; ++k) {
+        if ((k == STUMP || k == LOG)) { /* close by only */ }
+        for (const auto& kv : ly.tiles) {
+            const Tile& t = kv.second;
+            if (!t.vbo || t.count[k] <= 0) continue;
+            const float d = TileDistXZ(ly, t.tx, t.tz, eye);
+            if (d > R || !SphereVisible(vp, t.center, t.radius)) continue;
+            if ((k == STUMP || k == LOG) && d > 110.f) continue;
+            if (d > d1 + 50.f) { draw(t, k, 2, t.first[k], t.count[k]); continue; }
+            // per 32 m cell: near / mid / far model, consecutive cells with the same level in one draw
+            int runLod = -1, runA = 0, runB = 0;
+            for (int c = 0; c < 16; ++c) {
+                const float cx = t.tx * ly.size + (c % 4) * 32.f + 16.f, cz = t.tz * ly.size + (c / 4) * 32.f + 16.f;
+                const float dc = std::max(0.f, std::sqrt((cx - eye.x) * (cx - eye.x) + (cz - eye.z) * (cz - eye.z)) - 22.f);
+                const int lod = dc < d0 ? 0 : dc < d1 ? 1 : 2;
+                if ((k == STUMP || k == LOG) && dc > 90.f) { if (runLod >= 0) draw(t, k, runLod, t.first[k] + runA, runB - runA); runLod = -1; continue; }
+                const int a = t.sub[k][c], b = t.sub[k][c + 1];
+                if (lod != runLod) { if (runLod >= 0) draw(t, k, runLod, t.first[k] + runA, runB - runA); runLod = lod; runA = a; }
+                runB = b;
+            }
+            if (runLod >= 0) draw(t, k, runLod, t.first[k] + runA, runB - runA);
+        }
+    }
+    for (int a = 4; a <= 6; ++a) { glVertexAttribDivisor(a, 0); glDisableVertexAttribArray(a); }
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }

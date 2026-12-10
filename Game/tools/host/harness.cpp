@@ -376,6 +376,42 @@ int main(int argc, char** argv)
         Aim(c, 3.f); Frames(2, 0.033f); Shot("/tmp/z_birds5.png");
         g_covOverride = -1.f; g.hideHud = false;
     }
+    if (want("trees")) {   // close look at each tree kind: spruce, pine, larch, oak, stump, log, and inside the forest
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g.tod = 10.5f; g.wx.hours = 34.0;
+        g_covOverride = 0.25f; g.wx.cov = 0.25f;
+        const V3 sp = g.pos;
+        static const char* names[6] = { "spruce", "pine", "larch", "oak", "stump", "log" };
+        static const float dists[6] = { 16.f, 20.f, 16.f, 20.f, 4.5f, 6.f };
+        for (int k = 0; k < 6; ++k) {
+            V3 best; float bd = 1e9f;
+            for (float rr = 0; rr < 6000.f && bd > 1e8f; rr += 700.f)
+                for (int a = 0; a < 8 && bd > 1e8f; ++a) {
+                    V3 c = sp + V3(std::cos(a * 0.785f) * rr, 0, std::sin(a * 0.785f) * rr);
+                    g.pos = c; scatter::Stream(c, -1.f, ScatterQ());
+                    for (auto& kv : scatter::layers[scatter::L_TREE].tiles)
+                        for (const auto& i : kv.second.cpu)
+                            if ((int)i.b[3] == k) {
+                                // prefer a free standing one (no other tree within 5 m in front)
+                                const float d = len(V3(i.a[0], 0, i.a[2]) - V3(c.x, 0, c.z));
+                                if (d < bd) { bd = d; best = V3(i.a[0], i.a[1], i.a[2]); }
+                            }
+                }
+            if (bd > 1e8f) { std::fprintf(stderr, "no %s found\n", names[k]); continue; }
+            const float D = dists[k];
+            V3 p = best + V3(D * 0.7f, 0, D * 0.7f);
+            g.pos = p; g.pos.y = terrain::groundAt(p.x, p.z);
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+            g.camDist = 3.5f;
+            for (int f = 0; f < 4; ++f) {
+                V3 d = best - g.pos; d.y = 0; d = norm(d);
+                g.yaw = std::atan2(d.x, d.z); g.camYaw = g.yaw; g.camPitch = rad(k >= 4 ? -12.f : 10.f); g.camDist = 3.5f; Frames(1, 0.033f); }
+            char fn[96]; std::snprintf(fn, sizeof fn, "/tmp/z_tree_%s.png", names[k]);
+            std::fprintf(stderr, "%s at %.0f %.0f tris %d draws %d\n", fn, best.x, best.z, scatter::treeTris, scatter::lastDraws);
+            Shot(fn);
+        }
+        g_covOverride = -1.f; g.hideHud = false;
+    }
     if (want("nature") || want("peaks")) { const bool onlyPeaks = want("peaks") && !want("nature");   // taiga forest, flower meadow, river with rocks, coral reef, snowy peaks
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g.tod = 10.5f; g.wx.hours = 34.0;

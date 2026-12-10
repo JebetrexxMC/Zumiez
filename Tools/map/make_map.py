@@ -101,10 +101,10 @@ big = (massif * 30
 # alpine massifs (forest photo reference): sharp, jagged snow peaks rising out of the big mountain areas
 alpM = sstep(0.35, 0.95, mmask) * sstep(-0.2, 0.8, noise(elev.shape, 260, 2))
 alp = np.clip(ridged(elev.shape, 60, 3, 2.6) + 1.0, 0, None) ** 1.7
-big = big + alp * alpM * 95.0 + alpM * 25.0
+big = big + alp * alpM * 48.0 + alpM * 13.0   # (0.8: half the old height - the main massif towered over everything)
 # domain warp of the large forms: bends the ridge lines (otherwise they follow closed noise contours, like rings)
 _jj, _ii = np.mgrid[0:big.shape[0], 0:big.shape[1]].astype(np.float64)
-wy_ = noise(big.shape, 200, 2) * 12.0; wx_ = noise(big.shape, 200, 2) * 12.0
+wy_ = noise(big.shape, 160, 3) * 34.0; wx_ = noise(big.shape, 160, 3) * 34.0   # strong warp: no ring-shaped ridges
 big = nd.map_coordinates(big, [_jj + wy_, _ii + wx_], order=3, mode='nearest')
 relief = big + hills * (21 - 9 * field) + knoll * 4.5 + hummock * 1.1
 relief *= 1 - 0.4 * field
@@ -120,7 +120,7 @@ t = elev / step
 terr = (np.floor(t) + sstep(0.30, 0.70, t - np.floor(t))) * step
 gy_, gx_ = np.gradient(elev, CELL)
 onSlope = sstep(0.18, 0.45, np.hypot(gx_, gy_))      # strata outcrop on hill / mountain sides, not on flat ground
-elev = elev + (terr - elev) * strata * onSlope * 0.45 * STRATA_K
+elev = elev + (terr - elev) * strata * onSlope * 0.18 * STRATA_K
 # soft floor instead of a clamp: low ground is compressed toward ~0 but keeps its shape (a hard clamp made flat plains)
 F = 14.0
 elev = np.where(elev > F, elev, F * np.exp((elev - F) / F))
@@ -133,6 +133,8 @@ soft = nd.gaussian_filter(h, 1.6)
 nearShore = np.exp(-(nd.distance_transform_edt(landR) * CELL + dist) / 60.0)
 h = h * (1 - nearShore) + soft * nearShore
 h = nd.gaussian_filter(h, 0.6)
+# the tallest mountain is cut down further: heights above 330 m are compressed to half
+h = np.where(h > 330.0, 330.0 + (h - 330.0) * 0.5, h)
 H, W = h.shape
 # --- rivers: two big ones and a small one, found as least-cost paths from valley sources down to the sea ---------
 # The water surface of the game is the sea level, so a river bed is carved just below it; the paths prefer low
@@ -166,7 +168,7 @@ inl_s = nd.distance_transform_edt(~sea) * CELL * DS
 relief_s = nd.maximum_filter(hs, 25) - hs
 rivers_out = []
 taken = np.zeros(hs.shape, bool)
-specs = [(40.0, -2.8, 9000), (40.0, -2.8, 5000), (17.0, -1.6, 3500)]   # half width (m), bed (m), min length (m)
+specs = [(40.0, -2.8, 7500), (40.0, -2.8, 5000), (17.0, -1.6, 3500)]   # half width (m), bed (m), min length (m)
 for hw, bed, minLen in specs:
     cand = (hs > 20) & (hs < 110) & (inl_s > 1800) & (relief_s > 60) & ~nd.binary_dilation(taken, iterations=int(3500 / (CELL * DS)))
     if hw < 30: cand = (hs > 15) & (hs < 60) & (inl_s > 1200) & (relief_s > 60) & ~nd.binary_dilation(taken, iterations=int(2500 / (CELL * DS)))
@@ -177,7 +179,7 @@ for hw, bed, minLen in specs:
         pts = trace(js[k], is_[k])
         L = len(pts) * CELL * DS
         hmax = max(hs[p] for p in pts)
-        if L >= minLen and hmax < 140 and not any(taken[p] for p in pts[: int(len(pts) * 0.6)]):
+        if L >= minLen and hmax < 230 and not any(taken[p] for p in pts[: int(len(pts) * 0.6)]):
             best = pts; break
     if best is None: print('river not found', hw); continue
     # stop where it joins an earlier river (becomes its tributary)
@@ -185,31 +187,87 @@ for hw, bed, minLen in specs:
     best = best[:cut + 1]
     for p in best: taken[p] = True
     P = np.array([(i_ * DS, j_ * DS) for j_, i_ in best], np.float64)
-    for _ in range(3):   # Chaikin smoothing, then a gentle meander
+    for _ in range(3):   # Chaikin smoothing
         Q = np.empty((len(P) * 2 - 2, 2)); Q[0::2] = 0.75 * P[:-1] + 0.25 * P[1:]; Q[1::2] = 0.25 * P[:-1] + 0.75 * P[1:]
         Q[0] = P[0]; Q[-1] = P[-1]; P = Q
+    # resample every ~10 m, then meander at several scales with a wandering phase (real rivers never bend evenly)
     seg = np.r_[0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
+    su = np.arange(0, seg[-1], 0.5)
+    P = np.c_[np.interp(su, seg, P[:, 0]), np.interp(su, seg, P[:, 1])]
+    seg = su
     tang = np.gradient(P, axis=0); tang /= np.linalg.norm(tang, axis=1, keepdims=True) + 1e-9
-    mea = np.sin(seg * CELL / 420.0 + len(rivers_out)) * 1.6 + np.sin(seg * CELL / 170.0) * 0.6
+    rr = np.random.default_rng(SEED + 31 + len(rivers_out))
+    def walk(n, sm):
+        return nd.gaussian_filter1d(rr.standard_normal(n), sm, mode='nearest') * np.sqrt(sm)
+    L_ = seg * CELL
+    ph = walk(len(seg), 60) * 0.9
+    kA = hw / 40.0
+    fade = np.clip(seg * CELL / 600.0, 0, 1) * np.clip((seg[-1] - seg) * CELL / 400.0, 0, 1)   # keep the mouth / source in place
+    mea = (np.sin(L_ / 260.0 + ph + len(rivers_out)) * (3.2 + 1.6 * np.abs(walk(len(seg), 120))) * kA
+           + np.sin(L_ / 95.0 + ph * 2.1) * 1.1 * kA + np.sin(L_ / 37.0 + ph * 3.3) * 0.35) * fade
     P = P + np.c_[-tang[:, 1], tang[:, 0]] * mea[:, None]
-    rivers_out.append((hw, bed, P))
+    P = np.c_[nd.gaussian_filter1d(P[:, 0], 2, mode='nearest'), nd.gaussian_filter1d(P[:, 1], 2, mode='nearest')]
+    # width: narrow near the source, widening downstream, wider at the bends, with irregular pinches and pools
+    hwP = hw * (0.55 + 0.45 * seg / seg[-1]) * np.clip(1.0 + 0.22 * walk(len(seg), 25), 0.65, 1.45)
+    rivers_out.append((hw, bed, P, hwP))
     print('river', hw * 2, 'm wide, length %.1f km' % (seg[-1] * CELL / 1000), 'from', P[0], 'to', P[-1])
 jjf, iif = np.mgrid[0:H, 0:W]
 cells = np.c_[iif.ravel(), jjf.ravel()].astype(np.float64)
 riverD = np.full(H * W, 1e9)
-for hw, bed, P in rivers_out:
-    fine = [P[0]]
-    for a_, b_ in zip(P[:-1], P[1:]):
-        n_ = max(1, int(np.hypot(*(b_ - a_)) * 4)); fine += [a_ + (b_ - a_) * (t_ / n_) for t_ in range(1, n_ + 1)]
-    tree = cKDTree(np.array(fine))
-    d_, _ = tree.query(cells, distance_upper_bound=400 / CELL)
-    d_ = np.where(np.isinf(d_), 1e9, d_ * CELL)
-    riverD = np.minimum(riverD, d_ - hw)
-    u = np.clip(d_ / hw, 0, None)
-    o_ = np.maximum(d_ - hw, 0)
-    prof = np.where(u < 1, bed * (1 - u * u) + 0.35 * u * u, 0.35 + o_ * 0.22 + (o_ / 45.0) ** 2 * 7.0)
-    h = np.minimum(h, prof.reshape(H, W))
+bankN = noise((H, W), 4, 3)            # small scale roughness of the banks (unit variance)
+bankM = noise((H, W), 40, 2)           # where the valley floor is wide / narrow
+def smin(a_, b_, k_):
+    m_ = np.minimum(a_, b_); return m_ - k_ * np.log1p(np.exp(-np.abs(a_ - b_) / k_))
+for hw, bed, P, hwP in rivers_out:
+    tang = np.gradient(P, axis=0); tang /= np.linalg.norm(tang, axis=1, keepdims=True) + 1e-9
+    curv = np.gradient(np.unwrap(np.arctan2(tang[:, 1], tang[:, 0])))           # signed turn per point
+    curv = nd.gaussian_filter1d(curv, 6) / 0.5 / CELL                          # 1 / metres
+    tree = cKDTree(P)
+    d_, k_ = tree.query(cells, distance_upper_bound=700 / CELL)
+    ok = ~np.isinf(d_)
+    k_ = np.where(ok, k_, 0)
+    d_ = np.where(ok, d_ * CELL, 1e9)
+    rel = cells - P[k_]
+    side = np.sign(tang[k_, 0] * rel[:, 1] - tang[k_, 1] * rel[:, 0])           # left / right of the flow
+    cv = curv[k_]
+    outer = np.clip(-side * cv * 400.0, -1, 1)                                   # +1 outside of a bend (cut bank), -1 inside (point bar)
+    outer = nd.gaussian_filter(outer.reshape(H, W), 2.5).ravel()                 # no streaks where the nearest point jumps
+    cv = nd.gaussian_filter(cv.reshape(H, W), 2.5).ravel()
+    hwc = nd.gaussian_filter((hwP[k_] * (1 + 0.12 * np.clip(np.abs(cv) * 400, 0, 1))).reshape(H, W), 1.5).ravel()
+    riverD = np.minimum(riverD, d_ - hwc)
+    u = np.clip(d_ / hwc, 0, None)
+    bn = bankN.ravel()
+    # channel: deepest along the cut bank, a gravel bar rising toward the inner bank of the bends
+    bedD = bed * (0.75 + 0.35 * np.clip(np.abs(cv) * 400, 0, 1))
+    us = np.clip(u + 0.35 * outer * u, 0, 1)
+    chan = bedD * (1 - us ** 2) + 0.3 * us ** 2
+    bar = (outer < -0.25) & (u > 0.45)
+    chan = np.where(bar, np.maximum(chan, -0.25 + 0.6 * (u - 0.45) + 0.25 * bn), chan)
+    # banks: steep low cut bank on the outside, wide gentle floodplain with a terrace, then the valley walls
+    o_ = np.maximum(d_ - hwc, 0)
+    cut = np.where(outer > 0.2, 0.55 + 0.6 * outer, 0.10)                       # rise per metre of the first few metres
+    bankH = np.minimum(o_ * cut, 1.4 + 1.6 * np.clip(outer, 0, 1)) + 0.35
+    fpW = np.clip(70 + 140 * bankM.ravel() - 90 * np.clip(outer, 0, 1), 15, 330)   # floodplain width
+    fp = bankH + o_ * 0.010 + sstep(0.5, 0.65, o_ / fpW) * (2.5 + 2.0 * bn.clip(-1, 1))   # terrace step
+    wall = np.maximum(o_ - fpW, 0)
+    prof = fp + wall * (0.10 + 0.06 * bankM.ravel().clip(-1, 1)) + (wall / 90.0) ** 2 * 6.0
+    prof = prof + bn * 0.45 * np.clip(o_ / 6.0, 0, 1)
+    prof = np.where(u < 1, chan, prof)
+    h = smin(h, prof.reshape(H, W), np.where(u < 1.3, 1.0, 6.0).reshape(H, W))
 riverD = riverD.reshape(H, W)
+# --- erosion: water running down the slopes cuts gullies and drainage lines, the debris builds fans at the foot of
+# the slopes, then loose material slides down until the slopes rest at the talus angle (no perfectly smooth noise)
+import ctypes, subprocess
+_so = '/tmp/zumiez_erode.so'
+subprocess.check_call(['gcc', '-O2', '-shared', '-fPIC', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'erode.c'), '-o', _so, '-lm'])
+_lib = ctypes.CDLL(_so)
+_lib.erode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_uint32, ctypes.c_float, ctypes.c_int, ctypes.c_float]
+_h32 = np.ascontiguousarray(h, np.float32); _land = np.ascontiguousarray(landR & (h > 1.5) & (riverD > 3), np.uint8)
+_h0 = _h32.copy()
+_lib.erode(_h32.ctypes.data, _land.ctypes.data, _h32.shape[1], _h32.shape[0], CELL, int(_h32.size * float(os.environ.get('ERODE_N', '5'))), SEED, float(os.environ.get('ERODE_K', '1')), 25, 0.9)
+_dE = _h32.astype(np.float64) - _h0
+print('erosion: max cut %.1f m, max fill %.1f m' % (-_dE.min(), _dE.max()))
+h = _h32.astype(np.float64)
 # spawn: flattish land 0.5 - 1.5 km inland on the western land mass, close to the map centre-south
 gy, gx = np.gradient(h, CELL)
 slope = np.hypot(gx, gy)
@@ -228,7 +286,7 @@ with open(OUT, 'wb') as f:
     f.write(np.clip(np.rint(h / HSCALE), -32767, 32767).astype('<i2').tobytes())
 # river centre lines for the game (rocks in the beds, no trees in the water): 'R half_width bed n' then n 'x z'
 with open(os.path.join(os.path.dirname(OUT), 'rivers.txt'), 'w') as f:
-    for hw, bed, P in rivers_out:
-        f.write('R %.1f %.2f %d\n' % (hw, bed, len(P)))
-        for px, pz in P: f.write('%.1f %.1f\n' % (x0 + px * CELL, z0 + pz * CELL))
+    for hw, bed, P, hwP in rivers_out:   # every 3rd point: x z half-width
+        f.write('R %.1f %.2f %d\n' % (hw, bed, len(P[::3])))
+        for (px, pz), q in zip(P[::3], hwP[::3]): f.write('%.1f %.1f %.1f\n' % (x0 + px * CELL, z0 + pz * CELL, q))
 np.save('/tmp/map_h.npy', h)

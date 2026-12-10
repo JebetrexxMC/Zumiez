@@ -30,6 +30,19 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.8.0
+
+- **Realistic trees**: spruce, pine, larch and oak are rebuilt from real photo-scanned twig, needle, leaf and bark textures ([Poly Haven](https://polyhaven.com), CC0) instead of flat low-detail cards. Branches use crossed sprays so trees look full from every side and stay full in the distance (three detail levels). Bark has normal maps. Oaks have thick crooked limbs, root flares and broad leafy crowns; they grow in groves and alone on meadows.
+- **Stumps and fallen logs**: decimated photo scans of a real tree stump and dead trunk lie on the forest floor and block you.
+- **Natural terrain**: the map now goes through droplet hydraulic erosion and thermal weathering (`Tools/map/erode.c`), so slopes have gullies, ridges and fans instead of smooth perfect shapes. Ridges are domain-warped and no longer run in straight lines.
+- **Natural rivers**: the three rivers meander at several scales, change width, have cut banks, point bars, gravel bars, floodplains and terraces, and no longer look like one straight carved trench.
+- **Sharper far ground**: distant terrain and mountains keep photo texture detail (extra far-distance texture and rock layers, gully normals, 16x anisotropic filtering), so the horizon no longer turns into a blurry low-quality smear.
+- **Smaller main mountain**: the huge peak is cut about in half (from about 1,019 m to about 489 m). Tree line about 230 to 270 m, snow from about 345 m.
+
+![Taiga forest](Docs/screenshots/forest_080.jpg)
+![Oak](Docs/screenshots/oak_080.jpg)
+![River](Docs/screenshots/river_080.jpg)
+
 ## What's new in 0.7.0
 
 - **Bird flocks you can see**: gulls on the beaches, snow buntings on the tundra and ravens inland are now real 3D birds (body, head, beak, tail, jointed wings, 8 wing poses). Flocks perch and feed, lift their heads and turn toward you when you come close (the alarm spreads bird to bird), flee in a staggered take-off burst when you get too close or run at them, fly together (separation, alignment, terrain avoidance), gulls soar and circle over the surf, buntings bound, ravens row slowly, then they land somewhere else. Wing flaps and calls are positional. They settle at dusk and in rain.
@@ -217,4 +230,5 @@ The DayZ Mod animation data belongs to Bohemia Interactive. Its assets are usual
 - Android `native_app_glue`, from the Android NDK (Apache 2.0).
 - HUD icons: [Material Symbols](https://github.com/google/material-design-icons), Apache 2.0.
 - Run animation: [CMU Graphics Lab Motion Capture Database](http://mocap.cs.cmu.edu/), subject 35 trial 22 (BVH via [una-dinosauria/cmu-mocap](https://github.com/una-dinosauria/cmu-mocap)), retargeted with `Tools/mocap`.
+- Trees, stump, log and bark: [Poly Haven](https://polyhaven.com) CC0 assets fir_tree_01, pine_tree_01, island_tree_02, tree_stump_01, dead_tree_trunk and jolcham_oak_bark_01 (rebuilt with `Tools/trees`).
 - Ground textures: grass, meadow and rock from [ambientCG](https://ambientcg.com/) (CC0); dirt from the DayZ community assets in [JebetrexxMC/DayZ-Source](https://github.com/JebetrexxMC/DayZ-Source).
