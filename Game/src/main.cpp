@@ -46,7 +46,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.6.0";
+static const char* kVersion = "v0.7.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -195,7 +195,7 @@ struct App {
     float invYaw = 0;
     std::string toast; float toastT = 0;
     // items in the hands / on the ground
-    GLuint progProp = 0;
+    GLuint progProp = 0, progScatter = 0;
     struct PropGpu { GLuint vao = 0, vbo = 0, ibo = 0; GLsizei n = 0; } props[IT_COUNT];
     int held = -1;                    // hotbar slot in the hands (-1 none)
     int heldPreview = 0;              // item shown in the hands outside the game (harness / previews)
@@ -329,6 +329,9 @@ static std::vector<uint8_t> LoadAsset(const std::string& path)
     return d;
 }
 #include "gameaudio.inl"
+#include "birds.inl"
+static float ViewDistance();
+#include "scatter.inl"
 static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
@@ -798,6 +801,7 @@ static float TileDist(int tx, int tz, V3 p)
 }
 // Streams grass tiles around the player. A tile keeps a prefix of its clump sequence (in 0.6x steps), enough for its
 // distance; the draw call then uses exactly the clumps needed for the current distance, so density fades smoothly.
+static int ScatterQ() { return g.set.grassQ <= 1 ? 0 : g.set.grassQ == 2 ? 1 : 2; }
 static void StreamGrass(V3 p, float budgetMs)
 {
     const grass::Quality q = grass::QualityFor(g.set.grassQ);
@@ -906,6 +910,7 @@ static bool InitGL()
         g.progCloudSh = LinkProgram(kSkyVS, src.c_str());
     }
     g.progProp = LinkProgram(kPropVS, kPropFS);
+    g.progScatter = LinkProgram(kScatterVS, kPropFS);
     g.progRain = LinkProgram(kRainVS, kRainFS);
     g.progSteam = LinkProgram(kSteamVS, kSteamFS);
     g.progWater = LinkProgram(kWaterVS, kWaterFS);
@@ -949,6 +954,8 @@ static bool InitGL()
         glBindVertexArray(0);
         pg.n = (GLsizei)m.i.size();
     }
+    birds::InitGpu();
+    scatter::InitGpu(g.progScatter);
     glGenVertexArrays(1, &g.steamVao); glBindVertexArray(g.steamVao);
     glGenBuffers(1, &g.steamVbo); glBindBuffer(GL_ARRAY_BUFFER, g.steamVbo);
     glBufferData(GL_ARRAY_BUFFER, 128 * 5 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
@@ -1299,6 +1306,7 @@ static void DrawProps(const View& v, const M4& lightVP, const M4& charModel, boo
             else m = m * FrameM(V3(0, 0, 0), V3(1, 0, 0), V3(0, 0, -1), V3(0, 1, 0));
             DrawProp(d.id, m);
         }
+    if (v.world) birds::Draw(g.progProp, v.vp, v.eye);
     glBindVertexArray(0);
     glEnable(GL_CULL_FACE);
 }
@@ -1438,6 +1446,12 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glBindBuffer(GL_ARRAY_BUFFER, 0);
             glEnable(GL_CULL_FACE);
         }
+        // forest, flowers, rocks and corals
+        glDisable(GL_CULL_FACE);
+        glUseProgram(g.progScatter);
+        SetLightUniforms(g.progScatter, v, lightVP, false);
+        scatter::Draw(v.eye, v.vp, (float)std::fmod(g.skyTime, 10000.0));
+        glEnable(GL_CULL_FACE);
     }
 
     glUseProgram(g.progSkin);
@@ -1969,6 +1983,7 @@ static void UpdateGame(float dt)
     }
     // the speed we really make on the slope feeds back so the animation matches (no running in place up a cliff)
     g.speed = std::min(g.speed, moveSpd + 0.25f);
+    if (!g.swim) scatter::Collide(g.pos, 0.28f);   // tree trunks and boulders
     if (g.fall.on) { g.speed = 0; g.pos = g.fall.c - V3(0, kHipY, 0); }
     g.pos.y = terrain::groundAt(g.pos.x, g.pos.z);
     {   // swim when the water is chest deep (hysteresis so it does not flicker at the drop-off)
@@ -2083,7 +2098,7 @@ static void UpdateGame(float dt)
     {
         const float fms = 1000.f / TargetFps();
         StreamTerrain(g.pos, std::min(3.0f, fms * 0.16f));
-        StreamGrass(g.pos, std::min(2.0f, fms * 0.11f));
+        StreamGrass(g.pos, std::min(2.0f, fms * 0.11f)); scatter::Stream(g.pos, std::min(2.0f, fms * 0.11f), ScatterQ());
     }
     if (std::fabs(g.pos.x - g.radarX) > 50.f || std::fabs(g.pos.z - g.radarZ) > 50.f) BuildRadar(g.pos.x, g.pos.z);
     if (g.toastT > 0) g.toastT -= dt;
@@ -2336,7 +2351,7 @@ static void ApplySettings(const Settings& old)
     if (old.view != g.set.view && (g.settingsReturn == Screen::Pause)) StreamTerrain(g.pos, -1.f);
     if (old.grassQ != g.set.grassQ || old.grassDist != g.set.grassDist) {
         FreeGrass();
-        if (g.settingsReturn == Screen::Pause) StreamGrass(g.pos, -1.f);
+        if (g.settingsReturn == Screen::Pause) { StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); }
     }
     if (old.anim != g.set.anim && g.character && g.character->ok && old.lod == g.set.lod) {
         if (g.set.anim == 1 && g.runClip.tracks.empty()) {
@@ -2752,7 +2767,7 @@ static void DrawHud(App& a)
             ResetSurvival();
             a.pos = V3(0, terrain::groundAt(0, 0), 0); a.speed = 0; a.swim = false; a.swimLean = 0; a.dive = false; a.breath = 1.f;
             a.animState.stamina = 1; a.animState.exhausted = false;
-            StreamTerrain(a.pos, -1.f); StreamGrass(a.pos, -1.f);
+            StreamTerrain(a.pos, -1.f); StreamGrass(a.pos, -1.f); scatter::Stream(a.pos, -1.f, ScatterQ());
             SaveGame();
         }
     }
@@ -2999,7 +3014,7 @@ static void Frame()
     if (g.loading) {
         if (g.pendingLoad >= 0 && g.loadingFrames-- <= 0) {
             LoadCharacter(g.pendingLoad);
-            if (g.afterLoad == Screen::Game) { StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z); ComputeEnv(g.tod); }
+            if (g.afterLoad == Screen::Game) { StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z); ComputeEnv(g.tod); }
             g.pendingLoad = -1;
             g.pose.world.clear();
             dt = 0;                                   // the load itself counts as one frame
@@ -3069,6 +3084,7 @@ static void Frame()
         break;
     }
     }
+    if (g.screen == Screen::Game) birds::Update(dt, g.pos);
     gaud::Update(dt, g_audEye, g.camYaw);
     u.End();
     g.lookDX = g.lookDY = g.dragDX = 0;

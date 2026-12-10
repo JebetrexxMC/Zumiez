@@ -85,7 +85,7 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
         // where the terrain shader paints dirt / rock / snow there is no grass
         const float n1 = fbm(wx * 0.05f, wz * 0.05f, 2);
         // soft edges (random per clump) so the bare areas never form straight lines
-        const bool bare = slope > 0.13f + n1 * 0.05f + (rg - 0.5f) * 0.05f || y + n1 * 18.f + (rg - 0.5f) * 4.f > 178.f
+        const bool bare = slope > 0.13f + n1 * 0.05f + (rg - 0.5f) * 0.05f || y + n1 * 18.f + (rg - 0.5f) * 4.f > 285.f
                           || y + n1 * 0.8f + (rg - 0.5f) * 0.7f < 2.3f;   // sand beach / sea floor
         // patches: meadow patches grow tall seeded grass, between them short grass and some bare spots
         const float patch = fbm(wx * 0.045f + 7.f, wz * 0.045f - 3.f, 3) * 0.5f + 0.5f;

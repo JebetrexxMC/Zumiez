@@ -96,7 +96,7 @@ int main(int argc, char** argv)
     }
     if (want("mapdump")) {   // heights over the map plus the continuation past its edges (for the preview image)
         const terrain::MapData& d = terrain::map();
-        const float m = 5000.f, st = 30.f;
+        const float m = 10000.f, st = 40.f;
         const float x0 = d.x0 - m, z0 = d.z0 - m, x1 = d.x0 + (d.w - 1) * d.cell + m, z1 = d.z0 + (d.h - 1) * d.cell + m;
         const int W = (int)((x1 - x0) / st), H = (int)((z1 - z0) / st);
         FILE* f = std::fopen("/tmp/mapdump.bin", "wb");
@@ -121,7 +121,7 @@ int main(int argc, char** argv)
         // stand on the sand a few metres before the water, look out to sea
         V3 p = best - dir * 12.f;
         g.pos = V3(p.x, terrain::groundAt(p.x, p.z), p.z); g.yaw = std::atan2(dir.x, dir.z); g.camYaw = g.yaw; g.camPitch = rad(8.f);
-        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z);
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
         Frames(8, 0.033f); Shot("/tmp/z_sea_beach.png");
         g.camYaw = g.yaw + PI * 0.6f; Frames(4, 0.033f); Shot("/tmp/z_sea_beach2.png");
         g.camYaw = g.yaw; g.tod = 18.2f; Frames(4, 0.033f); Shot("/tmp/z_sea_sunset.png"); g.tod = 10.5f;
@@ -151,7 +151,7 @@ int main(int argc, char** argv)
         V3 q = best + dir * 70.f;
         for (int i = 0; i < 40 && terrain::groundAt(q.x, q.z) > -9.f; ++i) q = q + dir * 10.f;
         g.pos = V3(q.x, -1.3f, q.z); g.yaw = std::atan2(dir.x, dir.z); g.swim = true; g.tod = 11.f;
-        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z);
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
         Frames(6, 0.033f);
         g.dive = true; g.diveY = -5.f; g.pos.y = -5.f; g.breath = 0.7f;
         std::fprintf(stderr, "under at %.0f %.0f ground %.1f\n", q.x, q.z, terrain::groundAt(q.x, q.z));
@@ -218,7 +218,7 @@ int main(int argc, char** argv)
         if (std::strchr(mode, 'S')) g.set.shadows = 0;
         if (std::strchr(mode, 'G')) g.set.grassQ = 0;
         if (std::strchr(mode, 'H')) { g.camPitch = rad(85.f); g.camDist = 14.f; }
-        StreamGrass(g.pos, -1.f);
+        StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
         for (int k = 0; k < 4; ++k) {
             g.tod = ts[k]; ComputeEnv(g.tod); Frames(6, 0.033f);
             char f[64]; std::snprintf(f, sizeof f, "/tmp/z_str%d.png", k); Shot(f);
@@ -254,7 +254,7 @@ int main(int argc, char** argv)
         }
         g.pos = V3(best.x, terrain::groundAt(best.x, best.z), best.z);
         std::fprintf(stderr, "steep spot %.0f %.0f slope %.1f deg\n", best.x, best.z, std::acos(bs) * 180 / PI);
-        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f);
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
         g.camPitch = rad(15.f); Frames(3, 0.033f);
         StartFall("TEST");
         for (int k = 0; k < 6; ++k) {
@@ -278,7 +278,7 @@ int main(int argc, char** argv)
             const float sc = h - ring / 8.f;   // a hilltop that stands above its surroundings
             if (sc > bh) { bh = sc; best = V3(x, h, z); }
         }
-        g.pos = best; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z);
+        g.pos = best; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
         const float cv[4] = { 0.3f, 0.45f, 0.6f, 0.92f };
         for (int k = 0; k < 4; ++k) {
             g_covOverride = cv[k]; g.wx.cov = cv[k];
@@ -311,7 +311,7 @@ int main(int argc, char** argv)
             for (int r = 1; r <= 6; ++r) { const float hh = terrain::groundAt(best.x + std::sin(an) * r * 400.f, best.z + std::cos(an) * r * 400.f); s2 += hh; land = land && hh > 3.f; }
             if (land && s2 < low) { low = s2; lowA = an; } }
         std::fprintf(stderr, "summit %.0f %.0f h %.0f margin %.0f look %.2f\n", best.x, best.z, best.y, bh, lowA);
-        g.pos = best; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f);
+        g.pos = best; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
         const float cv[3] = { 0.42f, 0.55f, 0.66f };
         const float tods[2] = { 10.0f, 15.5f };
         for (int k = 0; k < 6; ++k) {
@@ -333,6 +333,133 @@ int main(int argc, char** argv)
             Frames(10, 0.033f); char f[64]; std::snprintf(f, sizeof f, "/tmp/z_flare%d.png", k); Shot(f);
         }
         g.hideHud = false;
+    }
+    if (want("birds")) {   // flocks: perched gulls on the beach, alert, flee when you run at them, fly, land again
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g.tod = 10.f; g.wx.hours = 34.0;
+        g_covOverride = 0.3f; g.wx.cov = 0.3f;
+        { float best = 1e9f; V3 bp;   // a beach near the spawn
+          for (int z = -3000; z <= 3000; z += 10) for (int x = -3000; x <= 3000; x += 10) {
+              float h = terrain::groundAt((float)x, (float)z);
+              if (h > 0.8f && h < 2.f && terrain::groundAt(x + 25.f, (float)z) < -0.5f) { float d = std::fabs((float)x) + std::fabs((float)z); if (d < best) { best = d; bp = V3((float)x, h, (float)z); } } }
+          g.pos = bp; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); }
+        for (int i = 0; i < 60; ++i) Frames(1, 0.05f);
+        int gi = -1;
+        for (int k = 0; k < 4; ++k) if (birds::flocks[k].alive) {
+            const birds::Flock& f = birds::flocks[k];
+            std::fprintf(stderr, "flock %d sp %d n %d mode %d at %.0f %.0f %.1f\n", k, f.sp, (int)f.b.size(), f.mode, f.home.x, f.home.z, f.home.y);
+            if (f.sp == birds::GULL && gi < 0) gi = k; }
+        if (gi < 0) { std::fprintf(stderr, "no gull flock\n"); return 1; }
+        birds::Flock& f = birds::flocks[gi];
+        if (f.mode != 0) birds::Spawn(f, birds::GULL, f.home, false);
+        auto Aim = [&](V3 at, float back) {   // stand `back` m from `at`, look at it
+            V3 d = at - g.pos; d.y = 0; d = norm(d);
+            g.yaw = std::atan2(d.x, d.z); g.camYaw = g.yaw; g.camPitch = rad(6.f); g.camDist = back; };
+        V3 c = birds::FlockCenter(f);
+        V3 dir = norm(V3(1, 0, 0.3f));
+        for (int k = 0; k < 12; ++k) { V3 pp = c - dir * 11.f; if (terrain::groundAt(pp.x, pp.z) > 0.2f) break; dir = norm(V3(std::cos(k * 0.52f), 0, std::sin(k * 0.52f))); }
+        g.pos = c - dir * 11.f; g.pos.y = terrain::groundAt(g.pos.x, g.pos.z); birds::havePlayer = false;
+        Aim(c, 3.5f); Frames(3, 0.033f); Shot("/tmp/z_birds0.png");          // perched, feeding
+        Frames(40, 0.033f); Aim(c, 3.5f); Shot("/tmp/z_birds1.png");         // alert: heads up, facing you
+        // run at them
+        for (int i = 0; i < 40; ++i) { g.pos = g.pos + dir * (5.5f * 0.033f); g.pos.y = terrain::groundAt(g.pos.x, g.pos.z); Frames(1, 0.033f); }
+        std::fprintf(stderr, "after run: mode %d\n", f.mode);
+        Aim(birds::FlockCenter(f), 3.5f); g.camPitch = rad(-12.f); Frames(1, 0.033f); Shot("/tmp/z_birds2.png");   // take-off burst
+        for (int i = 0; i < 30; ++i) Frames(1, 0.033f);
+        Aim(birds::FlockCenter(f), 3.5f); g.camPitch = rad(-25.f); Frames(1, 0.033f); Shot("/tmp/z_birds3.png");   // flying
+        for (int i = 0; i < 150; ++i) Frames(1, 0.033f);
+        Aim(birds::FlockCenter(f), 3.5f); g.camPitch = rad(-20.f); Frames(1, 0.033f); Shot("/tmp/z_birds4.png");   // circling over the beach
+        std::fprintf(stderr, "flying: mode %d centre %.0f %.0f %.0f\n", f.mode, birds::FlockCenter(f).x, birds::FlockCenter(f).y, birds::FlockCenter(f).z);
+        f.airT = 0; for (int i = 0; i < 600 && f.mode != 0; ++i) Frames(1, 0.033f);
+        std::fprintf(stderr, "landed: mode %d\n", f.mode);
+        c = birds::FlockCenter(f); g.pos = c - dir * 9.f; g.pos.y = terrain::groundAt(g.pos.x, g.pos.z); birds::havePlayer = false;
+        Aim(c, 3.f); Frames(2, 0.033f); Shot("/tmp/z_birds5.png");
+        g_covOverride = -1.f; g.hideHud = false;
+    }
+    if (want("nature") || want("peaks")) { const bool onlyPeaks = want("peaks") && !want("nature");   // taiga forest, flower meadow, river with rocks, coral reef, snowy peaks
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g.tod = 10.5f; g.wx.hours = 34.0;
+        g_covOverride = 0.25f; g.wx.cov = 0.25f;
+        const V3 sp = g.pos;
+        auto Go = [&](V3 p, float yaw, float pitch, float dist, const char* file) {
+            g.pos = p; g.pos.y = terrain::groundAt(p.x, p.z);
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+            g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(pitch); g.camDist = dist;
+            Frames(3, 0.033f); g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(pitch); Frames(1, 0.033f);
+            std::fprintf(stderr, "%s at %.0f %.1f %.0f draws %d inst %d\n", file, g.pos.x, g.pos.y, g.pos.z, scatter::lastDraws, scatter::lastInst);
+            Shot(file); };
+        auto H = [](float x, float z, float& s) { float h; s = scatter::SlopeAt(x, z, terrain::heightAt(x, z), h); return h; };
+        // forest edge: a flat spot looking at a forested slope
+        if (!onlyPeaks) { float best = -1; V3 bp; float by = 0;
+          for (int z = -2500; z <= 2500; z += 25) for (int x = -2500; x <= 2500; x += 25) {
+              float s; const float h = H((float)x, (float)z, s);
+              if (s > 0.06f || h < 10.f || h > 200.f) continue;
+              for (int k = 0; k < 8; ++k) { const float a = k * 0.785f; const float fx = x + std::sin(a) * 60.f, fz = z + std::cos(a) * 60.f; float s2; const float h2 = H(fx, fz, s2);
+                  const float f = scatter::ForestAt(fx, fz, h2, s2) - scatter::ForestAt((float)x, (float)z, h, s) - 0.002f * std::sqrt((float)(x * x + z * z)) * 0.1f;
+                  if (f > best) { best = f; bp = V3((float)x, h, (float)z); by = a; } } }
+          Go(bp, by, 4.f, 4.5f, "/tmp/z_nat_forest.png");
+          Go(bp, by, -8.f, 4.5f, "/tmp/z_nat_forest2.png"); }
+        // flower meadow
+        if (!onlyPeaks) { float best = -1; V3 bp;
+          for (int z = -2000; z <= 2000; z += 9) for (int x = -2000; x <= 2000; x += 9) {
+              const float patch = terrain::fbm(x * 0.022f + 5.f, z * 0.022f - 7.f, 3);
+              if (patch < 0.35f) continue;
+              float s; const float h = H((float)x, (float)z, s);
+              if (s > 0.04f || h < 4.f || scatter::ForestAt((float)x, (float)z, h, s) > 0.1f) continue;
+              const float sc = patch - std::sqrt((float)(x * x + z * z)) * 0.0001f;
+              if (sc > best) { best = sc; bp = V3((float)x, h, (float)z); } }
+          Go(bp, 0.6f, 14.f, 3.2f, "/tmp/z_nat_flowers.png");
+          Go(bp, 2.2f, 30.f, 2.2f, "/tmp/z_nat_flowers2.png"); }
+        // river bank: nearest river point to the spawn, stand on the bank and look across / along it
+        if (!onlyPeaks && !scatter::rsegs.empty()) {
+            float best = 1e18f; int bi = 0;
+            for (int i = 0; i < (int)scatter::rsegs.size(); ++i) { const auto& r = scatter::rsegs[i]; const float d = (r.ax - sp.x) * (r.ax - sp.x) + (r.az - sp.z) * (r.az - sp.z); if (d < best) { best = d; bi = i; } }
+            for (int big = 0; big < 2; ++big) {
+                int idx = bi;
+                if (big) { best = 1e18f; for (int i = 0; i < (int)scatter::rsegs.size(); ++i) { const auto& r = scatter::rsegs[i]; if (r.hw < 30) continue; const float d = (r.ax - sp.x) * (r.ax - sp.x) + (r.az - sp.z) * (r.az - sp.z); if (d < best) { best = d; idx = i; } } }
+                const auto& r = scatter::rsegs[idx];
+                V3 dir = norm(V3(r.bx - r.ax, 0, r.bz - r.az)), side(-dir.z, 0, dir.x);
+                V3 p = V3(r.ax, 0, r.az) + side * (r.hw + 7.f);
+                if (terrain::groundAt(p.x, p.z) < 0.3f) p = V3(r.ax, 0, r.az) + side * (r.hw + 14.f);
+                const float yaw = std::atan2(-side.x * 0.8f + dir.x * 0.6f, -side.z * 0.8f + dir.z * 0.6f);
+                std::fprintf(stderr, "river hw %.0f\n", r.hw);
+                Go(p, yaw, 10.f, 4.f, big ? "/tmp/z_nat_river_big.png" : "/tmp/z_nat_river.png");
+            }
+        }
+        // coral reef: shallow sea floor with a dense reef, camera under water
+        if (!onlyPeaks) { float best = -1; V3 bp;
+          for (int z = -4000; z <= 4000; z += 12) for (int x = -4000; x <= 4000; x += 12) {
+              const float reef = terrain::fbm(x * 0.012f - 13.f, z * 0.012f + 4.f, 3);
+              if (reef < 0.25f) continue;
+              const float h = terrain::heightAt((float)x, (float)z);
+              if (h > -4.f || h < -7.f || scatter::RiverDist((float)x, (float)z) < 40.f) continue;
+              const float sc = reef - std::sqrt((float)(x * x + z * z)) * 0.0001f;
+              if (sc > best) { best = sc; bp = V3((float)x, h, (float)z); } }
+          g.pos = bp; StreamTerrain(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+          g.swim = true; g.pos.y = bp.y + 1.2f;
+          g.yaw = 0.8f; g.camYaw = 0.8f; g.camPitch = rad(18.f); g.camDist = 3.5f;
+          Frames(3, 0.033f); g.pos = V3(bp.x, bp.y + 1.2f, bp.z); g.camYaw = 0.8f; g.camPitch = rad(18.f); Frames(1, 0.033f);
+          std::fprintf(stderr, "reef at %.0f %.1f %.0f eye draws %d inst %d\n", bp.x, bp.y, bp.z, scatter::lastDraws, scatter::lastInst);
+          Shot("/tmp/z_nat_coral.png"); g.swim = false; }
+        // snow peaks: the highest peak within 6 km, seen from 1.5 km away
+        { float best = -1; V3 bp;
+          for (int z = -9000; z <= 9000; z += 40) for (int x = -9000; x <= 9000; x += 40) { const float h = terrain::heightAt((float)x, (float)z); if (h > best) { best = h; bp = V3((float)x, h, (float)z); } }
+          std::fprintf(stderr, "peak %.0f m at %.0f %.0f\n", best, bp.x, bp.z);
+          // a viewpoint 1.5 - 4 km away with a clear line of sight to the summit (most of the mountain visible)
+          float bs = -1e9f; V3 vp;
+          for (int k = 0; k < 36; ++k) { const float a = k * 0.1745f; for (float r = 1500.f; r <= 7000.f; r += 250.f) {
+              V3 q = bp + V3(std::sin(a) * r, 0, std::cos(a) * r);
+              if (terrain::heightAt(q.x, q.z) > -4.f) continue;   // out at sea: swimming, looking at the coast range
+              q.y = 1.5f;
+              float clear = 1e9f;   // lowest margin of the sight line above the ground toward the lower half of the peak
+              const V3 tgt = V3(bp.x, bp.y * 0.7f, bp.z);
+              for (int t = 1; t < 60; ++t) { const V3 s = q + (tgt - q) * (t / 60.f); clear = std::min(clear, s.y - terrain::heightAt(s.x, s.z)); }
+              const float sc = std::min(clear, 30.f) - r * 0.002f;
+              if (sc > bs) { bs = sc; vp = q; } } }
+          V3 d = bp - vp; const float yaw = std::atan2(d.x, d.z);
+          std::fprintf(stderr, "peak view from %.0f %.0f %.0f clear %.0f\n", vp.x, vp.y, vp.z, bs);
+          g.pos = vp; Frames(30, 0.033f); Go(vp, yaw, -4.f, 4.f, "/tmp/z_nat_peaks.png"); }
+        g_covOverride = -1.f; g.hideHud = false;
     }
     if (want("audio")) {   // record ~70 s of the game mix (walk on the beach, sprint until exhausted, swim, dive)
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;

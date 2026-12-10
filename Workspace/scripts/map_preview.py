@@ -12,7 +12,9 @@ sl=np.degrees(np.arctan(np.hypot(gx,gy)))
 def lerp(a,b,t): t=np.clip(t,0,1)[...,None]; return a*(1-t)+b*t
 grass=lerp(np.array([.30,.40,.20]),np.array([.48,.47,.30]),(h-20)/80)
 c=lerp(grass,np.array([.52,.50,.46]),(sl-22)/12)
-c=lerp(c,np.array([.93,.94,.96]),(h-330)/60)
+c=lerp(c,np.array([.20,.28,.16]),np.clip(((sl-4)/8),0,1)*np.clip((260-h)/40,0,1)*np.clip((h-8)/10,0,1)*0.75)   # taiga on slopes
+c=lerp(c,np.array([.48,.46,.43]),(h-270)/60)
+c=lerp(c,np.array([.93,.94,.96]),np.clip((h-420)/60,0,1)*np.clip((30-sl)/10,0,1))
 c=lerp(c,np.array([.80,.72,.52]),(2.6-h)/1.2)
 c=c*(0.45+0.75*sh[...,None])
 sea=lerp(np.array([.28,.58,.66]),np.array([.04,.15,.30]),(-h)/30)
@@ -28,8 +30,8 @@ try: f=ImageFont.truetype('/home/user/workspace/Zumiez/Game/assets/fonts/Oswald.
 except: f=fs=None
 dr.text((sx+12,sz-14),'SPAWN',fill=(255,255,255),font=f)
 dr.text((mx0+8,mz0+6),'terrain-4904 (real elevation data)',fill=(255,255,255),font=fs)
-dr.text((20,20),'ZUMIEZ 0.6.0 - CHUKOTKA COAST MAP (24.7 x 19.4 KM, ONE LANDMASS)',fill=(255,255,255),font=f)
-dr.text((20,54),'dashed box: your terrain-4904 selection   outside: generated continuation + open sea',fill=(230,230,230),font=fs)
+dr.text((20,20),'ZUMIEZ 0.7.0 - CHUKOTKA COAST MAP (24.7 x 19.4 KM, RIVERS, ISLANDS, SNOW PEAKS)',fill=(255,255,255),font=f)
+dr.text((20,54),'dashed box: terrain-4904 selection   dark green: taiga   white: snow above ~420 m   3 rivers',fill=(230,230,230),font=fs)
 # scale bar 2 km
 bx=20; by=H-40; dr.rectangle([bx,by,bx+2000/st,by+8],fill=(255,255,255)); dr.text((bx,by-26),'2 km',fill=(255,255,255),font=fs)
 img.save('/tmp/map_preview.png'); print(img.size)

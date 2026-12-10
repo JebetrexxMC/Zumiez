@@ -5,6 +5,11 @@ A native Android 3D game. It has realistic characters (about 300,000 vertices ea
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
 ![Map preview](Docs/screenshots/map_preview.png)
+![Taiga forest](Docs/screenshots/forest.jpg)
+![Flower meadow](Docs/screenshots/flowers.jpg)
+![River](Docs/screenshots/river.jpg)
+![Corals](Docs/screenshots/corals.jpg)
+![Gulls taking off](Docs/screenshots/birds.jpg)
 ![Cloud shadows](Docs/screenshots/cloud_shadows.jpg)
 ![Broken cumulus weather](Docs/screenshots/weather_clouds.jpg)
 ![Beach](Docs/screenshots/beach.jpg)
@@ -24,6 +29,18 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![First person](Docs/screenshots/game_fpp.jpg)
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.7.0
+
+- **Bird flocks you can see**: gulls on the beaches, snow buntings on the tundra and ravens inland are now real 3D birds (body, head, beak, tail, jointed wings, 8 wing poses). Flocks perch and feed, lift their heads and turn toward you when you come close (the alarm spreads bird to bird), flee in a staggered take-off burst when you get too close or run at them, fly together (separation, alignment, terrain avoidance), gulls soar and circle over the surf, buntings bound, ravens row slowly, then they land somewhere else. Wing flaps and calls are positional. They settle at dusk and in rain.
+- **Islands instead of "dripping" coast**: the stretched strips along the map edge are gone. The edge now breaks into bays, capes and scattered islets, plus one bigger island (about 6 x 4.5 km, with its own hills) out at sea, well away from the mainland.
+- **Alpine mountains like the forest photo** (`jplenio-forest-8705064_640.jpg`): jagged peaks up to about 1,000 m with snow caps, bare scree and rock above the tree line (about 270 m), rock on the steep faces. The heightmap format changed to `ZHM2` (scaled int16) so peaks above 327 m are no longer clipped flat.
+- **Taiga forest**: spruce, fir and golden larch on hill and mountain slopes and rough ground up to the tree line, with clearings and forest edges, and only now and then a small grove out on the flat fields. Never on beaches or in rivers. Trees sway in the wind, use a light silhouette model far away, and their trunks block you.
+- **Wild flowers on the flat fields**: red poppy, yellow arctic poppy, wild rose, ox-eye daisy / chamomile, buttercup, forget-me-not, fireweed, lupine, cotton grass and harebell, growing in patches of one kind with others mixed in (arctic poppy and cotton grass higher up).
+- **Three rivers**: two big (80 m wide) and one small (34 m), found as least-cost paths from mountain valleys down to the sea and carved below sea level, so you can swim in them. Where they cross higher ground they run through gorges, and where they reach the coast they cut off peninsulas. Sand and gravel banks, with boulders and stones in the river beds and along the banks.
+- **Corals**: staghorn, sea fans, brain corals and tube sponges in many colours on the sea floor 2 to 16 m deep around the coasts, swaying in the current; visible from the surface in the shallows and when diving.
+- **Rocks elsewhere**: boulders on slopes, scree above the tree line, a few beach and sea-floor stones.
+- Caves still cannot be part of the heightmap terrain (one height per point); see the TODO in `Workspace/HANDOFF.md`.
 
 ## What's new in 0.6.0
 

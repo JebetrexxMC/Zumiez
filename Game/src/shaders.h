@@ -193,6 +193,36 @@ void main() {
 }
 )";
 
+// ---------------------------------------------------------------- world scatter (instanced trees, flowers, rocks, corals)
+// per instance: iA = position + scale, iB = (yaw, sway, squash y, -), iC = tint rgb + gloss for the tinted parts
+static const char* kScatterVS = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec4 aCol;
+layout(location=3) in vec4 iA;
+layout(location=4) in vec4 iB;
+layout(location=5) in vec4 iC;
+uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar;
+out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos;
+void main() {
+    vec3 p = aPos; p.y *= iB.z;
+    float ph = iA.x * 0.37 + iA.z * 0.21;
+    // wind (or the sea current for corals): the higher up, the more it moves
+    p.xz += vec2(sin(uTime * 1.3 + ph) + 0.4 * sin(uTime * 3.1 + ph * 2.0), cos(uTime * 1.05 + ph * 1.7)) * (iB.y * p.y * p.y);
+    float c = cos(iB.x), s = sin(iB.x);
+    p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+    vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y / max(iB.z, 0.2), -s * aNrm.x + c * aNrm.z);
+    float d = length(iA.xz - uEye.xz);
+    float f = 1.0 - smoothstep(uFar * 0.82, uFar, d);   // grow in / out at the edge of the range
+    vec3 wp = iA.xyz + p * (iA.w * f);
+    vWPos = wp; vN = n;
+    vCol = aCol;
+    if (aCol.a > 0.9) { vCol.rgb = aCol.rgb * iC.rgb; vCol.a = iC.a; }
+    vLPos = uLightVP * vec4(wp, 1.0);
+    gl_Position = uVP * vec4(wp, 1.0);
+}
+)";
+
 // ---------------------------------------------------------------- terrain
 static const char* kTerrainVS = R"(#version 300 es
 layout(location=0) in vec3 aPos;
@@ -254,12 +284,15 @@ void main() {
         vec3 rN = triRock(vWPos, N) * 1.35;
         grass = mix(grassF, gN, nearT); dirt = mix(dirtF, dN, nearT); rock = mix(rockF, rN, nearT);
     }
-    vec3 snow = vec3(0.82, 0.85, 0.9) * (0.92 + 0.08 * n2);
+    vec3 snow = vec3(0.74, 0.77, 0.83) * (0.9 + 0.1 * n2);
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
-    float tSnow = smoothstep(185.0, 225.0, vWPos.y + n1 * 30.0) * (1.0 - smoothstep(0.45, 0.6, slope));
-    vec3 alb = mix(grass, dirt, tDirt);
-    alb = mix(alb, rock, tRock);
+    // alpine zone: above the tree line the slopes turn to bare scree and rock, snow caps the jagged peaks
+    float tAlp = smoothstep(270.0, 340.0, vWPos.y + n1 * 40.0);
+    float tSnow = smoothstep(395.0, 470.0, vWPos.y + n1 * 55.0 + (n2 - 0.5) * 25.0) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
+    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(420.0, 560.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
+    vec3 alb = mix(grass, dirt, max(tDirt, tAlp * 0.6));
+    alb = mix(alb, rock, max(tRock, tAlp * smoothstep(0.08, 0.2, slope + (n2 - 0.5) * 0.1)));
     alb = mix(alb, snow, tSnow);
     // ---- beach: sand along the sea, darker wet sand where the waves run up, sea floor below
     float yS = vWPos.y + (n1 - 0.5) * 1.2;

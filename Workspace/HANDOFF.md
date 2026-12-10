@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.6.0** (versionCode 7). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.7.0** (versionCode 8). Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -47,11 +47,15 @@ Game/
     audio.cpp/.h           mixer: 48 kHz stereo, buses AMB / SFX / VOICE / UI / UNDER, looping voices, smoothed
                            gain / pan / pitch, underwater low-pass, stb_vorbis decoding, OpenSL ES output
     gameaudio.inl          game sound logic (namespace gaud), included by main.cpp after LoadAsset()
+    birds.inl              visible bird flocks (namespace birds): models, state machine, flocking, sounds
+    scatter.inl            instanced world scatter (namespace scatter): taiga trees, flowers, rocks, corals,
+                           river centre lines (map/rivers.txt), trunk / boulder collisions
     tips.h, zmath.h, gl_util.h, third_party/ (stb_*, stb_vorbis.c)
   assets/
     characters/*.zmesh     characters (3 LODs each)
     anim/run.zanim         DayZ RTM run converted (Tools/dayz)
-    map/terrain.hm         heightmap: header "ZHM1", int W, H, float cell, x0, z0, then W*H float heights
+    map/terrain.hm         heightmap: "ZHM2", int W, H, float cell, x0, z0, float scale, then W*H int16 (* scale m)
+    map/rivers.txt         river centre lines: "R half_width bed n" + n lines "x z" (world metres)
     terrain/               ground textures
     audio/*.ogg + index.txt   every clip name (the game loads the list from index.txt)
     ui/flare.png, icons, fonts/Oswald.ttf
@@ -141,9 +145,34 @@ a few minutes (`audio` about 18 min for 46 s).
 ### Map (Tools/map/make_map.py)
 24.7 x 19.4 km, 20 m cells, one connected landmass (the strait in the source is filled), few islets, river
 valleys cut into open segments, 2-octave ridged mountains with softened creases, domain-warped large forms,
-hill bands weighted against fields, terraced strata. Peak about 466 m, about 9 % flat (< 3 degrees). Spawn at
+hill bands weighted against fields, terraced strata. 0.7.0: alpine massifs (sharp ridged peaks up to ~1000 m in the big-mountain mask), scattered islands and one
+big island offshore (terrain.h `islandHeight`, `edgeCut` breaks the map edge into bays), and three rivers
+(least-cost Dijkstra from valley sources to the sea on a 60 m grid, Chaikin-smoothed, carved to -2.8 m / -1.6 m
+with gorge walls; written to rivers.txt). Spawn avoids rivers. Spawn at
 (0, 0) in a valley on the west side. Caves are impossible in a heightmap (one height per x, z); they need
 separate cave meshes (TODO).
+
+### Birds (birds.inl)
+- Species GULL / BUNTING / RAVEN (`kSp`: size, speed, flap rate, wariness, glide share, flock size). Models are
+  built from props::Mesh pieces; 8 poses (6 flap frames, glide, folded) in one VAO per species.
+- Flock state machine PERCH -> ALERT -> TAKEOFF -> FLY -> LAND. Scare radius (5 + 3.2 * player speed) * wary + 2,
+  the alarm spreads between neighbours. Gulls orbit over the shore, buntings bound, boids separation / alignment,
+  `FindSpot` picks a landing spot (beach for gulls, grass for buntings, inland for ravens).
+- Up to 4 flocks within 50 - 260 m, despawn beyond 420 m; fewer at dusk and in rain. Harness mode `birds`.
+
+### Scatter (scatter.inl)
+- Layers (tile size / range): trees 128 m / up to 1000 m (min with the view distance), flowers 24 m / 62 m,
+  rocks 64 m / 380 m, corals 32 m / 90 m. Tiles are built with a time budget each frame next to StreamGrass,
+  placement is a hash of the tile (deterministic). Quality follows the grass setting (`ScatterQ()`).
+- `ForestAt(x, z, h, slope)`: slopes, rough ground and height raise the forest density, low-frequency noise makes
+  groves on flat fields and clearings; tree line 255 m +- 45 m; no trees within 7 m of a river.
+- Flowers only where slope < 0.075 and the forest is thin, in ~14 m patches of one species.
+- Rocks: river beds and banks (`RiverDist`), slopes, scree, beaches, sea floor. Corals: sea floor -1.8 to -16 m,
+  reef noise, not near river mouths.
+- Rendering: `kScatterVS` (per instance position/scale, yaw, sway, y squash, tint + gloss; vertex colour alpha > 0.9
+  marks tinted parts) + `kPropFS`. Near trees full mesh (< 150 m), far tiles `TREE_FAR` silhouettes.
+- `scatter::Collide(pos, r)` pushes the player out of trunks and boulders. Harness mode `nature` (forest, flowers,
+  rivers, corals, peaks screenshots).
 
 ### Audio (audio.cpp + gameaudio.inl + Tools/audio/make_sounds.py)
 - Clips load on a background thread from `audio/index.txt`; `gaud::Clip(name)` returns -1 until loaded.
@@ -164,8 +193,9 @@ Adaptive performance measures frame time against the target fps: render scale fi
 level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz screens.
 
 ## 7. Open TODO / ideas
-- Visible bird flocks (meshes with perched / alert / flee / fly / glide / land behaviour). Only the audio birds
-  exist now.
+- Trees in the sun shadow map (only the character casts sun shadows now; clouds shade everything).
+- River water at its own height (rivers are carved to sea level now, so they run through gorges in the hills).
+- Birds perching in trees; animals.
 - Caves / overhangs as separate meshes placed into the heightmap terrain.
 - Rain shafts under dark clouds in the distance (RDR2 reference `maxresdefault__3_.jpg`).
 - More animations (only procedural + one RTM run), more items, crafting, animals.
@@ -184,3 +214,5 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - 0.5.0: Chukotka map, sea, diving, adaptive 120 fps, RE4 pause menu, texture flare, ragdoll falls.
 - 0.6.0: audio (238 sounds), weather system + cloud shadows, one-landmass layered map, round-ghost flare,
   adaptive-performance cloud fix, this Workspace folder.
+- 0.7.0: visible bird flocks, islands + big offshore island, alpine snow peaks (forest photo), taiga trees,
+  wild flowers, three rivers with rocks, corals.
