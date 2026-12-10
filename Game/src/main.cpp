@@ -28,6 +28,7 @@
 
 #include "gl_util.h"
 #include "shaders.h"
+#include "audio.h"
 #include "zmath.h"
 #include "character.h"
 #include "terrain.h"
@@ -45,7 +46,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.5.0";
+static const char* kVersion = "v0.6.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -80,6 +81,7 @@ struct Settings {
     int grassQ = 2;        // grass quality: 0 off, 1 low, 2 medium, 3 high, 4 ultra
     int grassDist = 1;     // grass streaming distance: 30 / 60 / 100 / 150 m
     int rays = 2;          // sun rays: 0 off, 1 low, 2 high
+    float volMaster = 0.8f, volAmb = 0.8f, volSfx = 0.8f, volVoice = 0.8f;   // audio
 };
 
 
@@ -127,6 +129,8 @@ struct App {
     // GL resources
     GLuint progSkin = 0, progShadow = 0, progTerrain = 0, progSky = 0, progPost = 0, progGrass = 0, progRadar = 0, progCloud = 0;
     GLuint cloudFbo = 0, cloudTex = 0, noiseTex = 0; int cloudW = 0, cloudH = 0;
+    // cloud shadow map: how much sunlight the clouds let through, on a 256 x 256 grid of sun rays around the camera
+    GLuint progCloudSh = 0, cloudShFbo = 0, cloudShTex = 0; float cloudShX = 0, cloudShZ = 0; bool cloudShOk = false;
     GLuint grassVao = 0, grassMesh = 0, grassIbo = 0; GLsizei grassIdx = 0;
     std::unordered_map<long long, grass::Tile> grassTiles;
     GLuint radarTex = 0; float radarX = 1e9f, radarZ = 1e9f;
@@ -136,7 +140,7 @@ struct App {
     std::unordered_map<long long, terrain::Chunk> chunks;
     GLuint shadowFbo = 0, shadowTex = 0; int shadowSize = 0;
     // adaptive performance: render scale multiplier (0.5..1) and effect level (0 full .. 3 lightest), driven by frame time
-    struct Perf { float scale = 1.f; int level = 0; double avg = 0, busy = 0, lastChange = 0, lastDrop = -100, avgStart = 0, ceil = 0; int fpsSet = -1; uint32_t frame = 0; } perf;
+    struct Perf { float scale = 1.f; int level = 0; double avg = 0, busy = 0, lastChange = 0, lastDrop = -100, avgStart = 0, ceil = 0, missT = 0, lastRaise = -100, holdUntil = 0; int fpsSet = -1; uint32_t frame = 0; } perf;
     GLuint sceneFbo = 0, sceneTex = 0, sceneDepth = 0, msFbo = 0, msColor = 0, msDepth = 0; int sceneW = 0, sceneH = 0, sceneSamples = 0;
     float maxAniso = 0;
     UI ui;
@@ -205,6 +209,7 @@ struct App {
         float rain = 0;                     // current intensity 0..1 (smoothed)
         float wet = 0, puddle = 0;          // ground wetness, puddle fill 0..1
         float sinceRain = 99.f;             // game hours since the rain stopped
+        float cov = 0.3f;                   // cloud cover 0 (clear) .. 1 (overcast), smoothed toward the forecast
     } wx;
     struct Steam { V3 p; float t, life, size; };
     std::vector<Steam> steam; float steamAcc = 0;
@@ -225,11 +230,37 @@ static void RollRain(int day)
         w.rainStart = start; w.rainEnd = start + 1.0 + WxRand((uint32_t)day, 3u) * 2.0;
     }
 }
+// Weather fronts: the cloud cover follows a slow random forecast over game hours (2 octaves of value noise, ~7 h
+// and ~2.5 h), so the sky drifts between clear, fair-weather cumulus, broken cloud and overcast; rain showers pull
+// the cover up to overcast before they start and it breaks up again after them (shafts of sun through the gaps).
+static float WxSmoothNoise(double h, double cell, uint32_t salt)
+{
+    const double c = h / cell; const double i = std::floor(c); float f = (float)(c - i);
+    f = f * f * (3.f - 2.f * f);
+    return lerpf(WxRand((uint32_t)(int64_t)i, salt), WxRand((uint32_t)(int64_t)(i + 1), salt), f);
+}
+static float g_covOverride = -1.f;   // test harness: fixed cloud cover
+static float WeatherCoverWant(const App::Weather& w)
+{
+    float n = WxSmoothNoise(w.hours, 7.0, 11u) * 0.7f + WxSmoothNoise(w.hours, 2.5, 12u) * 0.3f;
+    n = smooth01((n - 0.18f) / 0.64f);                       // spread: clear skies and overcast both happen
+    float want = 0.10f + 0.80f * n;
+    if (w.rainStart >= 0) {                                  // the shower's clouds build up 1.5 h ahead, clear 1 h after
+        const double a = (w.hours - (w.rainStart - 1.5)) / 1.5, b = ((w.rainEnd + 1.0) - w.hours) / 1.0;
+        const float k = smooth01((float)std::min(a, b));
+        want = std::max(want, 0.93f * k);
+    }
+    if (w.hours < 24.0 + 14.0) want = std::min(want, 0.42f);  // the first look around in a new world is fair weather
+    return want;
+}
+// 0 .. 1: how overcast the sky is (grey light, no sharp shadows)
+static float Overcast() { return smooth01((g.wx.cov - 0.62f) / 0.33f); }
 static void ResetWeather()
 {
     App::Weather& w = g.wx; w = App::Weather();
     w.hours = 24.0 + g.tod;            // day 1; the first day of a world is always dry, so the first look around is sunny
     w.rolledDay = 1;
+    w.cov = WeatherCoverWant(w);
     g.steam.clear();
 }
 static void SaveWeather(FILE* f)
@@ -242,6 +273,7 @@ static bool LoadWeather(FILE* f)
     App::Weather w;
     if (std::fscanf(f, "%lf %lf %lf %d %f %f %f %f", &w.hours, &w.rainStart, &w.rainEnd, &w.rolledDay, &w.rain, &w.wet, &w.puddle, &w.sinceRain) != 8) return false;
     w.rain = clampf(w.rain, 0, 1); w.wet = clampf(w.wet, 0, 1); w.puddle = clampf(w.puddle, 0, 1);
+    w.cov = WeatherCoverWant(w);
     g.wx = w;
     return true;
 }
@@ -258,6 +290,9 @@ static void UpdateWeather(float dh)
     // the shower builds up and fades over ~10 game minutes
     const float want = raining ? lerpf(0.55f, 1.f, WxRand((uint32_t)w.rolledDay, 4u)) : 0.f;
     w.rain += clampf(want - w.rain, -dh * 6.f, dh * 6.f);
+    // clouds gather or break up over ~1.5 game hours (a clock jump in the settings snaps them)
+    const float cw = g_covOverride >= 0.f ? g_covOverride : WeatherCoverWant(w);
+    w.cov = dh > 0.5f ? cw : w.cov + clampf(cw - w.cov, -dh * 0.7f, dh * 0.7f);
     if (w.rain > 0.05f) {
         w.wet = std::min(1.f, w.wet + dh * 4.f * w.rain);          // soaked in ~15 game minutes
         w.puddle = std::min(1.f, w.puddle + dh * 1.1f * w.rain);   // puddles fill in about an hour (they never grow past their hollows)
@@ -293,12 +328,13 @@ static std::vector<uint8_t> LoadAsset(const std::string& path)
     AAsset_close(a);
     return d;
 }
+#include "gameaudio.inl"
 static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
     X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
-    X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i)
+    X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i) X(volMaster, f) X(volAmb, f) X(volSfx, f) X(volVoice, f)
 static void SaveSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "w"); if (!f) return;
@@ -540,12 +576,68 @@ static void DestroySceneTargets()
     if (g.cloudFbo) glDeleteFramebuffers(1, &g.cloudFbo);
     if (g.cloudTex) glDeleteTextures(1, &g.cloudTex);
     g.cloudFbo = g.cloudTex = 0; g.cloudW = g.cloudH = 0;
+    if (g.cloudShFbo) glDeleteFramebuffers(1, &g.cloudShFbo);
+    if (g.cloudShTex) glDeleteTextures(1, &g.cloudShTex);
+    g.cloudShFbo = g.cloudShTex = 0; g.cloudShOk = false;
 }
 
+// cloud uniforms shared by the sky pass and the cloud shadow pass (both must see exactly the same clouds)
+static float CloudCoverage() { return 0.04f + 0.90f * std::pow(clampf(g.wx.cov, 0.f, 1.f), 1.4f); }   // fair weather: scattered clouds
+static float CloudDark() { return std::max(smooth01(g.wx.rain), Overcast() * 0.6f); }
+static void SetCloudUniforms(GLuint p, const V3& eye)
+{
+    const App::Env& e = g.env;
+    glUniform3f(glGetUniformLocation(p, "uCamPos"), eye.x, eye.y, eye.z);
+    glUniform3f(glGetUniformLocation(p, "uLightDir"), e.light.x, e.light.y, e.light.z);
+    glUniform3f(glGetUniformLocation(p, "uLightCol"), e.lightCol.x, e.lightCol.y, e.lightCol.z);
+    glUniform3f(glGetUniformLocation(p, "uZenith"), e.zenith.x, e.zenith.y, e.zenith.z);
+    glUniform3f(glGetUniformLocation(p, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
+    glUniform1f(glGetUniformLocation(p, "uNight"), e.night);
+    glUniform1f(glGetUniformLocation(p, "uTime"), (float)std::fmod(g.skyTime, 20000.0));
+    glUniform1f(glGetUniformLocation(p, "uCoverage"), CloudCoverage());
+    glUniform1f(glGetUniformLocation(p, "uDark"), CloudDark());
+}
+// Cloud shadows: a 256 x 256 map (16 km square around the camera) of how much sunlight gets through the clouds.
+// Each texel is one sun ray through the point (x, 1000 m, z); the shaders project a ground point along the sun to
+// that plane and look it up, so hills, grass, the character and the sea all lie in the same moving cloud shadows.
+static const float kCloudShSize = 16000.f;
+static const int kCloudShRes = 256;
+static void DrawCloudShadow(const V3& eye)
+{
+    if (!g.progCloudSh) return;
+    if (!g.cloudShTex) {
+        glGenTextures(1, &g.cloudShTex);
+        glBindTexture(GL_TEXTURE_2D, g.cloudShTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kCloudShRes, kCloudShRes, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &g.cloudShFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, g.cloudShFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.cloudShTex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { ZERR("cloud shadow fbo incomplete"); return; }
+    }
+    const float texel = kCloudShSize / kCloudShRes;
+    g.cloudShX = std::floor(eye.x / texel) * texel; g.cloudShZ = std::floor(eye.z / texel) * texel;   // snapped: no shimmer
+    glBindFramebuffer(GL_FRAMEBUFFER, g.cloudShFbo);
+    glViewport(0, 0, kCloudShRes, kCloudShRes);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
+    glUseProgram(g.progCloudSh);
+    SetCloudUniforms(g.progCloudSh, eye);
+    glUniform4f(glGetUniformLocation(g.progCloudSh, "uXf"), g.cloudShX, g.cloudShZ, kCloudShSize, 0.f);
+    glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
+    glUniform1i(glGetUniformLocation(g.progCloudSh, "uNoise"), 5);
+    glBindVertexArray(g.emptyVao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE0);
+    g.cloudShOk = true;
+}
 // reduced-resolution target for the volumetric cloud pass (1/2 of the scene on HIGH, 1/3 on LOW)
 static void EnsureCloudTarget()
 {
-    const int div = g.set.clouds >= 2 ? 2 : 3;
+    const int div = (g.set.clouds >= 2 ? 2 : 3) + (g.set.dynPerf && g.perf.level >= 2 ? 1 : 0);   // struggling: coarser clouds
     const int w = std::max(8, g.sceneW / div), h = std::max(8, g.sceneH / div);
     if (g.cloudFbo && w == g.cloudW && h == g.cloudH) return;
     if (!g.cloudTex) glGenTextures(1, &g.cloudTex);
@@ -808,6 +900,11 @@ static bool InitGL()
     g.progGrass = LinkProgram(kGrassVS, kGrassFS);
     g.progRadar = LinkProgram(kRadarVS, kRadarFS);
     g.progCloud = LinkProgram(kSkyVS, kCloudFS);
+    {   // cloud shadow pass: the same cloud functions with a different main()
+        static std::string src;
+        src = kCloudFS; src = src.substr(0, src.find("void main() {")) + kCloudShadowMain;
+        g.progCloudSh = LinkProgram(kSkyVS, src.c_str());
+    }
     g.progProp = LinkProgram(kPropVS, kPropFS);
     g.progRain = LinkProgram(kRainVS, kRainFS);
     g.progSteam = LinkProgram(kSteamVS, kSteamFS);
@@ -1004,7 +1101,7 @@ static void ComputeEnv(float tod)
     e.fog = mixc(e.fog, V3(0.80f, 0.50f, 0.36f), dusk * 0.35f * e.day);
     e.zenith = mixc(mixc(V3(0.004f, 0.007f, 0.018f), V3(0.16f, 0.20f, 0.42f), smooth01((el + 0.15f) / 0.15f)), V3(0.16f, 0.30f, 0.62f), smooth01(el / 0.3f));
     // overcast while it rains: the sun is hidden behind the rain clouds, the sky and the haze go grey
-    const float r = smooth01(g.wx.rain);
+    const float r = std::max(smooth01(g.wx.rain), Overcast() * 0.55f);
     if (r > 0.f) {
         const V3 grey = V3(0.30f, 0.32f, 0.35f) * (0.12f + 0.88f * e.day);
         e.lightCol = e.lightCol * (1.f - 0.82f * r);
@@ -1053,9 +1150,14 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
     glUniform1f(glGetUniformLocation(p, "uShadowOn"), g.shadowSize ? 1.f : 0.f);
     glUniform1f(glGetUniformLocation(p, "uShadowW"), studio ? 1.f : e.shadowW);
     glUniform1f(glGetUniformLocation(p, "uShadowTexel"), g.shadowSize ? 1.f / g.shadowSize : 0.f);
-    glUniform1i(glGetUniformLocation(p, "uShadowTaps"), g.set.shadows >= 2 && !(g.set.dynPerf && g.perf.level >= 3) ? 9 : 1);
+    glUniform1i(glGetUniformLocation(p, "uShadowTaps"), g.set.shadows >= 2 ? 9 : 1);
     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g.shadowTex);
     glUniform1i(glGetUniformLocation(p, "uShadow"), 2);
+    const bool csh = v.world && !studio && g.set.clouds > 0 && g.cloudShOk;
+    glActiveTexture(GL_TEXTURE11); glBindTexture(GL_TEXTURE_2D, csh ? g.cloudShTex : 0);
+    glUniform1i(glGetUniformLocation(p, "uCloudSh"), 11);
+    glUniform4f(glGetUniformLocation(p, "uCloudShXf"), g.cloudShX, g.cloudShZ, 1.f / kCloudShSize, csh ? 1.f : 0.f);
+    glActiveTexture(GL_TEXTURE0);
 }
 
 static void DrawCharacter(GLuint prog, const M4& model, bool shadow, bool hideHead = false)
@@ -1237,9 +1339,16 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
 
     // ---- volumetric clouds (reduced resolution, composited by the sky shader)
     const bool cloudsOn = v.world && g.set.clouds > 0;
-    // clouds drift slowly: at high frame rates (or when the frame rate drops) they are updated every 2nd / 3rd frame
+    // The cloud image is drawn for one camera view. Re-using it for a later frame is only correct while the camera
+    // stands still: as soon as the view turns or moves, the old image would be laid over the new view and the clouds
+    // would drag along with the camera. So it is skipped (every 2nd / 3rd frame) only for an unchanged view.
     const int cloudEvery = !g.set.dynPerf ? 1 : g.perf.level >= 2 ? 3 : (g.perf.level >= 1 || TargetFps() > 90.f) ? 2 : 1;
-    const bool cloudFresh = !g.cloudFbo || (g.perf.frame % cloudEvery) == 0 || !g.cloudW;
+    static M4 cloudVP; static int cloudSceneW = 0;
+    float vpDiff = 0.f;
+    for (int i = 0; i < 16; ++i) vpDiff = std::max(vpDiff, std::fabs(cloudVP.m[i] - v.vp.m[i]));
+    const bool sameView = vpDiff < 1e-5f && cloudSceneW == g.sceneW;
+    const bool cloudFresh = !g.cloudFbo || !g.cloudW || !sameView || (g.perf.frame % cloudEvery) == 0;
+    if (cloudsOn && cloudFresh) { cloudVP = v.vp; cloudSceneW = g.sceneW; }
     if (cloudsOn && cloudFresh) {
         EnsureCloudTarget();
         glBindFramebuffer(GL_FRAMEBUFFER, g.cloudFbo);
@@ -1247,17 +1356,8 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
         glUseProgram(g.progCloud);
         M4 inv = InverseGeneral(v.vp);
-        const App::Env& e = g.env;
         glUniformMatrix4fv(glGetUniformLocation(g.progCloud, "uInvVP"), 1, GL_FALSE, inv.m);
-        glUniform3f(glGetUniformLocation(g.progCloud, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
-        glUniform3f(glGetUniformLocation(g.progCloud, "uLightDir"), e.light.x, e.light.y, e.light.z);
-        glUniform3f(glGetUniformLocation(g.progCloud, "uLightCol"), e.lightCol.x, e.lightCol.y, e.lightCol.z);
-        glUniform3f(glGetUniformLocation(g.progCloud, "uZenith"), e.zenith.x, e.zenith.y, e.zenith.z);
-        glUniform3f(glGetUniformLocation(g.progCloud, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
-        glUniform1f(glGetUniformLocation(g.progCloud, "uNight"), e.night);
-        glUniform1f(glGetUniformLocation(g.progCloud, "uTime"), (float)std::fmod(g.skyTime, 20000.0));
-        glUniform1f(glGetUniformLocation(g.progCloud, "uCoverage"), 0.38f + 0.5f * smooth01(g.wx.rain));
-        glUniform1f(glGetUniformLocation(g.progCloud, "uDark"), smooth01(g.wx.rain));
+        SetCloudUniforms(g.progCloud, v.eye);
         const int pl = g.set.dynPerf ? g.perf.level : 0;
         glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), (g.set.clouds >= 2 ? 32 : 16) >> (pl >= 2 ? 1 : 0));
         glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 2 && pl < 1 ? 4 : pl >= 3 ? 2 : 3);
@@ -1267,6 +1367,12 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);
         glActiveTexture(GL_TEXTURE0);
+    }
+
+    // ---- cloud shadows (every 4th frame: they drift slowly; always when the camera has moved far)
+    if (cloudsOn) {
+        const bool far = std::fabs(v.eye.x - g.cloudShX) > 1500.f || std::fabs(v.eye.z - g.cloudShZ) > 1500.f;
+        if (!g.cloudShOk || far || (g.perf.frame & 3) == 0) DrawCloudShadow(v.eye);
     }
 
     // ---- main pass
@@ -1290,6 +1396,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniform1f(glGetUniformLocation(g.progTerrain, "uWet"), g.wx.wet);
             glUniform1f(glGetUniformLocation(g.progTerrain, "uPuddle"), g.wx.puddle);
             glUniform1f(glGetUniformLocation(g.progTerrain, "uRain"), g.wx.rain);
+            glUniform1f(glGetUniformLocation(g.progTerrain, "uSwash"), gaud::Swash());
             glUniform1f(glGetUniformLocation(g.progTerrain, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
         }
         glBindVertexArray(g.terrainVao);
@@ -1320,8 +1427,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
                 const grass::Tile& t = kv.second;
                 const float d = TileDist(t.tx, t.tz, g.pos);
                 if (d > R || t.count <= 0 || !SphereVisible(v.vp, t.center, t.radius)) continue;
-                const float pm = g.set.dynPerf ? (g.perf.level >= 3 ? 0.45f : g.perf.level >= 2 ? 0.7f : 1.f) : 1.f;   // thinner grass when struggling
-                const int n = std::min(t.count, (int)std::ceil(t.full * grass::Fraction(d, q.nearR) * pm));
+                const int n = std::min(t.count, (int)std::ceil(t.full * grass::Fraction(d, q.nearR)));
                 if (n <= 0) continue;
                 glUniform1f(uW, std::min(3.f, std::sqrt((float)t.full / n)));
                 glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
@@ -1365,7 +1471,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform1f(glGetUniformLocation(g.progSky, "uDay"), e.day);
         glUniform1f(glGetUniformLocation(g.progSky, "uTime"), (float)std::fmod(g.skyTime, 100000.0));
         glUniform1f(glGetUniformLocation(g.progSky, "uClouds"), cloudsOn ? 1.f : 0.f);
-        glUniform1f(glGetUniformLocation(g.progSky, "uDark"), smooth01(g.wx.rain));
+        glUniform1f(glGetUniformLocation(g.progSky, "uDark"), CloudDark());
         glUniform1f(glGetUniformLocation(g.progSky, "uStarRot"), g.tod / 24.f * 2.f * PI);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progSky, "uNoise"), 5);
@@ -1489,7 +1595,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
                 amt = edge * up * (0.45f + 0.75f * dusk) * (g.set.rays == 1 ? 0.6f : 1.f);
                 // lens flare only while the sun itself is on screen, fading out in rain / overcast
                 const float on = 1.f - smooth01((ex - 0.47f) / 0.08f);
-                flare = on * up * (1.f - smooth01(g.wx.rain)) * (0.7f + 0.3f * (1.f - dusk));
+                flare = on * up * (1.f - smooth01(g.wx.rain)) * (1.f - 0.8f * Overcast()) * (0.7f + 0.3f * (1.f - dusk));
             }
         }
         const float el = clampf(sun.y, 0.f, 1.f);
@@ -1529,9 +1635,9 @@ static void UseItem(Slot& s)
     if (s.id == IT_ICEAXE) { ShowToast("PUT IT IN THE HOTBAR AND TAP THE SLOT TO HOLD IT"); return; }
     Stats& st = g.stats;
     switch (s.id) {
-    case IT_WATER: st.hydration = std::min(1.f, st.hydration + 0.35f); ShowToast("DRANK WATER"); break;
-    case IT_APPLE: st.food = std::min(1.f, st.food + 0.15f); st.hydration = std::min(1.f, st.hydration + 0.05f); ShowToast("ATE AN APPLE"); break;
-    case IT_BEANS: st.food = std::min(1.f, st.food + 0.35f); ShowToast("ATE CANNED BEANS"); break;
+    case IT_WATER: st.hydration = std::min(1.f, st.hydration + 0.35f); ShowToast("DRANK WATER"); gaud::ev.drink = true; break;
+    case IT_APPLE: st.food = std::min(1.f, st.food + 0.15f); st.hydration = std::min(1.f, st.hydration + 0.05f); ShowToast("ATE AN APPLE"); gaud::ev.eat = true; break;
+    case IT_BEANS: st.food = std::min(1.f, st.food + 0.35f); ShowToast("ATE CANNED BEANS"); gaud::ev.eat = true; break;
     case IT_BANDAGE: st.blood = std::min(1.f, st.blood + 0.2f); st.health = std::min(1.f, st.health + 0.12f); ShowToast("APPLIED A BANDAGE"); break;
     }
     if (--s.n <= 0) s = Slot();
@@ -1704,7 +1810,7 @@ static void UpdateFall(float dt)
             const V3 fw = qrot(f.q, V3(0, 1, 0));
             g.yaw = std::atan2(f.vel.x + fw.x * 0.01f, f.vel.z + fw.z * 0.01f);
             f.on = false; f.vel = V3(); f.w = V3();
-            g.pos = V3(f.c.x, gy, f.c.z); g.swim = true; g.splashT = 1.f;
+            g.pos = V3(f.c.x, gy, f.c.z); g.swim = true; g.splashT = 1.f; gaud::ev.splash = 2;
             return;
         }
         // hips above the ground: 0.95 m when upright, 0.14 m lying (body thickness)
@@ -1716,7 +1822,9 @@ static void UpdateFall(float dt)
             const float vn = dot(f.vel, N);
             if (vn < 0) {
                 const float impact = -vn;
+                if (impact > 3.5f) gaud::ev.land = std::max(gaud::ev.land, impact);   // thud of the body on the ground
                 if (impact > 6.5f) {
+                    gaud::ev.hurt = true;
                     g.stats.health -= std::pow(impact - 6.5f, 1.35f) * 0.04f;
                     g.stats.blood -= (impact - 6.5f) * 0.01f;
                     if (g.stats.health <= 0.f) { g.stats.health = 0; g.dead = true; }
@@ -2198,6 +2306,11 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "BRIGHTNESS", R_SLIDER, nullptr, &s.bright, {} });
         r.push_back({ "CONTRAST", R_SLIDER, nullptr, &s.contrast, {} });
         r.push_back({ "SATURATION", R_SLIDER, nullptr, &s.sat, {} });
+    } else if (tab == 1) {
+        r.push_back({ "MASTER VOLUME", R_SLIDER, nullptr, &s.volMaster, {} });
+        r.push_back({ "AMBIENCE (WIND, SEA, BIRDS)", R_SLIDER, nullptr, &s.volAmb, {} });
+        r.push_back({ "EFFECTS (FOOTSTEPS, WATER)", R_SLIDER, nullptr, &s.volSfx, {} });
+        r.push_back({ "VOICE (BREATHING)", R_SLIDER, nullptr, &s.volVoice, {} });
     } else if (tab == 2) {
         r.push_back({ "LOOK SENSITIVITY", R_SLIDER, nullptr, &s.sens, {} });
         r.push_back({ "INVERT LOOK Y", R_TOGGLE, &s.invertY, nullptr, {} });
@@ -2259,10 +2372,7 @@ static void DrawSettings(App& a)
     }
     u.RectF({ 120 * S, 222 * S, u.W - 240 * S, 1.5f * S }, kDim);
 
-    if (a.settingsTab == 1) {
-        u.Text(120 * S, 300 * S, 44 * S, "AUDIO IS COMING SOON", kGrey);
-        u.Text(120 * S, 360 * S, 30 * S, "Music, effects and voice volume will appear here.", kDim);
-    } else {
+    {
         std::vector<Row> rows = SettingsRows(a.edit, a.settingsTab);
         const int perCol = std::max(5, (int)(rows.size() + 1) / 2);
         const float colW = (u.W - 240 * S - 80 * S) * 0.5f, rowH = 88 * S, y0 = 260 * S;
@@ -2794,7 +2904,7 @@ static void PointerUp(int id, bool cancel)
 {
     for (size_t i = 0; i < g.ptrs.size(); ++i) if (g.ptrs[i].id == id) {
         const Pointer p = g.ptrs[i];
-        if (!cancel && p.role == ROLE_UI && p.moved < 40 * g.ui.S) g.ui.taps.push_back({ p.x, p.y, false });
+        if (!cancel && p.role == ROLE_UI && p.moved < 40 * g.ui.S) { g.ui.taps.push_back({ p.x, p.y, false }); gaud::ev.click = g.screen != Screen::Game; }
         if (p.role == ROLE_JOY) { g.joyId = -1; g.joyX = g.joyY = 0; }
         g.ptrs.erase(g.ptrs.begin() + i);
         return;
@@ -2852,8 +2962,9 @@ static void OnCmd(android_app* app, int32_t cmd)
     switch (cmd) {
     case APP_CMD_INIT_WINDOW: if (app->window) InitDisplay(); break;
     case APP_CMD_TERM_WINDOW: TermSurface(); break;
-    case APP_CMD_GAINED_FOCUS: g.focused = true; break;
+    case APP_CMD_GAINED_FOCUS: g.focused = true; audio::StartDevice(); audio::SetPaused(false); break;
     case APP_CMD_LOST_FOCUS:
+        audio::SetPaused(true);
         g.focused = false;
         while (!g.ptrs.empty()) PointerUp(g.ptrs.back().id, true);
         if (g.screen == Screen::Game) { g.screen = Screen::Pause; g.pauseSel = 0; SaveGame(); }
@@ -2867,6 +2978,7 @@ static void OnCmd(android_app* app, int32_t cmd)
 }
 
 // ============================================================================ frame
+static V3 g_audEye;
 static void Frame()
 {
     const double now = Now();
@@ -2942,6 +3054,7 @@ static void Frame()
             }
             ComputeEnv(g.tod);
             View v; GameView(v);
+            g_audEye = v.eye;
             const M4 model = CharModel();
             RenderScene(v, model, g.fall.on ? g.fall.c : g.pos + V3(0, 0.9f, 0), false, g.fpp && !g.fall.on);
         } else {
@@ -2956,6 +3069,7 @@ static void Frame()
         break;
     }
     }
+    gaud::Update(dt, g_audEye, g.camYaw);
     u.End();
     g.lookDX = g.lookDY = g.dragDX = 0;
 }
@@ -2979,6 +3093,7 @@ void android_main(android_app* app)
         while (ALooper_pollOnce(timeout == 0 ? 0 : timeout, nullptr, &events, (void**)&src) >= 0) {
             if (src) src->process(app, src);
             if (app->destroyRequested) {
+                audio::StopDevice();
                 SaveGame();
                 FreeCharacter();
                 FreeTerrain();
@@ -3006,18 +3121,21 @@ void android_main(android_app* app)
             const double T = 1.0 / (pf.ceil > 0 ? std::min<double>(TargetFps(), pf.ceil) : TargetFps());
             if (dtF > 0 && dtF < 0.5) pf.avg = pf.avg <= 0 ? dtF : pf.avg + (dtF - pf.avg) * 0.08;
             const bool inGame = g.screen == Screen::Game || g.screen == Screen::Inventory;
-            if (g.set.dynPerf && inGame && pf.avg > 0 && t0 - pf.lastChange > 0.4) {
-                if (pf.avg > T * 1.12) {                                  // missing the target
+            if (pf.avg > T * 1.12) pf.missT += dtF; else pf.missT = 0;
+            if (g.set.dynPerf && inGame && pf.avg > 0 && t0 - pf.lastChange > 1.0) {
+                if (pf.missT > 0.75) {                                    // missing the target for a while (not one hitch)
+                    pf.missT = 0;
+                    if (t0 - pf.lastRaise < 12.0) pf.holdUntil = t0 + 60.0; // just raised and it failed: stay lower
                     if (pf.scale >= 0.999f && pf.level == 0) pf.avgStart = pf.avg;
                     if (pf.scale <= 0.55f && pf.level >= 3 && pf.avgStart > 0 && pf.avg > pf.avgStart * 0.9) {
                         pf.ceil = 1.0 / pf.avg * 1.03; pf.scale = 1.f; pf.level = 0;   // display-limited, not GPU-limited
-                    } else if (pf.scale > 0.55f) pf.scale = std::max(0.5f, pf.scale - (pf.avg > T * 1.5 ? 0.1f : 0.05f));
+                    } else if (pf.scale > 0.55f) pf.scale = std::max(0.5f, pf.scale - (pf.avg > T * 1.5 ? 0.2f : 0.1f));
                     else if (pf.level < 3) pf.level++;
                     pf.lastChange = pf.lastDrop = t0;
-                } else if (pf.busy < T * 0.62 && t0 - pf.lastDrop > 5.0 && t0 - pf.lastChange > 2.5) {   // headroom
+                } else if (pf.busy < T * 0.6 && t0 - pf.lastDrop > 8.0 && t0 - pf.lastChange > 4.0 && t0 > pf.holdUntil) {   // headroom
                     if (pf.level > 0) pf.level--;
-                    else if (pf.scale < 1.f) pf.scale = std::min(1.f, pf.scale + 0.05f);
-                    pf.lastChange = t0;
+                    else if (pf.scale < 1.f) pf.scale = std::min(1.f, pf.scale + 0.1f);
+                    pf.lastChange = pf.lastRaise = t0;
                 }
             }
             if (!g.set.dynPerf) { pf.scale = 1.f; pf.level = 0; }

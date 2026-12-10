@@ -23,13 +23,13 @@ build_abi() {
     echo "== $abi"
     local flags="-O2 -fPIC -ffunction-sections -fdata-sections -fvisibility=hidden -DNDEBUG $extra"
     "$cc" $flags -I"$GLUE" -c "$GLUE/android_native_app_glue.c" -o "$o/glue.o"
-    for f in main character ui; do
+    for f in main character ui audio; do
         "$cxx" -std=c++17 $flags -fno-exceptions -fno-rtti -Wall -Wno-unused-function -I"$GLUE" -Isrc -c "src/$f.cpp" -o "$o/$f.o" &
     done
     wait
     "$cxx" -shared -o "$OUT/apk/lib/$abi/libzumiez.so" "$o"/*.o \
         -u ANativeActivity_onCreate -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,--no-undefined -s \
-        -static-libstdc++ -landroid -lEGL -lGLESv3 -llog -lm
+        -static-libstdc++ -landroid -lEGL -lGLESv3 -lOpenSLES -llog -lm
 }
 build_abi armeabi-v7a armv7a-linux-androideabi "-march=armv7-a -mfpu=neon -mfloat-abi=softfp -mthumb"
 build_abi arm64-v8a aarch64-linux-android ""
@@ -42,7 +42,7 @@ javac --release 8 -nowarn -cp "$PLATFORM_JAR" -d "$OUT/classes" java/com/jebetre
 cat > "$OUT/AndroidManifest.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.jebetrexxmc.zumiez" android:versionCode="6" android:versionName="0.5.0">
+    package="com.jebetrexxmc.zumiez" android:versionCode="7" android:versionName="0.6.0">
     <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="34" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <application android:label="Zumiez" android:hasCode="true" android:resizeableActivity="true" android:allowBackup="false"

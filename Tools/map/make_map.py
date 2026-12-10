@@ -13,8 +13,8 @@ from scipy import ndimage as nd
 
 STL = sys.argv[1] if len(sys.argv) > 1 else 'terrain-4904.stl'
 OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.dirname(__file__), '../../Game/assets/map/terrain.hm')
-SIZE_X = 19400.0  # play area west-east (m)
-SIZE_Z = 24700.0  # play area north-south (m)
+SIZE_X = 24700.0  # play area west-east (m)
+SIZE_Z = 19400.0  # play area north-south (m)
 V_SCALE = 95.0    # metres per model mm, vertical
 CELL = 20.0       # output grid spacing (m)
 SEED = 4904
@@ -37,23 +37,88 @@ elev = np.where(land, np.maximum(z - 1.0, 0.0), 0.0) * V_SCALE          # metres
 sx = (SIZE_X / CELL + 1) / Z.shape[1]; sy = (SIZE_Z / CELL + 1) / Z.shape[0]
 elev = nd.zoom(elev, (sy, sx), order=3); landR = nd.zoom(land.astype(np.float32), (sy, sx), order=1) > 0.5
 elev = np.maximum(elev, 0)
+# one land mass: the export has a western and an eastern shore with a strait between them. Fill the strait so the
+# two become a single connected land area (row by row between the outermost land, then a natural, ragged coast);
+# the outer coastlines stay as in the export.
+span = np.zeros_like(landR)
+for j in range(landR.shape[0]):
+    c = np.nonzero(landR[j])[0]
+    if len(c):
+        span[j, c[0]:c[-1] + 1] = True
+span = nd.binary_closing(span, structure=np.ones((25, 25)), iterations=2)
+_rng0 = np.random.default_rng(SEED + 1)
+wob = nd.gaussian_filter(_rng0.standard_normal(span.shape), 14); wob /= wob.std()
+# a wide blur rounds the filled block, multi-scale noise breaks it into bays, capes and headlands
+soft = nd.gaussian_filter(span.astype(np.float32), 38)
+wob2 = nd.gaussian_filter(_rng0.standard_normal(span.shape), 5); wob2 /= wob2.std()
+coast = soft + wob * 0.20 + wob2 * 0.06
+landR = (landR & (soft > 0.25)) | ((coast > 0.5) & (soft > 0.12))
+landR = nd.binary_fill_holes(landR)
 # reshaped relief: the coastline (land / sea shape) stays exactly as in the export, the land inside gets new
 # terrain - sharper ridges, deeper valleys and a few new peaks - fading in from the shore
 rng = np.random.default_rng(SEED)
 def noise(shape, scale, octaves=5):
     out = np.zeros(shape); amp = 1.0; tot = 0
     for o in range(octaves):
-        s_ = max(2, int(max(shape) / (scale / 2 ** o)))
-        g = rng.standard_normal((s_ + 3, s_ + 3))
-        z_ = nd.zoom(g, (shape[0] / s_, shape[1] / s_), order=3)[:shape[0], :shape[1]]
+        sh_ = max(2, int(shape[0] / (scale / 2 ** o))); sw_ = max(2, int(shape[1] / (scale / 2 ** o)))
+        g = rng.standard_normal((sh_ + 3, sw_ + 3))          # isotropic: same cell size in both directions
+        z_ = nd.zoom(g, (shape[0] / sh_, shape[1] / sw_), order=3)[:shape[0], :shape[1]]
         out += z_ * amp; tot += amp; amp *= 0.5
-    return out / tot
+    out = out / tot
+    return (out - out.mean()) / (out.std() + 1e-9)    # unit variance, so the amplitudes below are in metres
 inland = nd.distance_transform_edt(landR) * CELL
-inK = np.clip((inland - 80) / 900, 0, 1) ** 1.3
-ridge = 1 - np.abs(noise(elev.shape, 180, 5)); ridge = ridge ** 3
-valley = noise(elev.shape, 260, 3)
-elev = elev * (0.85 + 0.35 * inK) + inK * (ridge * 95 + valley * 22) + np.clip((inland - 30) / 200, 0, 1) * 3
-elev = np.maximum(elev, 0)
+def sstep(a, b, x):
+    t = np.clip((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t)
+def ridged(shape, scale, octaves, sharp):
+    """mountain ranges: sharp crests, but the slopes keep falling into V valleys instead of flat lows"""
+    out = np.zeros(shape); amp = 1.0; tot = 0
+    for o in range(octaves):
+        r = 1 - np.sqrt(noise(shape, scale / 2 ** o, 1) ** 2 + 0.03) * 0.55   # softened crease
+        out += np.clip(r, 0, 1) ** sharp * amp; tot += amp; amp *= 0.5
+    out = out / tot
+    return (out - out.mean()) / (out.std() + 1e-9)
+# Real land has relief at every scale, layered on top of each other. Nothing here is a flat plain:
+#   massifs (~6 km)      broad rise and fall of whole regions
+#   mountains (~2 km)    ridged ranges; a mask makes some areas big mountains, others small ones
+#   hills (~600 m), knolls (~160 m), hummocks (~50 m)
+#   river valleys        winding V-shaped cuts (|noise| lines)
+#   rock strata          terraced ledges and cliff bands where hard layers outcrop (partial, masked)
+#   fields               some lowland areas stay gently rolling meadows (lower relief, never flat)
+inK = np.clip((inland - 40) / 450, 0, 1) ** 1.2
+massif = noise(elev.shape, 300, 3)
+mmask = sstep(-0.6, 0.9, noise(elev.shape, 380, 2))                  # where the big mountains are
+mount = ridged(elev.shape, 110, 2, 1.7) + noise(elev.shape, 30, 2) * 0.25   # small scales smooth (ridged ones made ring creases)
+hills = noise(elev.shape, 30, 4)
+knoll = noise(elev.shape, 8, 3)
+hummock = noise(elev.shape, 2.6, 2)
+# river valleys: |noise| zero lines form closed loops, so a second noise cuts them into open, winding segments
+rivers = (1 - np.clip(np.abs(noise(elev.shape, 95, 3)) * 1.6, 0, 1)) ** 2 * sstep(0.0, 0.8, noise(elev.shape, 70, 2))
+field = sstep(0.4, 1.4, noise(elev.shape, 240, 2)) * (1 - mmask)       # rolling meadows away from the mountains
+big = (massif * 30
+       + np.log1p(np.exp((mount + 0.8) * 1.6)) / 1.6 * (38 + 90 * mmask)   # ranges rise above the land, never dig pits
+       - rivers * (14 + 20 * mmask))
+# domain warp of the large forms: bends the ridge lines (otherwise they follow closed noise contours, like rings)
+_jj, _ii = np.mgrid[0:big.shape[0], 0:big.shape[1]].astype(np.float64)
+wy_ = noise(big.shape, 200, 2) * 12.0; wx_ = noise(big.shape, 200, 2) * 12.0
+big = nd.map_coordinates(big, [_jj + wy_, _ii + wx_], order=3, mode='nearest')
+relief = big + hills * (21 - 9 * field) + knoll * 4.5 + hummock * 1.1
+relief *= 1 - 0.4 * field
+# the export's rows are coarser than its columns, which leaves north-south streaks; inland only its broad shape is kept
+broad = nd.gaussian_filter(elev, 22)
+elev = elev * (1 - inK) + broad * inK * 1.1
+elev = elev + inK * (relief + 12) + np.clip((inland - 30) / 200, 0, 1) * 3
+STRATA_K = float(__import__("os").environ.get("STRATA_K", "1"))
+# rock strata: terraced ledges (steps of 9-16 m) blended in where the strata mask is on, strongest on mountain sides
+strata = sstep(0.2, 1.2, noise(elev.shape, 160, 2)) * inK * (0.35 + 0.65 * mmask)
+step = 9 + 7 * sstep(-1, 1, noise(elev.shape, 500, 1))
+t = elev / step
+terr = (np.floor(t) + sstep(0.30, 0.70, t - np.floor(t))) * step
+gy_, gx_ = np.gradient(elev, CELL)
+onSlope = sstep(0.18, 0.45, np.hypot(gx_, gy_))      # strata outcrop on hill / mountain sides, not on flat ground
+elev = elev + (terr - elev) * strata * onSlope * 0.45 * STRATA_K
+# soft floor instead of a clamp: low ground is compressed toward ~0 but keeps its shape (a hard clamp made flat plains)
+F = 14.0
+elev = np.where(elev > F, elev, F * np.exp((elev - F) / F))
 # sea floor: a sandy shelf that gets deeper away from the shore
 dist = nd.distance_transform_edt(~landR) * CELL
 depth = 1.2 + 38.0 * (1 - np.exp(-dist / 700.0)) + 0.004 * dist
@@ -69,8 +134,10 @@ gy, gx = np.gradient(h, CELL)
 slope = np.hypot(gx, gy)
 inl = nd.distance_transform_edt(landR) * CELL
 jj, ii = np.mgrid[0:H, 0:W]
-score = np.where(landR & (inl > 250) & (inl < 900) & (h > 8) & (h < 60), 1.0, 0) / (0.05 + slope) \
-    * np.exp(-((jj - H * 0.62) ** 2 + (ii - W * 0.30) ** 2) / (2 * (W * 0.15) ** 2))
+relief1k = nd.maximum_filter(h, 50) - nd.minimum_filter(h, 50)
+score = np.where(landR & (inl > 250) & (inl < 1200) & (h > 8) & (h < 90) & (slope < 0.16), 1.0, 0) \
+    * np.exp(-((slope - 0.07) / 0.05) ** 2) * np.clip(relief1k / 150, 0, 1.5) \
+    * np.exp(-((jj - H * 0.55) ** 2 + (ii - W * 0.45) ** 2) / (2 * (W * 0.18) ** 2))
 sj, si = np.unravel_index(np.argmax(score), score.shape)
 x0 = -si * CELL; z0 = -sj * CELL
 print('grid', W, H, 'size km', W * CELL / 1000, H * CELL / 1000, 'peak', h.max(), 'spawn', si, sj, h[sj, si], 'slope', slope[sj, si])

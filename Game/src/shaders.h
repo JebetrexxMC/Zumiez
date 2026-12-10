@@ -61,6 +61,16 @@ float shadowAt(vec4 lp, float nl) {
         s += texture(uShadow, vec3(c.xy + vec2(float(x), float(y)) * t, c.z));
     return mix(1.0, s / 9.0, uShadowW);
 }
+// cloud shadows: project the point along the sun to the 1000 m plane of the cloud shadow map (see DrawCloudShadow)
+uniform sampler2D uCloudSh; uniform vec4 uCloudShXf;   // x, z of the map centre, 1 / size, on
+float cloudSh(vec3 wp) {
+    if (uCloudShXf.w < 0.5) return 1.0;
+    vec3 L = normalize(uSunDir);
+    vec2 q = wp.xz + L.xz * (1000.0 - wp.y) / max(L.y, 0.08);
+    vec2 uv = (q - uCloudShXf.xy) * uCloudShXf.z + 0.5;
+    float edge = smoothstep(0.5, 0.42, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));   // fades out toward the map edge
+    return mix(1.0, texture(uCloudSh, uv).r, edge);
+}
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 vec3 finish(vec3 col, vec3 wpos) {
     float d = length(wpos - uCamPos);
@@ -69,9 +79,13 @@ vec3 finish(vec3 col, vec3 wpos) {
         col = mix(col, uUnderCol, 1.0 - exp(-d * 0.075));
         return pow(aces(col * 0.85), vec3(1.0 / 2.2));
     }
-    float f = 1.0 - exp(-d * uFogDen);
-    f = max(f, smoothstep(0.72, 0.98, d * uFogDen / 1.9));     // fully hazed at the streaming edge: no hard cut
-    col = mix(col, uFogCol, clamp(f, 0.0, 1.0));
+    // aerial haze builds up gradually (clear middle distance, so hills and drifting cloud shadows read far away)
+    float fd = d * uFogDen;
+    float f = 1.0 - exp(-pow(fd, 1.6) * 0.6);
+    f = max(f, smoothstep(0.72, 0.98, fd / 1.9));                // fully hazed at the streaming edge: no hard cut
+    // air under a cloud shadow scatters less sunlight: the haze is a little darker there too
+    float cs = mix(1.0, cloudSh(mix(uCamPos, wpos, 0.5)), 0.5);
+    col = mix(col, uFogCol * mix(0.8, 1.0, cs), clamp(f, 0.0, 1.0));
     return pow(aces(col * 0.85), vec3(1.0 / 2.2));
 }
 )"
@@ -115,7 +129,7 @@ void main() {
     if ((uFlags & 8) != 0) { float l = dot(alb, vec3(0.3, 0.59, 0.11)); alb = mix(vec3(l), alb, 0.55) * vec3(0.85, 0.9, 1.0) + vec3(0.0, 0.004, 0.006); }
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float nl = dot(N, L);
-    float sh = shadowAt(vLPos, nl);
+    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
     vec3 diff;
     float spec, rough;
     if ((uFlags & 2) != 0) {                 // skin: wrap light + subsurface tint
@@ -168,7 +182,7 @@ void main() {
     if (!gl_FrontFacing) N = -N;
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float nl = dot(N, L);
-    float sh = shadowAt(vLPos, nl);
+    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
     vec3 alb = pow(vCol.rgb, vec3(2.2));
     float gloss = vCol.a;
     float sp = pow(max(dot(N, H), 0.0), mix(8.0, 120.0, gloss)) * gloss;
@@ -192,7 +206,7 @@ static const char* kTerrainFS = "#version 300 es\nprecision highp float;\n" ZLIG
 // Photo textures up close (grass / meadow / DayZ mud / rock, triplanar on cliffs), procedural colour far away,
 // wet ground and mud puddles after rain (same puddle noise as the CPU, so the steam rises from the puddles).
 uniform sampler2D uTexGrass; uniform sampler2D uTexMeadow; uniform sampler2D uTexDirt; uniform sampler2D uTexRock;
-uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime;
+uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime; uniform float uSwash;
 in vec3 vWPos; in vec3 vN; in vec4 vLPos;
 out vec4 oCol;
 // integer lattice hash (same as terrain::hash2 on the CPU): no diagonal row patterns, unlike fract-sin style hashes
@@ -252,7 +266,8 @@ void main() {
     float tSand = (1.0 - smoothstep(1.4, 2.6, yS)) * (1.0 - smoothstep(0.30, 0.50, slope));
     vec3 sandF = mix(vec3(0.30, 0.26, 0.19), vec3(0.42, 0.37, 0.28), n2) * (0.85 + 0.3 * n3);
     vec3 sand = nearT > 0.0 ? mix(sandF, tex2(uTexDirt, p, 3.0) * vec3(2.3, 2.15, 1.75), nearT * 0.55) : sandF;
-    float swash = sin(uTime * 0.55 + dot(p, vec2(0.011, 0.017)) + n1 * 5.0) * 0.22 + 0.05;  // wave run-up line
+    // wave run-up line: the same 8 s wave cycle as the beach sound (uprush with the hiss, slow backwash)
+    float swash = uSwash + (n1 - 0.5) * 0.10;
     float wetSand = 1.0 - smoothstep(swash - 0.05, swash + 0.25, vWPos.y);
     sand *= mix(1.0, 0.55, wetSand);
     alb = mix(alb, sand, tSand);
@@ -283,7 +298,7 @@ void main() {
     }
     vec3 L = normalize(uSunDir);
     float nl = max(dot(N, L), 0.0);
-    float sh = shadowAt(vLPos, nl);
+    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * (0.85 + 0.15 * n2);
     vec3 V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float gloss = max(max(wet * 0.35, pud), wetSand * tSand * 0.5);
@@ -370,7 +385,7 @@ void main() {
     vec2 gc = floor(p * 3.0 + vec2(uTime * 0.7, uTime * 0.3));
     float gl = step(0.985, h21(gc + floor(uTime * 6.0))) * pow(rl, 6.0) * near * 18.0;
     sun += gl;
-    vec3 col = mix(body, sky, fr) + uSunCol * sun * step(0.0, L.y);
+    vec3 col = mix(body, sky, fr) + uSunCol * sun * step(0.0, L.y) * cloudSh(vWPos);
     float a = mix(0.55, 1.0, fr);
     a = mix(a, 1.0, smoothstep(30.0, 350.0, dist));
     oCol = vec4(finish(col, vWPos), a);
@@ -387,6 +402,37 @@ void main() { oCol = vec4(uCol * (0.75 + 0.35 * clamp(vNdc.y * 0.5 + 0.5, 0.0, 1
 static const char* kSkyVS = R"(#version 300 es
 out vec2 vNdc;
 void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, 0.9999, 1.0); }
+)";
+
+// cloud shadow pass: main() for the cloud functions of kCloudFS. One sun ray per texel through (x, 1000 m, z):
+// optical depth through the low and the main cumulus layer (a few samples each) -> sunlight let through.
+static const char* kCloudShadowMain = R"(
+uniform vec4 uXf;   // map centre x, z, size
+void main() {
+    vec2 xz = uXf.xy + vNdc * 0.5 * uXf.z;
+    vec3 Ld = normalize(uLightDir);
+    float ly = max(Ld.y, 0.08);
+    C = vec3(uCamPos.x, -R, uCamPos.z);
+    float od = 0.0;
+    vec4 Ls[2] = vec4[2](vec4(240.0, 560.0, 2.2, 14.0), vec4(1400.0, 2900.0, 1.0, 9.0));
+    float cv[2] = float[2](max(uCoverage * 0.9 - 0.18, 0.0), uCoverage);
+    for (int l = 0; l < 2; ++l) {
+        vec4 L = Ls[l];
+        const int n = 5;
+        float seg = (L.y - L.x) / float(n) / ly;
+        for (int k = 0; k < n; ++k) {
+            float h = L.x + (float(k) + 0.5) / float(n) * (L.y - L.x);
+            vec2 o = Ld.xz * (h - 1000.0) / ly;
+            vec3 p = vec3(xz.x + o.x, 0.0, xz.y + o.y);
+            p.y = h - dot(p.xz - C.xz, p.xz - C.xz) / (2.0 * R);   // follow the curve of the planet
+            od += density(p, L, cv[l], false) * seg;
+        }
+    }
+    // thick cloud lets ~15 % through as skylight-like diffuse light; thin edges let most of the sun through
+    float T = exp(-od * 0.032 * 0.12);
+    T = mix(0.15, 1.0, T) * (1.0 - 0.35 * uDark);
+    oCol = vec4(T, T, T, 1.0);
+}
 )";
 
 // Clouds on a round planet, rendered at reduced resolution into an RGBA8 target: rgb = in-scattered light / 4,
@@ -757,9 +803,8 @@ vec3 underShafts(vec2 uv) {
     return uShaftCol * acc * (maxD / float(N)) * 0.07;
 }
 float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
-// camera lens flare from a texture atlas (ui/flare.png: starburst, hexagon aperture ghost, halo ring, streak), placed
-// like a real lens: the starburst and streak on the sun, ghosts mirrored along the sun -> screen centre axis and a
-// halo ring around the centre. Visibility = how much of the sun is open bright sky (hills, character, clouds hide it).
+// camera lens flare from a texture atlas (ui/flare.png: sun glow, round ghost, large faint disc, veil), placed like
+// a real lens: glow and veil on the sun, round ghosts and faint discs along the sun -> screen centre axis. Visibility = how much of the sun is open bright sky (hills, character, clouds hide it).
 uniform sampler2D uFlareTex;
 vec3 flareCell(int cell, vec2 q) {                      // q in -1..1 inside the sprite
     if (abs(q.x) >= 1.0 || abs(q.y) >= 1.0) return vec3(0.0);
@@ -781,25 +826,29 @@ vec3 lensFlare(vec2 uv, vec2 sp, float asp) {
     vec2 axis = c - sp;
     float far = clamp(length(axis * pa) / 0.9, 0.0, 1.0);   // ghosts grow brighter as the sun nears the edge
     vec3 f = vec3(0.0);
-    // starburst on the sun (turns slowly with the sun's screen position, like a real aperture)
+    // like the reference photo (Docs/flare-76254.jpg): a soft white sun glow with a wide veil, small round
+    // coloured ghosts along the sun -> centre line and a few large, very faint discs. No hexagons, no streak.
     vec2 d = (uv - sp) * pa;
-    f += flareCell(0, rot2(d, sp.x * 1.2 - sp.y * 0.7) / 0.32) * vec3(1.0, 0.95, 0.86) * 1.15;
-    // anamorphic streak through the sun
-    f += flareCell(3, vec2(d.x / 0.75, d.y / 0.10)) * 0.55;
-    // aperture ghosts along the axis: position (0 = sun, 1 = centre, 2 = mirrored), size, tint
-    float gp[7] = float[7](0.22, 0.48, 0.74, 1.12, 1.38, 1.62, 1.95);
-    float gs[7] = float[7](0.020, 0.045, 0.030, 0.070, 0.028, 0.110, 0.180);
-    vec3 gc[7] = vec3[7](vec3(1.0, 0.75, 0.45), vec3(0.45, 0.85, 0.60), vec3(0.85, 0.85, 1.0), vec3(0.45, 0.55, 1.0),
-                         vec3(1.0, 0.55, 0.75), vec3(0.55, 0.90, 1.0), vec3(0.90, 0.70, 0.45));
-    float gi[7] = float[7](0.40, 0.18, 0.30, 0.14, 0.32, 0.09, 0.06);
-    for (int i = 0; i < 7; ++i) {
+    f += flareCell(0, d / 0.30) * vec3(1.0, 0.97, 0.92) * 1.10;
+    f += flareCell(3, d / 0.95) * vec3(0.80, 0.88, 1.0) * 0.20;        // veiling glare that pales the sky
+    // small ghosts: position on the axis (0 = sun, 1 = centre, 2 = mirrored), size, tint, intensity
+    float gp[8] = float[8](0.12, 0.20, 0.55, 0.78, 1.05, 1.30, 1.55, 1.92);
+    float gs[8] = float[8](0.010, 0.016, 0.012, 0.020, 0.016, 0.024, 0.018, 0.034);
+    vec3 gc[8] = vec3[8](vec3(0.70, 1.00, 0.45), vec3(1.00, 0.80, 0.50), vec3(0.55, 0.95, 0.85), vec3(1.00, 0.62, 0.35),
+                         vec3(0.95, 0.95, 0.80), vec3(1.00, 0.70, 0.40), vec3(0.50, 0.85, 1.00), vec3(0.40, 1.00, 0.70));
+    float gi[8] = float[8](0.50, 0.30, 0.28, 0.40, 0.45, 0.42, 0.32, 0.35);
+    for (int i = 0; i < 8; ++i) {
         vec2 gpos = sp + axis * gp[i];
-        f += flareCell(1, rot2((uv - gpos) * pa, 0.26) / gs[i]) * gc[i] * gi[i] * 1.6 * (0.55 + 0.45 * far);
+        f += flareCell(1, (uv - gpos) * pa / gs[i]) * gc[i] * gi[i] * (0.6 + 0.4 * far);
     }
-    // halo ring around the centre, strongest on the side opposite the sun
-    vec2 hv = (uv - c) * pa;
-    float side = 0.35 + 0.65 * smoothstep(-0.2, 0.8, dot(normalize(hv + 1e-5), normalize(axis * pa + 1e-5)));
-    f += flareCell(2, hv / 0.55) * side * 0.16 * (0.4 + 0.6 * far);
+    // large faint discs (pale haze circles in the photo)
+    float dp[3] = float[3](0.42, 1.18, 1.70);
+    float ds[3] = float[3](0.060, 0.110, 0.085);
+    vec3 dc[3] = vec3[3](vec3(0.85, 0.95, 1.0), vec3(1.0, 0.90, 0.85), vec3(0.75, 1.0, 0.90));
+    for (int i = 0; i < 3; ++i) {
+        vec2 gpos = sp + axis * dp[i];
+        f += flareCell(2, (uv - gpos) * pa / ds[i]) * dc[i] * 0.055 * (0.5 + 0.5 * far);
+    }
     return f * vis;
 }
 vec3 fxaa(vec2 uv) {
@@ -926,7 +975,7 @@ void main() {
     float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
     float nl = dot(N, L);
-    float sh = shadowAt(vLPos, nl);
+    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
     float wrap = max(nl * 0.6 + 0.4, 0.0);
     float trans = pow(max(dot(V, -L), 0.0), 4.0) * 0.6 * vT;          // sun shining through the blades
     vec3 amb = mix(uGndCol, uSkyCol, 0.75);

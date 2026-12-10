@@ -5,6 +5,8 @@ A native Android 3D game. It has realistic characters (about 300,000 vertices ea
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
 ![Map preview](Docs/screenshots/map_preview.png)
+![Cloud shadows](Docs/screenshots/cloud_shadows.jpg)
+![Broken cumulus weather](Docs/screenshots/weather_clouds.jpg)
 ![Beach](Docs/screenshots/beach.jpg)
 ![Swimming](Docs/screenshots/swim.jpg)
 ![Underwater](Docs/screenshots/underwater.jpg)
@@ -22,6 +24,23 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![First person](Docs/screenshots/game_fpp.jpg)
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.6.0
+
+- **Sound is on**: the AUDIO tab now has MASTER, AMBIENCE, EFFECTS and VOICE sliders. A small built-in mixer (48 kHz stereo, Ogg Vorbis clips, OpenSL ES output) plays 238 sounds made by `Tools/audio/make_sounds.py` (synthesised with numpy, encoded with FFmpeg).
+- **Ambience "container"**: calm and strong wind (stronger up high, in rain and overcast), grass rustle, distant surf, rain, and a muffled acoustic underwater bed with bubbles when you dive (everything else is low-passed under water).
+- **Beach waves matched to the picture**: near the shore you hear each wave break and the long, rushing "shhh" hiss as it washes up over sand and pebbles, then the backwash. The foam run-up line on the sand moves in the same 8 s cycle as the sound, so what you see and hear line up.
+- **22 footstep surfaces**: grass, tall grass, moss, dry grass, dirt, mud, puddle, gravel, pebbles, sand, wet sand, shallow water, wading, snow, deep snow, ice, rock, scree, wet rock, frozen ground, clay and stone slab, each with walk and run variants plus a heavier landing stomp after jumps and falls.
+- **Breathing and voice**: male and female voices (Aiko and Elena use the female set). Sprinting brings heavy running breaths, then out-of-breath panting when stamina runs out, and a recovery sigh after. Also hurt grunts, landing grunts, a gasp when you surface and drowning sounds.
+- **Water sounds**: splashes when you enter the sea (big for falls), swim strokes, bubbles while diving.
+- **Birds**: songbirds, gulls near the coast and ravens inland call from random positions around you (positioned in stereo), mostly in daytime and not on a fixed loop, sometimes with wing flaps as one flies off. Eating and drinking have sounds too.
+- **Weather system**: cloud cover now drifts on its own over hours, from clear sky through broken cumulus to overcast, and closes in before rain and breaks up after it (the first morning stays fairly clear). Overcast greys out the light and the sky, and the lens flare fades.
+- **Cloud shadows (RDR2-style)**: the sun is blocked by the clouds, so the clouds cast moving shadows on the terrain, grass, dirt, characters, props and the sea's sun glint, the way the cloud shadow patches drift over hills in Red Dead Redemption 2. The shadow map is traced through the same cloud field the sky draws.
+- **Map rebuilt as one landmass**: 24.7 x 19.4 km (wider than tall) in one connected area, no separate halves. The flat middle is gone: layered relief with ridges, hill bands, terraced strata and river valleys, with open fields in between. The map preview has the correct aspect ratio (no stretching).
+- **Lens flare from the reference photo**: round soft coloured ghosts along the flare axis, faint large discs and a light veil, with no hexagons or streak (`flare-76254.jpg`).
+- **Adaptive performance fix**: with ADAPTIVE PERFORMANCE on, the clouds no longer slide or jump with the camera. The cached cloud image is only reused while the view stays still.
+- **Workspace folder**: `Workspace/` has a full handoff (`HANDOFF.md`) so another developer or AI can continue: architecture, all features, how to build and test, the tools and the reference images.
+- Caves: the terrain is a heightmap (one height per point), so it cannot have overhangs or caves. Those would need separate cave meshes, listed in the TODO.
 
 ## What's new in 0.5.0
 

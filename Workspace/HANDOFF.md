@@ -1,0 +1,186 @@
+# Zumiez: full handoff for the next developer / AI
+
+This folder is the working state of the project, so anyone (human or AI) can continue without the earlier
+conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
+test it, what each system does, and what is still open.
+
+Current version: **0.6.0** (versionCode 7). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+(the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
+
+## 1. What the game is
+
+A native Android 3D survival / exploration game written from scratch in C++17 + OpenGL ES 3.0, running as a
+`NativeActivity` (no Java game code, no Unity / Unreal). One universal APK has armeabi-v7a and arm64-v8a.
+
+- Realistic characters (Blender 5.3 + MPFB2 / MakeHuman CC0), about 300k vertices at Ultra, 3 LODs, skinned on
+  the GPU. A roster of survivors; index 1 Aiko and 3 Elena are female (used for voice selection).
+- Open world: the Chukotka coast (Russia, near Alaska) from the real elevation export `terrain-4904.stl`,
+  reshaped into a 24.7 x 19.4 km single landmass with layered relief, open sea all around, beaches.
+- Sky: round-planet atmosphere (Earth atmosphere diagram in `references/other/earth_atmosphere.jpg`), sun,
+  moon, stars, two volumetric cloud layers, sun rays, texture lens flare.
+- Weather: cloud cover that drifts over hours, rain with wet ground and mud puddles, overcast lighting.
+- Cloud shadows on everything (RDR2 references in `references/rdr2_sky/`).
+- Water: waves, reflections, sun glint, caustics, swimming, diving, underwater murk and light shafts, drowning.
+- Survival HUD (health, food, water, stamina, temperature), hotbar, inventory, held items (ice axe, apple...),
+  climbing, falling / ragdoll, radar, RE4-remake-style pause menu, settings (graphics, audio, controls).
+- Audio: own software mixer + OpenSL ES, 238 generated sounds (ambience, 22 footstep surfaces, breathing male
+  and female, birds, water).
+- Adaptive performance (render scale + effect level to hold 30 / 60 / 120 fps).
+
+## 2. Repository layout
+
+```
+Game/
+  build.sh                 builds dist/Zumiez.apk (both ABIs), signs with Game/debug.keystore (generated, git-ignored)
+  java/                    ZumiezActivity.java: thin NativeActivity subclass (fullscreen / immersive)
+  src/
+    main.cpp               the game (~3200 lines): state struct `g`, settings, saves, weather, rendering, game
+                           logic, UI screens, input, Frame()
+    shaders.h              all GLSL (ZLIGHT_COMMON lighting + fog + cloudSh(), skin, prop, terrain, grass,
+                           water, clouds, cloud shadow, sky, post, lens flare, sun rays, UI)
+    clouds.h               tileable 64^3 3D cloud noise texture (Perlin-Worley + Worley octaves)
+    terrain.h              heightmap loading (assets/map/terrain.hm), groundAt(), chunk meshes / LOD, sea level
+    grass.h                streamed grass tiles
+    props.h                procedural meshes (items, rocks...)
+    character.cpp/.h       .zmesh loader, skeleton, procedural + .zanim animation, AnimState (stamina, mood...)
+    ui.cpp/.h              immediate-mode UI (text with stb_truetype, buttons, sliders)
+    audio.cpp/.h           mixer: 48 kHz stereo, buses AMB / SFX / VOICE / UI / UNDER, looping voices, smoothed
+                           gain / pan / pitch, underwater low-pass, stb_vorbis decoding, OpenSL ES output
+    gameaudio.inl          game sound logic (namespace gaud), included by main.cpp after LoadAsset()
+    tips.h, zmath.h, gl_util.h, third_party/ (stb_*, stb_vorbis.c)
+  assets/
+    characters/*.zmesh     characters (3 LODs each)
+    anim/run.zanim         DayZ RTM run converted (Tools/dayz)
+    map/terrain.hm         heightmap: header "ZHM1", int W, H, float cell, x0, z0, then W*H float heights
+    terrain/               ground textures
+    audio/*.ogg + index.txt   every clip name (the game loads the list from index.txt)
+    ui/flare.png, icons, fonts/Oswald.ttf
+  tools/host/              desktop test harness (see 5.)
+Tools/
+  map/make_map.py          terrain-4904.stl -> Game/assets/map/terrain.hm
+  audio/make_sounds.py     synthesises all sounds with numpy, encodes them with FFmpeg (libvorbis)
+  ui/make_flare.py         lens flare atlas (round ghosts, discs, veil, sun glow)
+  ui/make_icons.py, make_tips.py
+  blender/make_characters.py   character builder (Blender + MPFB2)
+  dayz/rtm*.py, mocap/bvh2zanim.py, textures/paa2png.py
+Docs/screenshots/          README images; lens flare reference is flare-76254.jpg at the repo root (copy in Workspace/references/other)
+Workspace/                 this folder: HANDOFF.md, scripts/, references/
+```
+
+## 3. Toolchain setup (Linux x86_64)
+
+`scripts/setup_toolchain.sh` installs everything into `~/tools`:
+
+- Android NDK r30 (from this repo's `Tools` release: `gh release download Tools -R JebetrexxMC/Zumiez -p android-ndk-r30-linux.zip`)
+- JDK 17 (Adoptium) in `~/tools/jdk`
+- Android SDK command line tools + `platforms;android-34` + `build-tools;34.0.0` in `~/tools/sdk`
+
+Python 3 with numpy, scipy, Pillow; FFmpeg (8.x used) with libvorbis for sounds. g++ and Mesa (EGL / GLES,
+llvmpipe) for the desktop harness.
+
+The terrain source `terrain-4904.stl` is in `terrain-4904.zip` at the repo root (also on the Tools release).
+
+## 4. Build
+
+```
+export JAVA_HOME=~/tools/jdk PATH=~/tools/jdk/bin:$PATH
+NDK=~/tools/android-ndk-r30 SDK=~/tools/sdk ./Game/build.sh      # -> dist/Zumiez.apk
+```
+build.sh compiles main, character, ui, audio for each ABI and links `-landroid -lEGL -lGLESv3 -lOpenSLES -llog -lm`.
+Bump `android:versionCode` / `versionName` in build.sh and `kVersion` in main.cpp for each release.
+
+Regenerate assets when their tools change:
+```
+cd /tmp/t4904 && unzip -o /path/to/terrain-4904.zip && python3 Tools/map/make_map.py terrain-4904.stl   # map
+python3 Tools/audio/make_sounds.py            # all sounds + index.txt (or: make_sounds.py step bird ...)
+python3 Tools/ui/make_flare.py                # flare atlas
+```
+make_map.py options: env `STRATA_K` (terrace strength, default 1).
+
+## 5. Testing without a phone: the host harness
+
+`Game/tools/host/harness.cpp` includes main.cpp with a small Android shim and renders off-screen with Mesa:
+```
+cd Game && g++ -std=c++17 -O2 -Itools/host -Isrc tools/host/harness.cpp src/character.cpp src/ui.cpp src/audio.cpp \
+    -lEGL -lGLESv2 -lpthread -o /tmp/zharness
+cd /tmp && EGL_PLATFORM=surfaceless /tmp/zharness <repo>/Game/assets <mode> [args]
+```
+Modes: menu settings select face anim mapdump sea under hud sky bgshot stripes loading weather fall clouds
+cloudview flare audio game. Images go to `/tmp/z_*.png`. Rendering is software (llvmpipe), so a mode takes
+a few minutes (`audio` about 18 min for 46 s).
+
+- `mapdump` writes `/tmp/mapdump.bin`; `python3 Workspace/scripts/map_preview.py` turns it into
+  `/tmp/map_preview.png` (copied to Docs/screenshots/map_preview.png).
+- `scripts/hillshade.py` renders a hillshade of a saved height array (`/tmp/map_h.npy` from make_map.py debug).
+- `audio` records the game mix to `/tmp/z_audio.wav` (stand on the beach, walk, sprint until exhausted, recover).
+  Check with `ffmpeg -i /tmp/z_audio.wav -lavfi showspectrumpic=s=1400x500 spec.png`.
+- `clouds` also dumps the cloud shadow map (`/tmp/z_cloudsh*.png`).
+
+## 6. Systems in detail
+
+### Rendering (main.cpp RenderScene, shaders.h)
+- Texture units: 0, 1 material; 2 sun shadow map; 5 3D noise; 6 cloud image; 7-10 terrain; 11 cloud shadow.
+- ZLIGHT_COMMON: sun + hemisphere ambient, PCF shadows, `cloudSh(worldPos)` (projects the point along the sun to
+  the 1000 m plane and samples the cloud shadow map), `finish()` = aerial haze (gradual curve, slightly darker
+  inside cloud shadows), underwater fog, ACES tone map.
+- Clouds: two layers on a spherical shell (R = 6371 km), drawn at reduced resolution into an RGBA8 target and
+  reused across frames; with ADAPTIVE PERFORMANCE the cached image is reused only while the view is unchanged
+  (0.6.0 fix for clouds sliding with the camera).
+- Cloud shadow map: 256 x 256 R8 covering 16 km around the player, snapped to texels, re-rendered every 4th
+  frame or after moving far. Shader = cloud FS prelude + `kCloudShadowMain` (optical depth through both layers
+  along the sun direction, T = exp(-od*0.032*0.12), mix(0.15, 1, T)).
+- Lens flare: `lensFlare()` uses flare.png cells, 8 round coloured ghosts, 3 faint discs, veil; fades with overcast.
+
+### Weather (main.cpp: Weather struct `g.wx`)
+- `WeatherCoverWant(hours)`: smooth noise with 7 h and 2.5 h periods; rain pulls cover to 0.93 from 1.5 h before
+  to 1 h after a shower; the first day stays at most 0.42 until 14:00. `g.wx.cov` follows it at 0.7 per hour.
+- `Overcast()`, `CloudCoverage() = 0.04 + 0.90 * cov^1.4`, `CloudDark()`; ComputeEnv greys the light with
+  max(rain, Overcast * 0.55). Rain is rolled by `RollRain`; wetness and puddles build and dry.
+- `g_covOverride` (harness) forces a cover value. Saved with the game (SaveWeather / LoadWeather).
+
+### Map (Tools/map/make_map.py)
+24.7 x 19.4 km, 20 m cells, one connected landmass (the strait in the source is filled), few islets, river
+valleys cut into open segments, 2-octave ridged mountains with softened creases, domain-warped large forms,
+hill bands weighted against fields, terraced strata. Peak about 466 m, about 9 % flat (< 3 degrees). Spawn at
+(0, 0) in a valley on the west side. Caves are impossible in a heightmap (one height per x, z); they need
+separate cave meshes (TODO).
+
+### Audio (audio.cpp + gameaudio.inl + Tools/audio/make_sounds.py)
+- Clips load on a background thread from `audio/index.txt`; `gaud::Clip(name)` returns -1 until loaded.
+- Ambience loops: amb_wind_calm / strong (altitude, rain, overcast), amb_grass, amb_beach (48 s: 6 waves x 8 s,
+  uprush hiss and backwash; volume from distance to the shore found by `ScanShore()`), amb_surf_far, amb_rain,
+  amb_underwater (B_UNDER bus, not muffled; everything else low-passed when the camera is under water).
+- The terrain shader's swash line uses `uSwash`, computed from the playing beach clip position, so the foam run-up
+  matches the sound.
+- Footsteps: `Surface()` classifies 22 surfaces from height, slope, noise patches, wetness / rain, the wave swash line and water depth; steps fire
+  on animation phase crossings (walk step_*, run run_*), landings play land_* plus a grunt.
+- Voice by gender: v{m,f}_breath_run / _breath_exhaust loops, _breath_recover, _hurt, _land, _gasp, _drown.
+- Birds: positional one-shots (song, chirp, gull near the coast, raven inland, wing flaps), random timing, daytime.
+- Events from game code: `gaud::ev.splash / land / hurt / eat / drink / click`. `gaud::Update(dt, eye, camYaw)`
+  runs once per frame at the end of Frame(). Volumes from Settings volMaster / volAmb / volSfx / volVoice.
+
+### Performance
+Adaptive performance measures frame time against the target fps: render scale first (down to 50 %), then effect
+level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz screens.
+
+## 7. Open TODO / ideas
+- Visible bird flocks (meshes with perched / alert / flee / fly / glide / land behaviour). Only the audio birds
+  exist now.
+- Caves / overhangs as separate meshes placed into the heightmap terrain.
+- Rain shafts under dark clouds in the distance (RDR2 reference `maxresdefault__3_.jpg`).
+- More animations (only procedural + one RTM run), more items, crafting, animals.
+- Unreal Engine was requested but cannot be used: EpicGames/UnrealEngine needs an Epic-linked GitHub account
+  (403), is far too large, and this project is a custom engine.
+
+## 8. Conventions used so far
+- Commits end with `Co-authored-by: Perplexity <noreply@perplexity.ai>`.
+- Release notes end with the Perplexity "Created with" footer.
+- README has a "What's new in X" section per release; screenshots go to Docs/screenshots.
+- The user writes requests as long run-on messages; collect every point, ship them together in one release.
+
+## 9. Session history (short)
+- 0.3.x: grass, sun rays, survival HUD, inventory, DayZ RTM run, volumetric clouds, stars.
+- 0.4.0: round-planet sky, layered clouds, rain + puddles, ice axe climbing, held items, loading screen.
+- 0.5.0: Chukotka map, sea, diving, adaptive 120 fps, RE4 pause menu, texture flare, ragdoll falls.
+- 0.6.0: audio (238 sounds), weather system + cloud shadows, one-landmass layered map, round-ghost flare,
+  adaptive-performance cloud fix, this Workspace folder.

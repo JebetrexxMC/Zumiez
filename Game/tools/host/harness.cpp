@@ -267,16 +267,97 @@ int main(int argc, char** argv)
         Shot("/tmp/z_fall_end.png");
         g.hideHud = false;
     }
+    if (want("clouds")) {   // cloud shadows on the land: view from a hilltop at four cloud covers
+        g.set.view = 3; SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0;
+        V3 best = g.pos; float bh = -1e9f;
+        for (int i = -20; i <= 20; ++i) for (int j = -20; j <= 20; ++j) {
+            const float x = g.pos.x + i * 60.f, z = g.pos.z + j * 60.f, h = terrain::groundAt(x, z);
+            if (h < 90.f || h > 200.f) continue;
+            float ring = 0; for (int a = 0; a < 8; ++a) ring += terrain::groundAt(x + 700.f * std::cos(a * 0.785f), z + 700.f * std::sin(a * 0.785f));
+            const float sc = h - ring / 8.f;   // a hilltop that stands above its surroundings
+            if (sc > bh) { bh = sc; best = V3(x, h, z); }
+        }
+        g.pos = best; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z);
+        const float cv[4] = { 0.3f, 0.45f, 0.6f, 0.92f };
+        for (int k = 0; k < 4; ++k) {
+            g_covOverride = cv[k]; g.wx.cov = cv[k];
+            g.tod = 15.0f; g.wx.hours = 48.0 + 15.0; g.wx.rainStart = -1; g.wx.rainEnd = -1; ComputeEnv(g.tod);
+            g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) + 2.6f + (k & 1) * 0.9f; g.camPitch = rad(12.f); g.camDist = 5.f;
+            Frames(8, 0.033f); char f[64]; std::snprintf(f, sizeof f, "/tmp/z_clouds%d.png", k); Shot(f);
+            {   // the cloud shadow map itself
+                std::vector<uint8_t> px(256 * 256 * 4);
+                glBindFramebuffer(GL_FRAMEBUFFER, g.cloudShFbo);
+                glReadPixels(0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                std::snprintf(f, sizeof f, "/tmp/z_cloudsh%d.png", k); stbi_write_png(f, 256, 256, 4, px.data(), 256 * 4);
+            }
+        }
+        g_covOverride = -1.f; g.hideHud = false;
+    }
+    if (want("cloudview")) {   // README shot: from a summit, look out over the land with drifting cloud shadow patches
+        g.set.view = 3; SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0;
+        V3 best = g.pos; float bh = -1e9f;
+        for (int i = -30; i <= 30; ++i) for (int j = -30; j <= 30; ++j) {
+            const float x = g.pos.x + i * 60.f, z = g.pos.z + j * 60.f, h = terrain::groundAt(x, z);
+            if (h < 60.f || h > 200.f) continue;
+            float ring = 0; for (int a = 0; a < 8; ++a) ring = std::max(ring, terrain::groundAt(x + 300.f * std::cos(a * 0.785f), z + 300.f * std::sin(a * 0.785f)));
+            const float sc = h - ring;   // nothing higher within 300 m: a real summit
+            if (sc > bh) { bh = sc; best = V3(x, h, z); } }
+        float lowA = 0, low = 1e9f;
+        for (int a = 0; a < 16; ++a) { const float an = a * PI / 8.f; float s2 = 0;
+            bool land = true;
+            for (int r = 1; r <= 6; ++r) { const float hh = terrain::groundAt(best.x + std::sin(an) * r * 400.f, best.z + std::cos(an) * r * 400.f); s2 += hh; land = land && hh > 3.f; }
+            if (land && s2 < low) { low = s2; lowA = an; } }
+        std::fprintf(stderr, "summit %.0f %.0f h %.0f margin %.0f look %.2f\n", best.x, best.z, best.y, bh, lowA);
+        g.pos = best; StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f);
+        const float cv[3] = { 0.42f, 0.55f, 0.66f };
+        const float tods[2] = { 10.0f, 15.5f };
+        for (int k = 0; k < 6; ++k) {
+            g_covOverride = cv[k % 3]; g.wx.cov = cv[k % 3];
+            g.tod = tods[k / 3]; g.wx.hours = 48.0 + g.tod; g.wx.rainStart = -1; g.wx.rainEnd = -1; ComputeEnv(g.tod);
+            g.skyTime += 900.0;
+            g.camYaw = lowA; g.camPitch = rad(9.f); g.camDist = 6.f;
+            Frames(8, 0.033f); char f[64]; std::snprintf(f, sizeof f, "/tmp/z_cview%d.png", k); Shot(f);
+        }
+        g_covOverride = -1.f; g.hideHud = false;
+    }
     if (want("flare")) {   // texture lens flare, sun off-centre (afternoon and low evening sun)
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0;
-        const float ts[] = { 15.5f, 17.6f };
-        for (int k = 0; k < 2; ++k) {
-            g.tod = ts[k]; g.wx.hours = 24.0 + ts[k]; ComputeEnv(g.tod);
-            g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) + 0.35f; g.camPitch = -std::asin(g.env.sun.y) * 0.8f;
+        const float ts[] = { 15.5f, 17.6f, 15.5f, 15.5f, 15.5f, 15.5f };
+        for (int k = 0; k < 6; ++k) {
+            g.tod = ts[k]; g.wx.hours = 24.0 + ts[k]; ComputeEnv(g.tod); if (k >= 2) g.skyTime += 1500.0 * k;
+            g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) + (k >= 2 ? 0.75f : 0.35f); g.camPitch = -std::asin(g.env.sun.y) * (k >= 2 ? 0.45f : 0.8f);
             Frames(10, 0.033f); char f[64]; std::snprintf(f, sizeof f, "/tmp/z_flare%d.png", k); Shot(f);
         }
         g.hideHud = false;
+    }
+    if (want("audio")) {   // record ~70 s of the game mix (walk on the beach, sprint until exhausted, swim, dive)
+        int ci = argc > 3 ? std::atoi(argv[3]) : 0;
+        SpawnNew(ci); RequestCharacter(ci, Screen::Game); g.hideHud = true; g.tod = 9.f;
+        while (gaud::loadState.load() != 2) { Frames(1, 0.033f); }
+        std::vector<int16_t> pcm; int16_t buf[1600 * 2];
+        auto Rec = [&](int n) { for (int i = 0; i < n; ++i) { g.lastTime = Now() - 0.0333; Frame(); audio::Mix(buf, 1600); pcm.insert(pcm.end(), buf, buf + 3200); } };
+        // stand near the water line so the beach surf is loud
+        { float best = 1e9f; V3 bp;
+          for (int z = -3000; z <= 3000; z += 10) for (int x = -3000; x <= 3000; x += 10) {
+              float h = terrain::groundAt((float)x, (float)z);
+              if (h > 0.3f && h < 1.2f && terrain::groundAt(x + 12.f, (float)z) < -0.5f) { float d = std::fabs((float)x) + std::fabs((float)z); if (d < best) { best = d; bp = V3((float)x, h, (float)z); } } }
+          std::fprintf(stderr, "shore at %.0f %.0f\n", bp.x, bp.z); g.pos = bp; g.yaw = -PI * 0.5f; StreamTerrain(g.pos, -1.f); }
+        Rec(240);
+        float bx, by; JoyDefault(bx, by);
+        PointerDown(7, bx, by); PointerMove(7, bx - JoyRadius() * 0.6f, by); Rec(300);          // walk along / up the beach
+        PointerMove(7, bx - JoyRadius(), by); Rec(600);                                       // sprint until out of breath
+        std::fprintf(stderr, "stamina %.2f exhausted %d\n", g.animState.stamina, (int)g.animState.exhausted);
+        PointerUp(7, false); Rec(240);                                                        // catch breath
+        std::FILE* f = std::fopen("/tmp/z_audio.wav", "wb");
+        const uint32_t bytes = (uint32_t)pcm.size() * 2, rate = audio::kRate, br = rate * 4; const uint16_t ch = 2, bits = 16, al = 4, fmt = 1; const uint32_t s16 = 16, riff = 36 + bytes;
+        std::fwrite("RIFF", 1, 4, f); std::fwrite(&riff, 4, 1, f); std::fwrite("WAVEfmt ", 1, 8, f); std::fwrite(&s16, 4, 1, f);
+        std::fwrite(&fmt, 2, 1, f); std::fwrite(&ch, 2, 1, f); std::fwrite(&rate, 4, 1, f); std::fwrite(&br, 4, 1, f); std::fwrite(&al, 2, 1, f); std::fwrite(&bits, 2, 1, f);
+        std::fwrite("data", 1, 4, f); std::fwrite(&bytes, 4, 1, f); std::fwrite(pcm.data(), 2, pcm.size(), f); std::fclose(f);
+        std::fprintf(stderr, "wrote %.1f s\n", pcm.size() / 2.f / audio::kRate);
     }
     if (want("game")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
