@@ -1,39 +1,53 @@
 # Zumiez
 
-A native Android 3D game. It has realistic characters (more than 100,000 vertices each), a terrain-only open world, a menu screen on an empty black background, a touch joystick, drag-to-look and a free camera.
+A native Android 3D game. It has realistic characters (about 300,000 vertices each at Ultra detail), an endless terrain-only open world with a 24-hour day/night cycle and clouds, a menu screen on an empty black background, a touch joystick, drag-to-look, and third-person (over the shoulder) and first-person cameras.
 
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
-![Main menu](Docs/screenshots/menu.jpg)
-![Character select](Docs/screenshots/select.jpg)
-![In game](Docs/screenshots/game_look.jpg)
+![In game](Docs/screenshots/game_idle.jpg)
+![First person](Docs/screenshots/game_fpp.jpg)
+![Night](Docs/screenshots/game_night.jpg)
+![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.2.0
+
+- **True fullscreen**: a small Java activity (`Game/java/.../ZumiezActivity.java`) hides the status and navigation bars (immersive sticky, they come back hidden after a swipe) and draws into the notch / camera cutout, so there is no black strip on the left side in landscape.
+- **Shadow stays at the feet**: the shadow map now follows the player and adapts to the sun height, and the feet are placed on the real ground with leg IK (each foot is tilted to the slope), so on mountains the shadow touches the shoes.
+- **Eyes fixed**: the transparent cornea was showing the black corner of the eye texture. Now the iris, pupil and white are visible, with a wet highlight.
+- **Arms fixed**: the "picking" pose is gone; arms hang relaxed with palms toward the thighs.
+- **Living idle animations**: breathing, weight shifts and the character looking around on its own (left / right) without input. It reacts to its state with moods shown on the HUD: CALM, CURIOUS, TIRED, EXHAUSTED (hands on knees, heavy breathing after a long run), COLD (arms crossed, shivering on snowy peaks and at night), NERVOUS and PANIC (looking around quickly in the dark).
+- **Stamina**: running drains it; when it is empty the character is exhausted and can only walk until it recovers.
+- **24-hour time cycle**: the sun and moon move across the sky, with sunrise and sunset colors, stars and the moon at night, moonlight shadows, and a clock on the HUD. Day length is 12, 24, 48 or 96 real minutes.
+- **Clouds**: animated procedural clouds lit by the sun (can be turned off).
+- **World streaming**: endless terrain streamed in chunks around the player with 5 detail levels. The default streaming distance is 450 m (options 1 km, 2 km, 4.5 km), with a soft haze at the edge so the horizon has no hard cut.
+- **Cameras**: the free cam was removed. **TPP/FPP** button switches between the third-person over-the-shoulder camera (right or left shoulder in settings) and first person (eyes in the head, the body is visible when looking down, head bob with idle / walk / run states like the linked HeadBobComponent gist; can be turned off).
+- **More detail**: the face and neck get an extra subdivision (about +130,000 vertices per character) and the skin shader adds pores, a second specular lobe and better subsurface light.
 
 ## Features
 
 - **Main menu**: PLAY (continues your save, or starts a new game if there is none), NEW GAME, SETTINGS and QUIT. The background is intentionally empty black; a real background is coming later.
-- **Character select**: a 3D turntable on black with < > arrows; drag to rotate. It shows the live vertex, triangle and bone counts.
-- **Characters**: 4 realistic humans, each with 53 bones (Unreal-mannequin bone names):
+- **Character select**: a 3D turntable on black with < > arrows; drag to rotate. It shows the live vertex, triangle and bone counts and the level of detail.
+- **Characters**: 4 realistic humans, each with 53 bones (Unreal-mannequin bone names) and three detail levels (Settings > Graphics > Level of detail):
 
-  | Character | Vertices (full detail) | Triangles | Vertices sculpted | Low-detail vertices |
-  |---|---|---|---|---|
-  | Marcus | 171,763 | 332,032 | 155,080 | 22,811 |
-  | Aiko | 166,480 | 320,552 | 151,146 | 21,247 |
-  | Dante | 156,120 | 299,904 | 143,417 | 20,459 |
-  | Elena | 187,340 | 358,216 | 164,202 | 24,647 |
+  | Character | Ultra vertices | Ultra triangles | Vertices sculpted | High vertices | Low vertices |
+  |---|---|---|---|---|---|
+  | Marcus | 319,407 | 623,910 | 301,693 | 171,763 | 22,811 |
+  | Aiko | 297,234 | 579,554 | 280,931 | 166,480 | 21,247 |
+  | Dante | 291,903 | 568,570 | 278,072 | 156,120 | 20,459 |
+  | Elena | 320,098 | 620,378 | 295,743 | 187,340 | 24,647 |
 
-- **World**: procedural terrain only, with no trees or props. It's 1 km × 1 km with a gentle meadow at the spawn point, rolling hills and ridged snowy mountains around the edge. Grass, dirt, rock and snow are blended by slope and height. It has a sky with a sun, distance fog, and real-time sun shadows.
-- **Animation**: procedural human motion.
-  - Idle: breathing, a slow weight shift and small head movements.
-  - Walk and run: the stride comes from the leg length so the feet don't slide. Knees bend during the swing, the heel strikes and the toes push off. The arms swing opposite to the legs, the pelvis twists against the chest, and the body bobs and leans forward when running and into turns.
+  Ultra is the default. Use High or Low on older or 32-bit phones.
+- **World**: procedural terrain only, with no trees or props. It's endless, with a gentle meadow at the spawn point, rolling hills and ridged snowy mountains. Grass, dirt, rock and snow are blended by slope and height.
+- **Animation**: procedural human motion. Walk and run strides come from the leg length so the feet don't slide; knees bend in the swing, the heel strikes and the toes push off; the arms swing opposite to the legs and the body leans when running and turning. Feet follow the ground with IK.
 - **Controls**:
-  - Left joystick: up moves forward, down backward, left and right strafe, all relative to the camera. The character turns smoothly toward where it's going. Push the stick fully to run.
+  - Left joystick: moves relative to the camera (in first person: forward, back and strafe). Push the stick fully to run.
   - Drag on the right side to look around.
-  - **CAM** switches between the follow camera and the free camera. In free cam the stick flies the camera and dragging looks around.
-  - **CHAR** switches character. **II** pauses (Resume / Settings / Main Menu). The Android back button also works.
-- **Settings**, laid out like the reference image:
-  - Graphics: resolution scale, level of detail, shadows, anti-aliasing (FXAA / MSAA 2x / 4x), FPS limit, V-sync, view distance, brightness, contrast, saturation.
+  - **TPP / FPP** switches the camera. **CHAR** switches character. **II** pauses (Resume / Settings / Main Menu). The Android back button also works.
+- **HUD**: clock, mood and stamina bar.
+- **Settings**:
+  - Graphics: resolution scale, level of detail (Low / High / Ultra), shadows, anti-aliasing (FXAA / MSAA 2x / 4x), FPS limit, V-sync, world streaming (450 m / 1 km / 2 km / 4.5 km), brightness, contrast, saturation.
   - Controls: look sensitivity, invert Y, joystick size, left-handed layout.
-  - Gameplay: default camera, field of view, FPS counter.
+  - Gameplay: default view (TPP / FPP), TPP shoulder, head bob, field of view, FPS counter, day length, new game start time (morning / noon / evening / night), clouds.
   - Audio: coming soon.
   - Buttons: SAVE CHANGES, RESET TO DEFAULT, DISCARD CHANGES.
 
@@ -70,8 +84,8 @@ blender -b --factory-startup -P Tools/blender/make_characters.py -- build_assets
 For each character the script:
 
 1. Builds the body, clothes, hair, eyes, eyebrows and eyelashes, with the game-engine rig (53 bones) and the MakeSkin materials.
-2. Subdivides the body twice and the clothes and hair once, then runs a sculpt pass that moves every vertex to add skin and cloth micro-detail. That's where the 140,000+ edited vertices per character come from.
-3. Writes the game mesh (`.zmesh`, full detail plus a low-detail `_lod1`), the textures, a rigged `.glb`, a JSON report and a Cycles preview render.
+2. Subdivides the body twice and the clothes and hair once, adds one more subdivision on the face and neck, then runs a sculpt pass that moves every vertex to add skin and cloth micro-detail. That's where the 278,000+ edited vertices per character come from.
+3. Writes the game mesh (`.zmesh` Ultra, `_high` and a low-detail `_lod1`), the textures, a rigged `.glb`, a JSON report and a Cycles preview render.
 
 ## Notes
 

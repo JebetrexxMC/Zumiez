@@ -139,6 +139,37 @@ def baked_mesh(o, levels):
     return me
 
 
+def refine_head(me, o):
+    """Extra subdivision of the head + face region (pores, lips, eyelids and ears get 4x the vertices)."""
+    import bmesh
+    names = {"head", "neck_01"}
+    gidx = {g.index for g in o.vertex_groups if g.name in names}
+    if not gidx:
+        return 0
+    bm = bmesh.new(); bm.from_mesh(me)
+    dl = bm.verts.layers.deform.active
+    if dl is None:
+        bm.free(); return 0
+    cand = []
+    for v in bm.verts:
+        w = sum(wt for gi, wt in v[dl].items() if gi in gidx)
+        if w >= 0.5:
+            cand.append(v)
+    if not cand:
+        bm.free(); return 0
+    # front of the face only (Blender: -Y is the front), from the ears forward
+    ys = sorted(v.co.y for v in cand)
+    ycut = ys[int(len(ys) * 0.42)]
+    sel = {v for v in cand if v.co.y <= ycut}
+    faces = [f for f in bm.faces if all(v in sel for v in f.verts)]
+    edges = list({e for f in faces for e in f.edges})
+    before = len(bm.verts)
+    bmesh.ops.subdivide_edges(bm, edges=edges, cuts=1, use_grid_fill=True, smooth=1.0)
+    added = len(bm.verts) - before
+    bm.to_mesh(me); bm.free(); me.update()
+    return added
+
+
 def export_parts(o, me, kind, seed, bone_index, sculpt_on):
     nv = len(me.vertices)
     co = np.empty(nv * 3); me.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
@@ -300,23 +331,27 @@ def run(c):
     texdir = os.path.join(OUT, "textures"); os.makedirs(texdir, exist_ok=True)
     summary = dict(name=c["name"], bones=len(bones))
     preview_meshes = []
-    for lod, (lv_skin, lv_cloth, do_sculpt) in enumerate(((2, 1, True), (0, 0, False))):
+    for lod, (lv_skin, lv_cloth, lv_hair, do_sculpt, suffix) in enumerate(((2, 2, 1, True, ""), (2, 1, 1, True, "_high"), (0, 0, 0, False, "_lod1"))):
         parts, edits = [], 0
         for o in srcs:
             k = kind_of(o, body)
-            lv = lv_skin if k == "skin" else (lv_cloth if k in ("cloth", "hair") and o.name.lower().find("brow") < 0 and o.name.lower().find("lash") < 0 else 0)
+            thin = o.name.lower().find("brow") >= 0 or o.name.lower().find("lash") >= 0
+            lv = lv_skin if k == "skin" else (lv_cloth if k == "cloth" else (lv_hair if k == "hair" and not thin else 0))
             me = baked_mesh(o, lv)
+            if k == "skin" and suffix == "":
+                log("head refine +", refine_head(me, o))
             ps, e = export_parts(o, me, k, c["seed"], bidx, do_sculpt)
             edits += e; parts += ps
             if lod == 0:
                 preview_meshes.append(me)
-            else:
+            elif lod == 1:
+                bpy.data.meshes.remove(me)
+            elif lod == 2:
                 bpy.data.meshes.remove(me)
         for p in parts:
             alpha = bool(p["flags"] & 1)
             p["gtex"] = convert_texture(p["tex"], texdir, alpha, 2048 if p["kind"] == "skin" else 1024)
             p["gnrm"] = convert_texture(p["nrm"], texdir, False, 1024)
-        suffix = "" if lod == 0 else "_lod1"
         write_zmesh(os.path.join(OUT, c["name"] + suffix + ".zmesh"), bones, parts)
         summary["lod%d" % lod] = dict(vertices=sum(p["verts"] for p in parts), triangles=sum(len(p["i"]) // 12 for p in parts),
                                       sculpted_vertex_edits=edits,

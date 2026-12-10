@@ -46,6 +46,22 @@ int main(int argc, char** argv)
         g.settingsTab = 2; Frames(1, 0.016f); Shot("/tmp/z_settings_controls.png"); g.settingsTab = 0; g.screen = Screen::Menu;
     }
     if (want("select")) { g.selectIndex = 0; RequestCharacter(0, Screen::CharSelect); Frames(4, 0.016f); Frames(30, 0.033f); Shot("/tmp/z_select.png"); }
+    if (want("face")) {
+        int ci = argc > 3 ? std::atoi(argv[3]) : 0;
+        RequestCharacter(ci, Screen::CharSelect); Frames(4, 0.016f);
+        g.character->anim.Update(g.character->model, g.animState, 0.016f, g.pose);
+        const int hb = g.character->model.bone("head");
+        const V3 hp(g.pose.world[hb](0, 3), g.pose.world[hb](1, 3), g.pose.world[hb](2, 3));
+        for (int k = 0; k < 2; ++k) {
+            View v; v.world = false; v.farZ = 50.f;
+            v.proj = perspective(rad(22.f), (float)g.W / g.H, 0.02f, 50.f);
+            const V3 c = hp + V3(0, 0.09f, 0.05f);
+            v.eye = c + (k == 0 ? V3(0, 0.0f, 0.75f) : V3(0.5f, 0.05f, 0.55f));
+            v.view = lookAt(v.eye, c, V3(0, 1, 0)); v.vp = v.proj * v.view;
+            RenderScene(v, M4(), c, true); glFinish();
+            Shot(k == 0 ? "/tmp/z_face.png" : "/tmp/z_face34.png");
+        }
+    }
     if (want("game")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);
@@ -60,11 +76,30 @@ int main(int argc, char** argv)
         PointerMove(7, bx + JoyRadius(), by);
         PointerDown(8, 1200, 300); for (int i = 0; i < 10; ++i) { PointerMove(8, 1200 - i * 20.f, 300 + i * 2.f); Frames(1, 0.033f); }
         PointerUp(8, false); Frames(10, 0.033f); Shot("/tmp/z_game_look.png");
-        PointerUp(7, false);
-        // free cam
-        LayoutHud(); g.ui.taps.push_back({ g.hudCam.x + 10, g.hudCam.y + 10, false }); Frames(1, 0.033f);
-        PointerDown(9, bx, by); PointerMove(9, bx, by - JoyRadius()); Frames(40, 0.033f); PointerUp(9, false);
-        Frames(2, 0.033f); Shot("/tmp/z_game_free.png");
+        // keep running until out of breath
+        PointerMove(7, bx, by - JoyRadius()); Frames(330, 0.033f);
+        std::fprintf(stderr, "stamina %.2f exhausted %d mood %s\n", g.animState.stamina, (int)g.animState.exhausted, MoodName(g.animState.mood));
+        PointerUp(7, false); Frames(40, 0.033f); Shot("/tmp/z_game_tired.png");
+        g.animState.stamina = 1; g.animState.exhausted = false;
+        // first person
+        LayoutHud(); g.ui.taps.push_back({ g.hudCam.x + 10, g.hudCam.y + 10, false }); Frames(2, 0.033f);
+        std::fprintf(stderr, "fpp %d\n", (int)g.fpp);
+        Frames(20, 0.033f); Shot("/tmp/z_game_fpp.png");
+        PointerDown(9, bx, by); PointerMove(9, bx, by - JoyRadius() * 0.6f); Frames(30, 0.033f); PointerUp(9, false);
+        g.camPitch = rad(50.f); Frames(3, 0.033f); Shot("/tmp/z_game_fpp_down.png"); g.camPitch = rad(10.f);
+        LayoutHud(); g.ui.taps.push_back({ g.hudCam.x + 10, g.hudCam.y + 10, false }); Frames(2, 0.033f);
+        // mountain slope (find the highest ground nearby)
+        { float best = -1e9f; V3 bp;
+          for (int z = -1500; z <= 1500; z += 25) for (int x = -1500; x <= 1500; x += 25) { float hgt = terrain::groundAt((float)x, (float)z); if (hgt > best && hgt < 140) { best = hgt; bp = V3((float)x, hgt, (float)z); } }
+          std::fprintf(stderr, "mountain at %.0f %.0f h %.0f\n", bp.x, bp.z, best);
+          g.pos = bp + V3(12, 0, 0); g.tod = 16.5f; StreamTerrain(g.pos, -1.f); g.camYaw = 1.2f;
+          PointerDown(9, bx, by); PointerMove(9, bx, by - JoyRadius() * 0.6f); Frames(40, 0.033f); PointerUp(9, false);
+          Frames(30, 0.033f); Shot("/tmp/z_game_mountain.png"); }
+        g.pos = V3(0, terrain::groundAt(0, 0), 0); StreamTerrain(g.pos, -1.f);
+        g.tod = 18.4f; Frames(20, 0.033f); Shot("/tmp/z_game_sunset.png");
+        g.tod = 23.0f; Frames(60, 0.033f); Shot("/tmp/z_game_night.png");
+        std::fprintf(stderr, "night mood %s\n", MoodName(g.animState.mood));
+        g.tod = 12.f; g.camPitch = rad(-25.f); Frames(5, 0.033f); Shot("/tmp/z_game_sky.png"); g.camPitch = rad(10.f);
         g.screen = Screen::Pause; Frames(1, 0.033f); Shot("/tmp/z_pause.png");
     }
     return 0;

@@ -46,24 +46,25 @@ void main() { if ((uFlags & 1) != 0 && texture(uTex, vUV).a < 0.5) discard; }
 #define ZLIGHT_COMMON R"(
 uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyCol; uniform vec3 uGndCol;
 uniform vec3 uCamPos; uniform vec3 uFogCol; uniform float uFogDen;
-uniform highp sampler2DShadow uShadow; uniform float uShadowOn; uniform float uShadowTexel; uniform int uShadowTaps;
+uniform highp sampler2DShadow uShadow; uniform float uShadowW; uniform float uShadowOn; uniform float uShadowTexel; uniform int uShadowTaps;
 float shadowAt(vec4 lp, float nl) {
-    if (uShadowOn < 0.5) return 1.0;
+    if (uShadowOn < 0.5 || uShadowW < 0.01) return 1.0;
     vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
     if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
     float bias = 0.0008 + 0.0025 * (1.0 - clamp(nl, 0.0, 1.0));
     c.z -= bias;
     float s = 0.0;
-    if (uShadowTaps <= 1) return texture(uShadow, c);
+    if (uShadowTaps <= 1) return mix(1.0, texture(uShadow, c), uShadowW);
     float t = uShadowTexel;
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
         s += texture(uShadow, vec3(c.xy + vec2(float(x), float(y)) * t, c.z));
-    return s / 9.0;
+    return mix(1.0, s / 9.0, uShadowW);
 }
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 vec3 finish(vec3 col, vec3 wpos) {
     float d = length(wpos - uCamPos);
     float f = 1.0 - exp(-d * uFogDen);
+    f = max(f, smoothstep(0.72, 0.98, d * uFogDen / 1.9));     // fully hazed at the streaming edge: no hard cut
     col = mix(col, uFogCol, clamp(f, 0.0, 1.0));
     return pow(aces(col * 0.85), vec3(1.0 / 2.2));
 }
@@ -73,9 +74,14 @@ static const char* kSkinFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_
 uniform sampler2D uTex; uniform sampler2D uNrm; uniform float uHasNrm; uniform int uFlags;
 in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vLPos;
 out vec4 oCol;
+float hh(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
+float vnz(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hh(i), hh(i + vec2(1, 0)), f.x), mix(hh(i + vec2(0, 1)), hh(i + vec2(1, 1)), f.x), f.y); }
 void main() {
     vec4 tex = texture(uTex, vUV);
     if ((uFlags & 1) != 0 && tex.a < 0.42) discard;
+    // eyes: the cornea shell maps onto the dark corner of the eye texture; drop it so the iris and sclera show
+    if ((uFlags & 8) != 0 && vUV.x > 0.86 && vUV.y > 0.86) discard;
     vec3 N = normalize(vN);
     if (!gl_FrontFacing) N = -N;
     if (uHasNrm > 0.5) {
@@ -86,7 +92,21 @@ void main() {
         vec3 tn = texture(uNrm, vUV).xyz * 2.0 - 1.0;
         N = normalize(mat3(T * im, -B * im, N) * tn);
     }
+    float pore = 0.0;
+    if ((uFlags & 2) != 0) {                // skin pores and fine wrinkles as a micro normal (only up close)
+        float near = 1.0 - smoothstep(0.6, 3.5, length(uCamPos - vWPos));
+        if (near > 0.0) {
+            vec2 q = vUV * 900.0;
+            float e = 0.35;
+            float c0 = vnz(q), cx = vnz(q + vec2(e, 0.0)), cy = vnz(q + vec2(0.0, e));
+            vec3 dp1 = dFdx(vWPos), dp2 = dFdy(vWPos);
+            vec3 T = normalize(dp1 - N * dot(N, dp1)), B = normalize(cross(N, T));
+            N = normalize(N + (T * (cx - c0) + B * (cy - c0)) * 0.3 * near);
+            pore = (1.0 - c0) * near;
+        }
+    }
     vec3 alb = pow(tex.rgb, vec3(2.2));
+    if ((uFlags & 8) != 0) { float l = dot(alb, vec3(0.3, 0.59, 0.11)); alb = mix(vec3(l), alb, 0.55) * vec3(0.85, 0.9, 1.0) + vec3(0.0, 0.004, 0.006); }
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float nl = dot(N, L);
     float sh = shadowAt(vLPos, nl);
@@ -94,11 +114,14 @@ void main() {
     float spec, rough;
     if ((uFlags & 2) != 0) {                 // skin: wrap light + subsurface tint
         float w = (nl + 0.45) / 1.45;
-        diff = uSunCol * (max(w, 0.0) * sh) * vec3(1.0, 0.93, 0.88);
-        diff += uSunCol * vec3(0.24, 0.06, 0.03) * max(1.0 - abs(nl), 0.0) * 0.6 * sh;
-        rough = 0.45; spec = 0.028;
-    } else if ((uFlags & 8) != 0) {         // eyes: wet
-        diff = uSunCol * max(nl, 0.0) * sh; rough = 0.08; spec = 0.12;
+        float sss = max(w, 0.0);
+        diff = uSunCol * (sss * sh) * vec3(1.0, 0.92, 0.86);
+        diff += uSunCol * vec3(0.30, 0.07, 0.035) * max(1.0 - abs(nl), 0.0) * 0.7 * mix(0.35, 1.0, sh);   // blood under the skin
+        float back = pow(max(dot(V, -L), 0.0), 4.0) * 0.18;                                            // light through ears / nose
+        diff += uSunCol * vec3(0.5, 0.12, 0.05) * back;
+        rough = 0.42 + pore * 0.15; spec = 0.028;
+    } else if ((uFlags & 8) != 0) {         // eyes: wet, a little self lit so they never go black
+        diff = uSunCol * max(nl, 0.0) * sh + vec3(0.05); rough = 0.05; spec = 0.2;
     } else if ((uFlags & 1) != 0) {         // hair: Kajiya-ish soft
         diff = uSunCol * (max(nl * 0.7 + 0.3, 0.0) * sh); rough = 0.35; spec = 0.04;
     } else {                                  // cloth
@@ -109,6 +132,11 @@ void main() {
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5);
     float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.12;
     vec3 col = alb * (diff + amb) + uSunCol * sp * fres * sh * (1.0 - rough) * 0.6 + amb * rim;
+    if ((uFlags & 2) != 0) {                // second, wider skin lobe (oily sheen)
+        float sp2 = pow(max(dot(N, H), 0.0), 18.0);
+        col += uSunCol * sp2 * fres * sh * 0.05 * (1.0 - pore * 0.6);
+    }
+    if ((uFlags & 8) != 0) col += uSunCol * pow(max(dot(N, H), 0.0), 900.0) * sh * 1.5;   // catch light
     oCol = vec4(finish(col, vWPos), 1.0);
 }
 )";
@@ -175,16 +203,46 @@ void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2
 )";
 static const char* kSkyFS = R"(#version 300 es
 precision highp float;
-uniform mat4 uInvVP; uniform vec3 uSunDir; uniform vec3 uFogCol; uniform vec3 uZenith;
+uniform mat4 uInvVP; uniform vec3 uSunDir; uniform vec3 uMoonDir; uniform vec3 uFogCol; uniform vec3 uZenith; uniform vec3 uSunCol;
+uniform float uNight; uniform float uDay; uniform float uTime; uniform float uClouds; uniform vec3 uCamPos;
 in vec2 vNdc; out vec4 oCol;
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 5; ++i) { s += a * vn(p); p = p * 2.07 + vec2(1.7, 9.2); a *= 0.5; } return s; }
 void main() {
     vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
     vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
     float h = max(d.y, 0.0);
     vec3 col = mix(uFogCol, uZenith, pow(h, 0.45));
-    float s = max(dot(d, normalize(uSunDir)), 0.0);
-    col += vec3(1.0, 0.85, 0.6) * (pow(s, 8.0) * 0.25 + pow(s, 64.0) * 0.6) + vec3(18.0, 16.0, 13.0) * smoothstep(0.9994, 0.9997, s);
+    vec3 S = normalize(uSunDir);
+    float s = max(dot(d, S), 0.0);
+    float sunUp = smoothstep(-0.05, 0.02, S.y);
+    col += vec3(1.0, 0.7, 0.45) * (pow(s, 8.0) * 0.25 + pow(s, 64.0) * 0.6) * sunUp + vec3(18.0, 16.0, 13.0) * smoothstep(0.9994, 0.9997, s) * sunUp;
+    // night: stars and the moon
+    if (uNight > 0.01 && d.y > 0.0) {
+        vec3 sd = d * 300.0;
+        vec2 cell = floor(sd.xz / (sd.y + 60.0) * 120.0);
+        float st = h21(cell);
+        float tw = 0.7 + 0.3 * sin(uTime * 3.0 + st * 60.0);
+        col += vec3(0.9, 0.92, 1.0) * smoothstep(0.995, 1.0, st) * tw * uNight * smoothstep(0.0, 0.2, d.y) * 1.2;
+        float m = dot(d, normalize(uMoonDir));
+        col += vec3(0.9, 0.92, 1.0) * smoothstep(0.99955, 0.9997, m) * 2.5 * uNight + vec3(0.12, 0.14, 0.2) * pow(max(m, 0.0), 40.0) * uNight;
+    }
+    // clouds on a layer 1500 m up, moving with the wind
+    if (uClouds > 0.5 && d.y > 0.01) {
+        float t = (1500.0 - uCamPos.y) / d.y;
+        vec2 p = (uCamPos.xz + d.xz * t) * 0.00045 + vec2(uTime * 0.004, uTime * 0.0015);
+        float c = fbm(p) * 0.65 + fbm(p * 3.1 + 4.0) * 0.35;
+        float cov = smoothstep(0.46, 0.72, c);
+        float thick = smoothstep(0.5, 0.9, c);
+        vec3 lit = mix(uSunCol * 0.32 + uZenith * 0.6, vec3(0.03, 0.035, 0.05), uNight * 0.8);
+        vec3 cc = mix(lit, lit * 0.55 + uFogCol * 0.2, thick);
+        cc += vec3(1.0, 0.75, 0.5) * pow(s, 6.0) * 0.35 * uDay * (1.0 - thick);   // silver lining near the sun
+        float fade = smoothstep(0.01, 0.18, d.y);
+        col = mix(col, cc, cov * fade * 0.92);
+    }
     if (d.y < 0.0) col = mix(uFogCol, uFogCol * 0.8, min(-d.y * 4.0, 1.0));
     oCol = vec4(pow(aces(col * 0.85), vec3(1.0 / 2.2)), 1.0);
 }

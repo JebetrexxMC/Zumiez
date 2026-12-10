@@ -2,6 +2,103 @@
  "name": "Marcus",
  "bones": 53,
  "lod0": {
+  "vertices": 319407,
+  "triangles": 623910,
+  "sculpted_vertex_edits": 301693,
+  "parts": [
+   {
+    "name": "Marcus.body",
+    "object": "Marcus.body",
+    "kind": "skin",
+    "vertices": 223093,
+    "triangles": 439566,
+    "texture": "middleage_lightskinned_male_diffuse.jpg",
+    "normal": "",
+    "flags": 2
+   },
+   {
+    "name": "Marcus.eyebrow001",
+    "object": "Marcus.eyebrow001",
+    "kind": "hair",
+    "vertices": 124,
+    "triangles": 192,
+    "texture": "eyebrow001.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Marcus.eyelashes02",
+    "object": "Marcus.eyelashes02",
+    "kind": "hair",
+    "vertices": 250,
+    "triangles": 368,
+    "texture": "eyelashes02.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Marcus.high-poly",
+    "object": "Marcus.high-poly",
+    "kind": "part",
+    "vertices": 1076,
+    "triangles": 2040,
+    "texture": "brown_eye.jpg",
+    "normal": "",
+    "flags": 8
+   },
+   {
+    "name": "Marcus.male_worksuit01",
+    "object": "Marcus.male_worksuit01",
+    "kind": "cloth",
+    "vertices": 57809,
+    "triangles": 111776,
+    "texture": "male_worksuit01_diffuse.jpg",
+    "normal": "male_worksuit01_normal.jpg",
+    "flags": 0
+   },
+   {
+    "name": "Marcus.shoes06",
+    "object": "Marcus.shoes06",
+    "kind": "cloth",
+    "vertices": 25365,
+    "triangles": 49024,
+    "texture": "shoes06_diffuse.jpg",
+    "normal": "",
+    "flags": 0
+   },
+   {
+    "name": "Marcus.short02",
+    "object": "Marcus.short02",
+    "kind": "hair",
+    "vertices": 6943,
+    "triangles": 13376,
+    "texture": "short02_diffuse.png",
+    "normal": "",
+    "flags": 5
+   },
+   {
+    "name": "Marcus.teeth_base",
+    "object": "Marcus.teeth_base",
+    "kind": "part",
+    "vertices": 4494,
+    "triangles": 7120,
+    "texture": "teeth.jpg",
+    "normal": "",
+    "flags": 0
+   },
+   {
+    "name": "Marcus.tongue01",
+    "object": "Marcus.tongue01",
+    "kind": "part",
+    "vertices": 253,
+    "triangles": 448,
+    "texture": "tongue01_diffuse.jpg",
+    "normal": "",
+    "flags": 0
+   }
+  ]
+ },
+ "lod1": {
   "vertices": 171763,
   "triangles": 332032,
   "sculpted_vertex_edits": 155080,
@@ -98,7 +195,7 @@
    }
   ]
  },
- "lod1": {
+ "lod2": {
   "vertices": 22811,
   "triangles": 40330,
   "sculpted_vertex_edits": 0,

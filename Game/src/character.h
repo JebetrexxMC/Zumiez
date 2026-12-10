@@ -30,12 +30,34 @@ struct ZModel {
 bool ZLoad(ZModel& m, const uint8_t* data, size_t size, std::string* err);
 
 // ---- animation ----
+enum Mood { MOOD_CALM = 0, MOOD_CURIOUS, MOOD_TIRED, MOOD_EXHAUSTED, MOOD_COLD, MOOD_NERVOUS, MOOD_PANIC };
+const char* MoodName(int mood);
+
 struct AnimState {
     float time = 0;          // seconds alive (breathing etc.)
     float phase = 0;         // gait phase 0..1
     float speed = 0;         // current ground speed m/s (smoothed)
     float turn = 0;          // turn rate rad/s (lean)
     float seed = 0;          // per-character variation
+    // ---- inputs from the game
+    float groundOfs[2] = { 0, 0 };          // ground height under each foot relative to the character origin (m)
+    V3 groundN[2] = { V3(0, 1, 0), V3(0, 1, 0) };   // ground normal under each foot (model space)
+    float stamina = 1;       // 0..1
+    bool exhausted = false;  // ran out of stamina (recovers above 45%)
+    float cold = 0;          // 0..1 (altitude / snow, night chill)
+    float fear = 0;          // 0..1 (darkness)
+    bool aimOn = false;      // first person: the head follows the camera
+    float aimYaw = 0, aimPitch = 0;   // relative to the body, radians (pitch + = down)
+    // ---- behaviour state (owned by the animator)
+    uint32_t rng = 0;
+    float breathPh = 0;
+    float lookYaw = 0, lookPitch = 0, lookVY = 0, lookVP = 0, lookTY = 0, lookTP = 0, lookTimer = 1.5f;
+    float weight = 0, weightV = 0, weightT = 0, weightTimer = 4.f;
+    int fidgetKind = -1; float fidgetT = 0, fidgetTimer = 7.f;
+    float startle = 0;
+    float tiredW = 0, exhaustW = 0, coldW = 0, fearW = 0;
+    float drop = 0;          // pelvis lowered for uneven ground
+    int mood = MOOD_CALM;
 };
 
 struct Pose {
@@ -48,11 +70,13 @@ struct Animator {
     // resolved bone indices
     int pelvis = -1, spine1 = -1, spine2 = -1, spine3 = -1, neck = -1, head = -1;
     int thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 }, ball[2] = { -1, -1 };
-    int clav[2] = { -1, -1 }, upper[2] = { -1, -1 }, lower[2] = { -1, -1 }, hand[2] = { -1, -1 };
+    int clav[2] = { -1, -1 }, upper[2] = { -1, -1 }, lower[2] = { -1, -1 }, hand[2] = { -1, -1 }, thumb[2] = { -1, -1 };
     std::vector<int> fingers[2];
-    float armDown[2] = { 0, 0 };    // radians to bring the A-pose arm down to the side
+    std::vector<int> fingerLevel[2];   // 0,1,2 = proximal, middle, distal
+    std::vector<int8_t> role;          // per bone: what constraint applies
     float legLen = 0.9f;
+    V3 restAnkle[2];
     void Bind(const ZModel& m);
-    // Advances the gait and builds the pose.
+    // Advances the gait / behaviour and builds the pose.
     void Update(const ZModel& m, AnimState& s, float dt, Pose& out) const;
 };

@@ -10,7 +10,7 @@ int main(int argc, char** argv)
     if (argc < 5) { std::printf("usage: posetest in.zmesh out.obj speed phase\n"); return 1; }
     FILE* f = std::fopen(argv[1], "rb"); if (!f) return 2;
     std::fseek(f, 0, SEEK_END); long n = std::ftell(f); std::fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> d(n); std::fread(d.data(), 1, n, f); std::fclose(f);
+    std::vector<uint8_t> d(n); if (std::fread(d.data(), 1, n, f) != (size_t)n) return 2; std::fclose(f);
     ZModel m; std::string err;
     if (!ZLoad(m, d.data(), d.size(), &err)) { std::printf("load: %s\n", err.c_str()); return 3; }
     std::printf("bones %zu parts %zu verts %zu tris %zu height %.2f\n", m.bones.size(), m.parts.size(), m.vertexCount, m.triCount, m.height);
@@ -18,11 +18,19 @@ int main(int argc, char** argv)
     std::printf("legLen %.3f\n", a.legLen);
     AnimState s; s.speed = std::atof(argv[3]);
     Pose p;
+    // optional states via the environment: ZEX=1 exhausted, ZCOLD=1, ZFEAR=1, ZG0/ZG1 ground offsets (m), ZT seconds of idle first
+    if (getenv("ZEX")) { s.exhausted = true; s.stamina = 0; s.exhaustW = 1; s.tiredW = 1; }
+    if (getenv("ZCOLD")) { s.cold = 1; s.coldW = 1; }
+    if (getenv("ZFEAR")) { s.fear = 1; s.fearW = 1; }
+    if (getenv("ZG0")) s.groundOfs[0] = std::atof(getenv("ZG0"));
+    if (getenv("ZG1")) s.groundOfs[1] = std::atof(getenv("ZG1"));
+    if (getenv("ZT")) { float T = std::atof(getenv("ZT")); for (float q = 0; q < T; q += 0.016f) a.Update(m, s, 0.016f, p); }
     // advance to the requested phase: Update adds freq*dt, so run tiny steps
     a.Update(m, s, 0.0f, p);
     float target = std::atof(argv[4]);
     for (int i = 0; i < 100000 && std::fabs(s.phase - target) > 0.002f; ++i) a.Update(m, s, 0.001f, p);
     a.Update(m, s, 0.0f, p);
+    if (getenv("ZDUMP")) for (size_t i = 0; i < m.bones.size(); ++i) { const M4& w = p.world[i]; std::printf("%-12s %.3f %.3f %.3f  dir %.2f %.2f %.2f\n", m.bones[i].name.c_str(), w(0,3), w(1,3), w(2,3), -w(0,2), -w(1,2), -w(2,2)); }
     FILE* o = std::fopen(argv[2], "w");
     size_t base = 1;
     for (auto& part : m.parts) {

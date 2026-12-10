@@ -69,21 +69,80 @@ static Q fromTo(V3 a, V3 b)
 }
 static Q hinge(V3 dir, V3 toward, float a) { V3 ax = cross(norm(dir), norm(toward)); if (len(ax) < 1e-4f) ax = V3(1, 0, 0); return qaxis(ax, a); }
 
+const char* MoodName(int mood)
+{
+    static const char* n[] = { "CALM", "CURIOUS", "TIRED", "EXHAUSTED", "COLD", "NERVOUS", "PANIC" };
+    return (mood >= 0 && mood <= MOOD_PANIC) ? n[mood] : "CALM";
+}
+
+enum : int8_t { R_NONE = 0, R_THIGH, R_CALF, R_FOOT, R_UPPER, R_LOWER, R_HAND, R_FINGER };
+
+static V3 T3(const M4& m) { return V3(m(0, 3), m(1, 3), m(2, 3)); }
+static V3 Dir(const M4& m) { return norm(V3(-m(0, 2), -m(1, 2), -m(2, 2))); }   // bone axis (see boneDir)
+// rotate a bone's world matrix about its own head by a model-space rotation
+static void RotAbout(M4& w, Q q)
+{
+    const V3 h = T3(w);
+    w = translate(h) * fromQ(q) * translate(-h) * w;
+}
+static Q qslerpId(Q q, float t)   // identity -> q
+{
+    if (q.w < 0) q = { -q.x, -q.y, -q.z, -q.w };
+    t = clampf(t, 0.f, 1.f);
+    const float a = std::acos(clampf(q.w, -1.f, 1.f));
+    if (a < 1e-4f) return Q();
+    const float s = std::sin(a);
+    const float k0 = std::sin((1 - t) * a) / s, k1 = std::sin(t * a) / s;
+    Q r{ q.x * k1, q.y * k1, q.z * k1, k0 + q.w * k1 };
+    const float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    return { r.x / l, r.y / l, r.z / l, r.w / l };
+}
+// two-bone IK: new middle joint position for root H, lengths a (H->K) and b (K->A), target T, bend hint pole
+static V3 SolveKnee(V3 H, float a, float b, V3 T, V3 pole)
+{
+    V3 d = T - H; float c = len(d);
+    c = clampf(c, std::fabs(a - b) + 1e-3f, a + b - 1e-3f);
+    const V3 dn = norm(d);
+    V3 p = pole - dn * dot(pole, dn);
+    if (len(p) < 1e-4f) p = std::fabs(dn.y) < 0.9f ? cross(dn, V3(0, 1, 0)) : V3(0, 0, 1);
+    p = norm(p);
+    const float ca = clampf((a * a + c * c - b * b) / (2 * a * c), -1.f, 1.f);
+    return H + dn * (a * ca) + p * (a * std::sqrt(std::max(0.f, 1 - ca * ca)));
+}
+static float Rand01(uint32_t& r) { r = r * 1664525u + 1013904223u; return (float)((r >> 8) & 0xffffff) / 16777215.f; }
+// critically damped spring
+static void Spring(float& x, float& v, float target, float omega, float dt)
+{
+    const float f = 1.f + 2.f * dt * omega, oo = omega * omega, hoo = dt * oo, hhoo = dt * hoo;
+    const float det = 1.f / (f + hhoo);
+    const float detX = f * x + dt * v + hhoo * target, detV = v + hoo * (target - x);
+    x = detX * det; v = detV * det;
+}
+
 void Animator::Bind(const ZModel& m)
 {
     pelvis = m.bone("pelvis"); spine1 = m.bone("spine_01"); spine2 = m.bone("spine_02"); spine3 = m.bone("spine_03");
     neck = m.bone("neck_01"); head = m.bone("head");
+    role.assign(m.bones.size(), R_NONE);
     const char* sfx[2] = { "_l", "_r" };
     for (int s = 0; s < 2; ++s) {
         auto B = [&](const char* n) { return m.bone((std::string(n) + sfx[s]).c_str()); };
         thigh[s] = B("thigh"); calf[s] = B("calf"); foot[s] = B("foot"); ball[s] = B("ball");
-        clav[s] = B("clavicle"); upper[s] = B("upperarm"); lower[s] = B("lowerarm"); hand[s] = B("hand");
-        for (const char* f : { "index_01", "index_02", "index_03", "middle_01", "middle_02", "middle_03", "ring_01", "ring_02", "ring_03", "pinky_01", "pinky_02", "pinky_03" })
-            if (int i = B(f); i >= 0) fingers[s].push_back(i);
+        clav[s] = B("clavicle"); upper[s] = B("upperarm"); lower[s] = B("lowerarm"); hand[s] = B("hand"); thumb[s] = B("thumb_01");
+        fingers[s].clear(); fingerLevel[s].clear();
+        for (const char* f : { "index", "middle", "ring", "pinky" })
+            for (int k = 1; k <= 3; ++k) {
+                char nm[32]; std::snprintf(nm, sizeof nm, "%s_0%d", f, k);
+                if (int i = B(nm); i >= 0) { fingers[s].push_back(i); fingerLevel[s].push_back(k - 1); role[i] = R_FINGER; }
+            }
+        if (thigh[s] >= 0) role[thigh[s]] = R_THIGH;
+        if (calf[s] >= 0) role[calf[s]] = R_CALF;
+        if (foot[s] >= 0) { role[foot[s]] = R_FOOT; restAnkle[s] = T3(m.bones[foot[s]].rest); }
+        if (upper[s] >= 0) role[upper[s]] = R_UPPER;
+        if (lower[s] >= 0) role[lower[s]] = R_LOWER;
+        if (hand[s] >= 0) role[hand[s]] = R_HAND;
     }
-    if (thigh[0] >= 0 && foot[0] >= 0)
-        legLen = len(V3(m.bones[thigh[0]].rest(0, 3), m.bones[thigh[0]].rest(1, 3), m.bones[thigh[0]].rest(2, 3)) -
-                     V3(m.bones[foot[0]].rest(0, 3), m.bones[foot[0]].rest(1, 3), m.bones[foot[0]].rest(2, 3)));
+    if (thigh[0] >= 0 && foot[0] >= 0) legLen = len(T3(m.bones[thigh[0]].rest) - T3(m.bones[foot[0]].rest));
 }
 
 void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
@@ -91,47 +150,132 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     const size_t n = m.bones.size();
     std::vector<Q> qm(n);                // model-space intents (identity by default)
     s.time += dt;
+    if (s.rng == 0) s.rng = 0x9e3779b9u ^ (uint32_t)(s.seed * 7919.f + 1.f);
     const float v = s.speed;
     const float walkW = smooth01(v / 0.35f);
     const float runW = smooth01((v - 2.0f) / 1.6f);
-    // cadence (full cycles / s) and phase
+    const float idleW = 1.f - walkW;
+
+    // ------------------------------------------------------------------ behaviour / emotion
+    auto approach = [&](float& w, float target, float rate) { w += clampf(target - w, -rate * dt, rate * dt); };
+    approach(s.tiredW, smooth01((0.6f - s.stamina) / 0.45f), 0.6f);
+    approach(s.exhaustW, (s.exhausted && v < 0.6f) ? 1.f : 0.f, s.exhausted ? 1.4f : 0.8f);
+    approach(s.coldW, s.cold, 0.25f);
+    approach(s.fearW, s.fear, 0.3f);
+    const float exW = smooth01(s.exhaustW), coldW = smooth01(s.coldW) * (1.f - exW), fearW = smooth01(s.fearW);
+    // breathing: faster and deeper when tired / exhausted / scared
+    const float breathHz = 0.23f + 0.35f * s.tiredW + 0.45f * exW + 0.22f * fearW + 0.15f * runW;
+    s.breathPh += breathHz * dt; s.breathPh -= std::floor(s.breathPh);
+    const float breathAmp = 1.f + 1.6f * s.tiredW + 2.4f * exW + 0.5f * fearW;
+    const float breathe = std::sin(2.f * PI * s.breathPh) * breathAmp;
+    // look-around: pick a target (glance right / left / up / back to front), hold it, move on
+    s.lookTimer -= dt;
+    if (s.lookTimer <= 0) {
+        const float r = Rand01(s.rng);
+        const float maxYaw = rad(lerpf(55.f, 80.f, fearW));
+        if (r < 0.3f && fearW < 0.5f) { s.lookTY = 0; s.lookTP = 0; }
+        else {
+            const float side = Rand01(s.rng) < 0.5f ? -1.f : 1.f;
+            s.lookTY = side * maxYaw * (0.35f + 0.65f * Rand01(s.rng));
+            s.lookTP = rad(-10.f + 22.f * Rand01(s.rng));
+        }
+        s.lookTimer = lerpf(2.5f + 5.f * Rand01(s.rng), 0.8f + 1.6f * Rand01(s.rng), fearW);
+    }
+    // startle (only when scared)
+    if (fearW > 0.4f && idleW > 0.5f && Rand01(s.rng) < dt * 0.05f * fearW) {
+        s.startle = 1.f; s.lookTY = (Rand01(s.rng) < 0.5f ? -1.f : 1.f) * rad(80.f); s.lookTP = rad(-5.f); s.lookTimer = 1.5f;
+    }
+    s.startle = std::max(0.f, s.startle - dt * 0.9f);
+    float tY = s.lookTY * lerpf(1.f, 0.25f, walkW) * (1.f - exW * 0.7f), tP = s.lookTP * (1.f - walkW * 0.7f);
+    if (s.aimOn) { tY = clampf(s.aimYaw, rad(-75.f), rad(75.f)); tP = clampf(s.aimPitch, rad(-50.f), rad(60.f)); }
+    const float lookOmega = s.aimOn ? 18.f : lerpf(5.f, 11.f, fearW) + s.startle * 10.f;
+    Spring(s.lookYaw, s.lookVY, tY, lookOmega, dt);
+    Spring(s.lookPitch, s.lookVP, tP, lookOmega, dt);
+    // weight shift between the legs (idle only)
+    s.weightTimer -= dt;
+    if (s.weightTimer <= 0) {
+        const float r = Rand01(s.rng);
+        s.weightT = r < 0.15f ? 0.f : (s.weightT > 0 ? -1.f : 1.f) * (0.6f + 0.4f * Rand01(s.rng));
+        s.weightTimer = 5.f + 7.f * Rand01(s.rng);
+    }
+    Spring(s.weight, s.weightV, s.weightT * idleW * (1.f - exW) * (1.f - coldW * 0.6f), 2.2f, dt);
+    // fidgets: shoulder roll, neck stretch, look behind
+    s.fidgetTimer -= dt;
+    if (s.fidgetKind < 0 && s.fidgetTimer <= 0 && idleW > 0.9f && exW < 0.1f) { s.fidgetKind = (int)(Rand01(s.rng) * 3.f) % 3; s.fidgetT = 0; }
+    float fid = 0;
+    if (s.fidgetKind >= 0) {
+        const float dur = s.fidgetKind == 2 ? 2.6f : 1.8f;
+        s.fidgetT += dt / dur;
+        fid = std::sin(PI * clampf(s.fidgetT, 0.f, 1.f)) * idleW;
+        if (s.fidgetT >= 1.f) { s.fidgetKind = -1; s.fidgetTimer = 7.f + 9.f * Rand01(s.rng); }
+    }
+    // mood shown on the HUD
+    if (s.startle > 0.3f) s.mood = MOOD_PANIC;
+    else if (exW > 0.3f || s.exhausted) s.mood = MOOD_EXHAUSTED;
+    else if (s.coldW > 0.45f) s.mood = MOOD_COLD;
+    else if (fearW > 0.5f) s.mood = MOOD_NERVOUS;
+    else if (s.tiredW > 0.4f) s.mood = MOOD_TIRED;
+    else if ((std::fabs(s.lookYaw) > rad(35.f) || s.fidgetKind == 2) && idleW > 0.5f) s.mood = MOOD_CURIOUS;
+    else s.mood = MOOD_CALM;
+
+    // ------------------------------------------------------------------ gait
     const float freq = lerpf(0.0f, 0.82f + 0.12f * v, walkW) + runW * 0.25f;
     s.phase += freq * dt; s.phase -= std::floor(s.phase);
     const float stepLen = freq > 0.05f ? v / (2.f * freq) : 0.f;
     const float A = std::asin(clampf(stepLen * 0.5f / std::max(0.5f, legLen), 0.f, 0.75f)) * walkW;   // thigh amplitude
     const float t = s.time + s.seed * 7.3f;
-    const float breathe = std::sin(t * 2.f * PI * 0.23f);
-    const float sway = std::sin(t * 2.f * PI * 0.07f) * (1.f - walkW);
-    const float lookYaw = (std::sin(t * 0.31f) * 0.6f + std::sin(t * 0.13f + 1.7f) * 0.4f) * rad(7.f) * (1.f - walkW * 0.7f);
+    const float sway = std::sin(t * 2.f * PI * 0.07f) * idleW;
+    const float shiver = coldW * (std::sin(t * 2.f * PI * 8.7f) * 0.6f + std::sin(t * 2.f * PI * 13.3f) * 0.4f);
+
+    // uneven ground: lower the pelvis so the lower foot reaches, the other leg bends
+    const float g0 = clampf(s.groundOfs[0], -0.6f, 0.6f), g1 = clampf(s.groundOfs[1], -0.6f, 0.6f);
+    const float wantDrop = clampf(-std::min(g0, g1), 0.f, 0.45f);
+    s.drop += (wantDrop - s.drop) * clampf(dt * 12.f, 0.f, 1.f);
 
     V3 root(0, 0, 0);
     const float bob = lerpf(0.018f, 0.045f, runW) * walkW;
     root.y = -bob * std::cos(4.f * PI * s.phase) - legLen * (1.f - std::cos(A * 0.6f)) - 0.015f * runW;
-    root.x = sway * 0.012f + std::sin(2.f * PI * s.phase) * 0.018f * walkW * (1.f - runW * 0.5f);
+    root.x = sway * 0.010f + std::sin(2.f * PI * s.phase) * 0.018f * walkW * (1.f - runW * 0.5f);
+    // idle: weight on one leg (contrapposto), exhausted crouch (hips back), cold hunch, startle flinch
+    root.x += s.weight * 0.035f;
+    root.y += -0.012f * std::fabs(s.weight) - 0.11f * exW - 0.03f * coldW - 0.04f * s.startle * idleW;
+    root.z += -0.10f * exW;
+    root.y -= s.drop;
 
     const V3 X(1, 0, 0), Y(0, 1, 0), Z(0, 0, 1);
-    // pelvis twist (forward hip follows the forward leg), hip drop on the swing side, lean into turns
     if (pelvis >= 0)
-        qm[pelvis] = qaxis(Y, -rad(lerpf(5.f, 8.f, runW)) * std::cos(2.f * PI * s.phase) * walkW) *
-                     qaxis(Z, rad(3.5f) * std::sin(2.f * PI * s.phase) * walkW + clampf(s.turn, -2.f, 2.f) * rad(4.f) * walkW + sway * rad(1.5f));
-    // torso: forward lean with speed, counter twist, breathing
-    const float lean = rad(lerpf(2.f, 11.f, runW)) * walkW;
-    if (spine1 >= 0) qm[spine1] = qaxis(X, lean * 0.4f) * qaxis(Y, rad(lerpf(3.f, 6.f, runW)) * std::cos(2.f * PI * s.phase) * walkW);
-    if (spine2 >= 0) qm[spine2] = qaxis(X, lean * 0.35f - rad(0.8f) * breathe);
-    if (spine3 >= 0) qm[spine3] = qaxis(X, lean * 0.25f - rad(0.7f) * breathe) * qaxis(Y, rad(3.f) * std::cos(2.f * PI * s.phase) * walkW);
-    if (neck >= 0) qm[neck] = qaxis(X, -lean * 0.45f + rad(0.4f) * breathe) * qaxis(Y, lookYaw * 0.4f);
-    if (head >= 0) qm[head] = qaxis(X, -lean * 0.35f + rad(1.5f) * std::sin(4.f * PI * s.phase) * walkW * 0.5f) * qaxis(Y, lookYaw * 0.6f);
+        qm[pelvis] = qaxis(Y, -rad(lerpf(5.f, 8.f, runW)) * std::cos(2.f * PI * s.phase) * walkW + s.lookYaw * 0.08f * idleW) *
+                     qaxis(Z, rad(3.5f) * std::sin(2.f * PI * s.phase) * walkW + clampf(s.turn, -2.f, 2.f) * rad(4.f) * walkW + sway * rad(1.5f) - s.weight * rad(4.f)) *
+                     qaxis(X, rad(12.f) * exW);
+    // torso: forward lean with speed, breathing, look distribution, exhaustion bend, cold hunch
+    const float lean = rad(lerpf(2.f, 11.f, runW)) * walkW + rad(3.f) * s.tiredW * walkW;
+    const float bendEx = rad(48.f) * exW, hunch = rad(9.f) * coldW;
+    if (spine1 >= 0) qm[spine1] = qaxis(X, lean * 0.4f + bendEx * 0.35f + hunch * 0.3f) * qaxis(Y, rad(lerpf(3.f, 6.f, runW)) * std::cos(2.f * PI * s.phase) * walkW + s.lookYaw * 0.06f) *
+                                  qaxis(Z, s.weight * rad(2.f));
+    if (spine2 >= 0) qm[spine2] = qaxis(X, lean * 0.35f - rad(0.9f) * breathe + bendEx * 0.35f + hunch * 0.35f + rad(1.2f) * shiver) *
+                                  qaxis(Y, s.lookYaw * 0.10f) * qaxis(Z, s.weight * rad(2.f));
+    if (spine3 >= 0) qm[spine3] = qaxis(X, lean * 0.25f - rad(0.8f) * breathe + bendEx * 0.3f + hunch * 0.35f - rad(4.f) * s.startle) *
+                                  qaxis(Y, rad(3.f) * std::cos(2.f * PI * s.phase) * walkW + s.lookYaw * 0.14f + (s.fidgetKind == 2 ? rad(22.f) * fid : 0.f));
+    const float headComp = -(bendEx * 0.75f) - hunch * 0.5f;   // keep looking forward while bent over
+    const float neckTilt = s.fidgetKind == 1 ? rad(14.f) * std::sin(2.f * PI * s.fidgetT) * fid / std::max(0.2f, fid) * fid : 0.f;
+    if (neck >= 0) qm[neck] = qaxis(Y, s.lookYaw * 0.30f + (s.fidgetKind == 2 ? rad(30.f) * fid : 0.f)) *
+                              qaxis(X, -lean * 0.45f + rad(0.4f) * breathe + s.lookPitch * 0.4f + headComp * 0.5f) * qaxis(Z, neckTilt * 0.5f);
+    if (head >= 0) qm[head] = qaxis(Y, s.lookYaw * 0.40f + (s.fidgetKind == 2 ? rad(25.f) * fid : 0.f)) *
+                              qaxis(X, -lean * 0.35f + rad(1.5f) * std::sin(4.f * PI * s.phase) * walkW * 0.5f + s.lookPitch * 0.6f + headComp * 0.5f + rad(2.f) * shiver) *
+                              qaxis(Z, neckTilt * 0.5f);
 
+    float elbowA[2] = { 0, 0 }, fingerCurl[2] = { 0, 0 };
     for (int side = 0; side < 2; ++side) {
         const float sg = side == 0 ? 1.f : -1.f;                    // +X = left
         const float ph = s.phase + (side == 0 ? 0.f : 0.5f);
         const float c = std::cos(2.f * PI * ph), sn = std::sin(2.f * PI * ph);
         // legs
-        const float thighA = A * c + (lerpf(rad(4.f), rad(14.f), runW) * walkW) * (sn > 0 ? sn : 0) * 0.5f + sway * sg * rad(1.2f);
+        const float free = std::max(0.f, -s.weight * sg);          // this leg is the relaxed one
+        const float thighA = A * c + (lerpf(rad(4.f), rad(14.f), runW) * walkW) * (sn > 0 ? sn : 0) * 0.5f + sway * sg * rad(1.2f) + rad(5.f) * free + rad(34.f) * exW;
         const float swing = std::pow(std::max(0.f, std::sin(2.f * PI * (ph - 0.5f))), 1.15f);   // 0..1 in the swing half
         const float load = std::max(0.f, std::sin(2.f * PI * ph * 2.f)) * (ph - std::floor(ph) < 0.25f ? 1.f : 0.f);
-        const float knee = (rad(lerpf(4.f, 12.f, runW)) + rad(lerpf(58.f, 100.f, runW)) * swing + rad(12.f) * load) * walkW + rad(2.f) * (1.f - walkW);
-        if (thigh[side] >= 0) qm[thigh[side]] = hinge(boneDir(m.bones[thigh[side]]), Z, thighA);
+        const float knee = (rad(lerpf(4.f, 12.f, runW)) + rad(lerpf(58.f, 100.f, runW)) * swing + rad(12.f) * load) * walkW + rad(2.f) * idleW;
+        if (thigh[side] >= 0) qm[thigh[side]] = hinge(boneDir(m.bones[thigh[side]]), Z, thighA) * qaxis(Y, sg * rad(5.f) * free);
         if (calf[side] >= 0) qm[calf[side]] = hinge(boneDir(m.bones[calf[side]]), -Z, knee);
         if (foot[side] >= 0) {
             const float strike = rad(12.f) * smooth01(1.f - std::fabs(std::remainder(ph, 1.f)) * 8.f);
@@ -139,30 +283,164 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             const float flat = -(thighA - knee) * (1.f - swing * 0.6f) * walkW;
             qm[foot[side]] = qaxis(-X, -(strike + toeoff) * walkW + flat * 0.9f);
         }
-        // arms: down from the A-pose, swing opposite to the leg, elbow bend
+        // upper arm: down from the A-pose, close to the body, swing opposite to the leg
         if (upper[side] >= 0) {
             const V3 d = boneDir(m.bones[upper[side]]);
-            const V3 target = norm(V3(sg * std::sin(rad(6.f + 2.f * breathe * 0.2f)), -1.f, 0.04f));
+            const V3 target = norm(V3(sg * std::sin(rad(7.f + 0.4f * breathe)), -1.f, 0.03f - 0.02f * exW));
             const Q down = fromTo(d, target);
             const float armSwing = -rad(lerpf(16.f, 38.f, runW)) * c * walkW + rad(1.5f) * sway;
-            qm[upper[side]] = qaxis(-X, armSwing) * down;
-            if (lower[side] >= 0) {
-                const V3 dl = boneDir(m.bones[lower[side]]);
-                const float elbow = rad(lerpf(10.f, 14.f, walkW)) + rad(lerpf(8.f, 70.f, runW)) * walkW + std::max(0.f, -c) * rad(10.f) * walkW;
-                qm[lower[side]] = hinge(dl, Z, elbow);
-            }
-            if (clav[side] >= 0) qm[clav[side]] = qaxis(Z, sg * rad(0.8f) * breathe);
+            qm[upper[side]] = qaxis(-X, armSwing) * qaxis(Z, sg * rad(1.5f) * shiver) * down;
         }
-        for (int f : fingers[side]) qm[f] = hinge(boneDir(m.bones[f]), cross(boneDir(m.bones[f]), V3(0, 0, sg)), rad(5.f));
+        elbowA[side] = rad(lerpf(9.f, 14.f, walkW)) + rad(lerpf(8.f, 78.f, runW)) * walkW + std::max(0.f, -c) * rad(10.f) * walkW + rad(2.f) * std::max(0.f, breathe) * idleW;
+        fingerCurl[side] = lerpf(1.f, 2.2f, runW * walkW) * (1.f - exW * 0.5f) + coldW * 0.8f;
+        if (clav[side] >= 0) {
+            const float roll = s.fidgetKind == 0 ? fid : 0.f;
+            qm[clav[side]] = qaxis(Z, sg * (rad(0.9f) * breathe * (1.f + exW) + rad(7.f) * coldW + rad(9.f) * s.startle + rad(6.f) * roll)) *
+                             qaxis(Y, -sg * rad(6.f) * roll * std::cos(PI * s.fidgetT));
+        }
     }
 
-    out.world.resize(n); out.skin.resize(n); out.rootOffset = root;
+    // ------------------------------------------------------------------ FK pass (reference) + constrained pass
+    std::vector<M4> fk(n);
     for (size_t i = 0; i < n; ++i) {
         const ZBone& b = m.bones[i];
-        const Q ql = qconj(b.restRot) * qm[i] * b.restRot;
-        const M4 R = fromQ(ql);
-        if (b.parent < 0) out.world[i] = translate(root) * b.rest * R;
-        else out.world[i] = out.world[b.parent] * b.localRest * R;
-        out.skin[i] = out.world[i] * b.invRest;
+        const M4 R = fromQ(qconj(b.restRot) * qm[i] * b.restRot);
+        fk[i] = b.parent < 0 ? translate(root) * b.rest * R : fk[b.parent] * b.localRest * R;
+    }
+    out.world.resize(n); out.skin.resize(n); out.rootOffset = root;
+    std::vector<M4>& w = out.world;
+    // torso frame after the spine intents
+    Q torsoQ = spine3 >= 0 ? toQ(fk[spine3]) * qconj(m.bones[spine3].restRot) : Q();
+    const V3 tFwd = qrot(torsoQ, Z), tLeft = qrot(torsoQ, X), tUp = qrot(torsoQ, Y);
+    // leg targets: planted at rest when idle, gait trajectory when moving; plus the ground under each foot
+    V3 ankleT[2], palmN[2] = { V3(-1, 0, 0), V3(1, 0, 0) };
+    for (int side = 0; side < 2; ++side) {
+        if (foot[side] < 0) continue;
+        const float sg = side == 0 ? 1.f : -1.f;
+        const float gs = side == 0 ? g0 : g1;
+        const float free = std::max(0.f, -s.weight * sg);
+        V3 plant = restAnkle[side] + V3(sg * 0.01f * exW, gs + 0.02f * free, 0.05f * free + 0.02f * exW);
+        V3 gait = T3(fk[foot[side]]) + V3(0, s.drop + gs, 0);
+        ankleT[side] = lerp(plant, gait, walkW);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const ZBone& b = m.bones[i];
+        const M4 R = fromQ(qconj(b.restRot) * qm[i] * b.restRot);
+        w[i] = b.parent < 0 ? translate(root) * b.rest * R : w[b.parent] * b.localRest * R;
+        const int side = (int)i < (int)n ? ((m.bones[i].name.size() > 2 && m.bones[i].name.compare(m.bones[i].name.size() - 2, 2, "_r") == 0) ? 1 : 0) : 0;
+        const float sg = side == 0 ? 1.f : -1.f;
+        switch (role[i]) {
+        case R_THIGH: {
+            const int cI = calf[side], fI = foot[side];
+            if (cI < 0 || fI < 0) break;
+            const V3 H = T3(w[i]);
+            const M4 cw = w[i] * m.bones[cI].localRest * fromQ(qconj(m.bones[cI].restRot) * qm[cI] * m.bones[cI].restRot);
+            const V3 K = T3(cw), Af = T3(cw * m.bones[fI].localRest);
+            const float a = len(K - H), bl = len(Af - K);
+            const V3 pole = (K - H) - norm(Af - H) * dot(K - H, norm(Af - H));
+            const V3 Kn = SolveKnee(H, a, bl, ankleT[side], len(pole) > 1e-3f ? pole + Z * 0.02f : Z);
+            RotAbout(w[i], fromTo(K - H, Kn - H));
+            break;
+        }
+        case R_CALF: {
+            const int fI = foot[side]; if (fI < 0) break;
+            const V3 K = T3(w[i]), Af = T3(w[i] * m.bones[fI].localRest);
+            RotAbout(w[i], fromTo(Af - K, ankleT[side] - K));
+            break;
+        }
+        case R_FOOT: {
+            // keep the animated foot orientation (flat when standing), tilted to the slope under it
+            const Q restQ = m.bones[i].restRot, fkQ = toQ(fk[i]);
+            Q cur = toQ(w[i]);
+            const Q want = qslerpId(fkQ * qconj(restQ), walkW) * restQ;
+            const Q tilt = qslerpId(fromTo(Y, s.groundN[side]), 0.75f);
+            const Q fix = tilt * want * qconj(cur);
+            RotAbout(w[i], fix);
+            break;
+        }
+        case R_UPPER: {
+            // arm IK for poses that put the hands somewhere (hands on knees, arms hugging the chest when cold)
+            const int lI = lower[side], hI = hand[side];
+            if (lI < 0 || hI < 0) break;
+            float ikW = 0; V3 T, pole;
+            if (exW > 0.01f && calf[side] >= 0) {
+                ikW = exW; T = T3(fk[calf[side]]) + tUp * 0.10f + tFwd * 0.02f + tLeft * (sg * 0.03f);
+                pole = tLeft * (sg * 0.7f) - tFwd * 0.2f;
+            } else if (coldW > 0.01f && upper[1 - side] >= 0) {
+                ikW = coldW; T = T3(fk[upper[1 - side]]) + tFwd * (side ? 0.13f : 0.08f) - tUp * (side ? 0.16f : 0.09f) + tLeft * (sg * 0.05f);
+                pole = tFwd * 1.0f - tUp * 0.6f;
+            }
+            if (ikW > 0) {
+                const V3 H = T3(w[i]);
+                const M4 lw = w[i] * m.bones[lI].localRest;
+                const V3 K = T3(lw), Ah = T3(lw * m.bones[hI].localRest);
+                const V3 Kn = SolveKnee(H, len(K - H), len(Ah - K), T, pole);
+                RotAbout(w[i], qslerpId(fromTo(K - H, Kn - H), ikW));
+            }
+            break;
+        }
+        case R_LOWER: {
+            const int hI = hand[side], up = upper[side];
+            if (hI < 0 || up < 0) break;
+            const V3 u = Dir(w[up]);
+            // natural hang: bend the elbow forward by the elbow angle
+            V3 bendTo = tFwd - u * dot(tFwd, u); bendTo = len(bendTo) > 1e-4f ? norm(bendTo) : tFwd;
+            V3 want = norm(u * std::cos(elbowA[side]) + bendTo * std::sin(elbowA[side]));
+            float ikW = 0; V3 T;
+            if (exW > 0.01f && calf[side] >= 0) { ikW = exW; T = T3(fk[calf[side]]) + tUp * 0.10f + tFwd * 0.02f + tLeft * (sg * 0.03f); }
+            else if (coldW > 0.01f && upper[1 - side] >= 0) { ikW = coldW; T = T3(fk[upper[1 - side]]) + tFwd * (side ? 0.13f : 0.08f) - tUp * (side ? 0.16f : 0.09f) + tLeft * (sg * 0.05f); }
+            if (ikW > 0) want = norm(lerp(want, norm(T - T3(w[i])), ikW));
+            RotAbout(w[i], fromTo(Dir(w[i]), want));
+            // half of the twist so the palm faces the thigh (thumb forward), the hand takes the rest
+            if (thumb[side] >= 0) {
+                const V3 d = Dir(w[i]);
+                const M4 hw = w[i] * m.bones[hI].localRest;
+                V3 th = T3(hw * m.bones[thumb[side]].localRest) - T3(hw); th = th - d * dot(th, d);
+                V3 wantT = lerp(tFwd, tUp, coldW * 0.7f); wantT = wantT - d * dot(wantT, d);
+                if (len(th) > 1e-5f && len(wantT) > 1e-5f) {
+                    th = norm(th); wantT = norm(wantT);
+                    const float ang = std::atan2(dot(cross(th, wantT), d), dot(th, wantT));
+                    RotAbout(w[i], qaxis(d, ang * 0.5f));
+                }
+            }
+            break;
+        }
+        case R_HAND: {
+            const int lI = lower[side]; if (lI < 0) break;
+            const V3 f = Dir(w[lI]);
+            V3 inward = -tLeft * sg; inward = inward - f * dot(inward, f); inward = len(inward) > 1e-4f ? norm(inward) : inward;
+            V3 want = norm(f * std::cos(rad(7.f)) + inward * std::sin(rad(7.f)));
+            if (coldW > 0.01f) {   // wrap the hand around the other arm
+                V3 back = -tFwd - f * dot(-tFwd, f); back = len(back) > 1e-4f ? norm(back) : back;
+                const float fl = rad(45.f) * coldW;
+                want = norm(want * std::cos(fl) + back * std::sin(fl));
+            }
+            RotAbout(w[i], fromTo(Dir(w[i]), want));
+            if (thumb[side] >= 0) {
+                const V3 d = Dir(w[i]);
+                V3 th = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]); th = th - d * dot(th, d);
+                V3 wantT = lerp(tFwd, tUp, coldW * 0.7f); wantT = wantT - d * dot(wantT, d);
+                if (len(th) > 1e-5f && len(wantT) > 1e-5f) {
+                    th = norm(th); wantT = norm(wantT);
+                    const float ang = std::atan2(dot(cross(th, wantT), d), dot(th, wantT));
+                    RotAbout(w[i], qaxis(d, ang));
+                }
+                V3 th2 = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]);
+                palmN[side] = norm(cross(d, th2)) * sg;
+            }
+            break;
+        }
+        case R_FINGER: {
+            int lvl = 0;
+            for (size_t k = 0; k < fingers[side].size(); ++k) if (fingers[side][k] == (int)i) lvl = fingerLevel[side][k];
+            const float ang = rad(lvl == 0 ? 11.f : lvl == 1 ? 17.f : 11.f) * fingerCurl[side];
+            const V3 d = Dir(w[i]);
+            V3 ax = cross(d, palmN[side]);
+            if (len(ax) > 1e-4f) RotAbout(w[i], qaxis(ax, ang));
+            break;
+        }
+        default: break;
+        }
+        out.skin[i] = w[i] * b.invRest;
     }
 }
