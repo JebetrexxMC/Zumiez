@@ -82,6 +82,19 @@ int main(int argc, char** argv)
         g.screen = Screen::Settings; g.edit = g.set; g.settingsReturn = Screen::Pause; g.settingsTab = 0; Frames(1, 0.033f); Shot("/tmp/z_settings_gfx.png");
         g.settingsTab = 3; Frames(1, 0.033f); Shot("/tmp/z_settings_gameplay.png");
     }
+    if (want("sky")) {   // volumetric clouds + night sky
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats();
+        struct S { float tod, pitch, yawOff; int q; const char* f; } shots[] = {
+            { 12.f, -30.f, 0.f, 2, "/tmp/z_clouds_noon.png" }, { 10.f, -8.f, 1.f, 2, "/tmp/z_clouds_horizon.png" },
+            { 17.6f, -10.f, -0.3f, 2, "/tmp/z_clouds_sunset.png" }, { 12.f, -30.f, 0.f, 1, "/tmp/z_clouds_low.png" },
+            { 23.5f, -40.f, 0.f, 2, "/tmp/z_stars.png" }, { 1.5f, -12.f, 2.f, 2, "/tmp/z_stars_horizon.png" } };
+        for (const S& s : shots) {
+            g.set.clouds = s.q; g.tod = s.tod; ComputeEnv(g.tod);
+            g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) + s.yawOff; g.camPitch = rad(s.pitch);
+            const double t0 = Now(); Frames(3, 0.033f); std::fprintf(stderr, "%s %.2fs/3f\n", s.f, Now() - t0); Shot(s.f);
+        }
+    }
     if (want("game")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);

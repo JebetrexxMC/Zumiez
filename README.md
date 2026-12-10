@@ -4,6 +4,9 @@ A native Android 3D game. It has realistic characters (about 300,000 vertices ea
 
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
+![Volumetric clouds](Docs/screenshots/clouds_noon.jpg)
+![Sunset clouds](Docs/screenshots/clouds_sunset.jpg)
+![Night stars](Docs/screenshots/night_stars.jpg)
 ![HUD, grass and radar](Docs/screenshots/hud.jpg)
 ![Sunrise rays](Docs/screenshots/sunrise.jpg)
 ![Inventory](Docs/screenshots/inventory.jpg)
@@ -11,6 +14,12 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![First person](Docs/screenshots/game_fpp.jpg)
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.3.1
+
+- Volumetric clouds replace the flat 2D cloud layer. A raymarched cumulus layer sits 1400 to 2900 m up. It is built from a tileable 64^3 Perlin-Worley / Worley noise texture with a weather map for coverage. Edge erosion makes the bottoms wispy and the tops billowy. Each sample marches toward the sun or moon for self-shadowing (Beer's law plus a multiple-scattering term). A two-lobe Henyey-Greenstein phase gives the silver lining, and the clouds drift with the wind. They render at reduced resolution and are composited in the sky pass, so sun rays still shine through the gaps.
+- New Settings > Graphics > VOLUMETRIC CLOUDS option: OFF, LOW (16 steps, 1/3 res) or HIGH (32 steps, 1/2 res). The old gameplay CLOUDS toggle is migrated automatically.
+- A real night sky: three layers of round, pixel-stable stars with blue-white to orange colours and subtle twinkle. They rotate around the celestial pole with the time of day. There is also a faint Milky Way band with dust lanes, and a moon with maria.
 
 ## What's new in 0.3.0
 

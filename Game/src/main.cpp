@@ -32,6 +32,7 @@
 #include "terrain.h"
 #include "ui.h"
 #include "grass.h"
+#include "clouds.h"
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
@@ -41,7 +42,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.3.0";
+static const char* kVersion = "v0.3.1";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -69,7 +70,7 @@ struct Settings {
     int headBob = 1;
     int dayLen = 1;        // 0: 12 min, 1: 24 min, 2: 48 min, 3: 96 min per full day
     int startTime = 0;     // new game: 0 morning, 1 noon, 2 evening, 3 night
-    int clouds = 1;
+    int clouds = 2;                   // 0 off, 1 low (16 steps, 1/3 res), 2 high (32 steps, 1/2 res)
     float fov = 0.5f; int showFps = 0;
     int anim = 1;          // run animation: 0 procedural, 1 DayZ RTM (retargeted)
     int grassQ = 2;        // grass quality: 0 off, 1 low, 2 medium, 3 high, 4 ultra
@@ -115,7 +116,8 @@ struct App {
     std::string dataDir;
 
     // GL resources
-    GLuint progSkin = 0, progShadow = 0, progTerrain = 0, progSky = 0, progPost = 0, progGrass = 0, progRadar = 0;
+    GLuint progSkin = 0, progShadow = 0, progTerrain = 0, progSky = 0, progPost = 0, progGrass = 0, progRadar = 0, progCloud = 0;
+    GLuint cloudFbo = 0, cloudTex = 0, noiseTex = 0; int cloudW = 0, cloudH = 0;
     GLuint grassVao = 0, grassMesh = 0, grassIbo = 0; GLsizei grassIdx = 0;
     std::unordered_map<long long, grass::Tile> grassTiles;
     GLuint radarTex = 0; float radarX = 1e9f, radarZ = 1e9f;
@@ -190,7 +192,7 @@ static void SaveSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "w"); if (!f) return;
     const Settings& s = g.set;
-    std::fprintf(f, "zumiez_settings 2\n");
+    std::fprintf(f, "zumiez_settings 3\n");
 #define ZW_i(n) std::fprintf(f, #n " %d\n", s.n);
 #define ZW_f(n) std::fprintf(f, #n " %f\n", s.n);
 #define ZW(n, t) ZW_##t(n)
@@ -200,9 +202,9 @@ static void SaveSettings()
 static void LoadSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "r"); if (!f) return;
-    Settings s; char key[64]; char val[64]; bool v2 = false;
+    Settings s; char key[64]; char val[64]; bool v2 = false; int ver = 0;
     while (std::fscanf(f, "%63s %63s", key, val) == 2) {
-        if (!std::strcmp(key, "zumiez_settings")) { v2 = true; continue; }
+        if (!std::strcmp(key, "zumiez_settings")) { v2 = true; ver = std::atoi(val); continue; }
 #define ZR_i(n) if (!std::strcmp(key, #n)) s.n = std::atoi(val);
 #define ZR_f(n) if (!std::strcmp(key, #n)) s.n = clampf((float)std::atof(val), 0.f, 1.f);
 #define ZR(n, t) ZR_##t(n)
@@ -213,6 +215,8 @@ static void LoadSettings()
     s.resScale = std::clamp(s.resScale, 0, 2); s.lod = std::clamp(s.lod, 0, 2); s.shadows = std::clamp(s.shadows, 0, 3); s.aa = std::clamp(s.aa, 0, 3);
     s.fps = std::clamp(s.fps, 0, 2); s.view = std::clamp(s.view, 0, 3); s.dayLen = std::clamp(s.dayLen, 0, 3); s.startTime = std::clamp(s.startTime, 0, 3);
     s.anim = std::clamp(s.anim, 0, 1); s.grassQ = std::clamp(s.grassQ, 0, 4); s.grassDist = std::clamp(s.grassDist, 0, 3); s.rays = std::clamp(s.rays, 0, 2);
+    if (ver < 3 && s.clouds == 1) s.clouds = 2;   // 0.3.0 had an on/off toggle; "on" becomes HIGH volumetric
+    s.clouds = std::clamp(s.clouds, 0, 2);
     g.set = s;
 }
 static void ResetSurvival()
@@ -388,6 +392,30 @@ static void DestroySceneTargets()
     if (g.msDepth) glDeleteRenderbuffers(1, &g.msDepth);
     g.sceneFbo = g.sceneTex = g.sceneDepth = g.msFbo = g.msColor = g.msDepth = 0;
     g.sceneW = g.sceneH = 0;
+    if (g.cloudFbo) glDeleteFramebuffers(1, &g.cloudFbo);
+    if (g.cloudTex) glDeleteTextures(1, &g.cloudTex);
+    g.cloudFbo = g.cloudTex = 0; g.cloudW = g.cloudH = 0;
+}
+
+// reduced-resolution target for the volumetric cloud pass (1/2 of the scene on HIGH, 1/3 on LOW)
+static void EnsureCloudTarget()
+{
+    const int div = g.set.clouds >= 2 ? 2 : 3;
+    const int w = std::max(8, g.sceneW / div), h = std::max(8, g.sceneH / div);
+    if (g.cloudFbo && w == g.cloudW && h == g.cloudH) return;
+    if (!g.cloudTex) glGenTextures(1, &g.cloudTex);
+    glBindTexture(GL_TEXTURE_2D, g.cloudTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (!g.cloudFbo) glGenFramebuffers(1, &g.cloudFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g.cloudFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.cloudTex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ZERR("cloud fbo incomplete");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g.cloudW = w; g.cloudH = h;
 }
 
 static void EnsureSceneTargets()
@@ -631,7 +659,20 @@ static bool InitGL()
     g.progPost = LinkProgram(kPostVS, kPostFS);
     g.progGrass = LinkProgram(kGrassVS, kGrassFS);
     g.progRadar = LinkProgram(kRadarVS, kRadarFS);
+    g.progCloud = LinkProgram(kSkyVS, kCloudFS);
     glGenVertexArrays(1, &g.emptyVao);
+    {   // tileable 3D cloud noise (Perlin-Worley + Worley octaves), built once on the CPU
+        std::vector<uint8_t> vox; clouds::Build(vox);
+        glGenTextures(1, &g.noiseTex);
+        glBindTexture(GL_TEXTURE_3D, g.noiseTex);
+        glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, clouds::kNoise, clouds::kNoise, clouds::kNoise, 0, GL_RGBA, GL_UNSIGNED_BYTE, vox.data());
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
+        glBindTexture(GL_TEXTURE_3D, 0);
+    }
     const char* ext = (const char*)glGetString(GL_EXTENSIONS);
     if (ext && std::strstr(ext, "GL_EXT_texture_filter_anisotropic")) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &g.maxAniso);
     ZLOG("GL %s | %s", (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
@@ -876,6 +917,35 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
+    // ---- volumetric clouds (reduced resolution, composited by the sky shader)
+    const bool cloudsOn = v.world && g.set.clouds > 0;
+    if (cloudsOn) {
+        EnsureCloudTarget();
+        glBindFramebuffer(GL_FRAMEBUFFER, g.cloudFbo);
+        glViewport(0, 0, g.cloudW, g.cloudH);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
+        glUseProgram(g.progCloud);
+        M4 inv = InverseGeneral(v.vp);
+        const App::Env& e = g.env;
+        glUniformMatrix4fv(glGetUniformLocation(g.progCloud, "uInvVP"), 1, GL_FALSE, inv.m);
+        glUniform3f(glGetUniformLocation(g.progCloud, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
+        glUniform3f(glGetUniformLocation(g.progCloud, "uLightDir"), e.light.x, e.light.y, e.light.z);
+        glUniform3f(glGetUniformLocation(g.progCloud, "uLightCol"), e.lightCol.x, e.lightCol.y, e.lightCol.z);
+        glUniform3f(glGetUniformLocation(g.progCloud, "uZenith"), e.zenith.x, e.zenith.y, e.zenith.z);
+        glUniform3f(glGetUniformLocation(g.progCloud, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
+        glUniform1f(glGetUniformLocation(g.progCloud, "uNight"), e.night);
+        glUniform1f(glGetUniformLocation(g.progCloud, "uTime"), (float)std::fmod(g.skyTime, 20000.0));
+        glUniform1f(glGetUniformLocation(g.progCloud, "uCoverage"), 0.38f);
+        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), g.set.clouds >= 2 ? 32 : 16);
+        glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 2 ? 4 : 3);
+        glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
+        glUniform1i(glGetUniformLocation(g.progCloud, "uNoise"), 5);
+        glBindVertexArray(g.emptyVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        glActiveTexture(GL_TEXTURE0);
+    }
+
     // ---- main pass
     glBindFramebuffer(GL_FRAMEBUFFER, g.sceneSamples ? g.msFbo : g.sceneFbo);
     glViewport(0, 0, g.sceneW, g.sceneH);
@@ -946,7 +1016,13 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform1f(glGetUniformLocation(g.progSky, "uNight"), e.night);
         glUniform1f(glGetUniformLocation(g.progSky, "uDay"), e.day);
         glUniform1f(glGetUniformLocation(g.progSky, "uTime"), (float)std::fmod(g.skyTime, 100000.0));
-        glUniform1f(glGetUniformLocation(g.progSky, "uClouds"), g.set.clouds ? 1.f : 0.f);
+        glUniform1f(glGetUniformLocation(g.progSky, "uClouds"), cloudsOn ? 1.f : 0.f);
+        glUniform1f(glGetUniformLocation(g.progSky, "uStarRot"), g.tod / 24.f * 2.f * PI);
+        glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
+        glUniform1i(glGetUniformLocation(g.progSky, "uNoise"), 5);
+        glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, cloudsOn ? g.cloudTex : 0);
+        glUniform1i(glGetUniformLocation(g.progSky, "uCloudTex"), 6);
+        glActiveTexture(GL_TEXTURE0);
         glUniform3f(glGetUniformLocation(g.progSky, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
         glBindVertexArray(g.emptyVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1296,6 +1372,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "GRASS QUALITY", R_CHOICE, &s.grassQ, nullptr, { "OFF", "LOW", "MEDIUM", "HIGH", "ULTRA" } });
         r.push_back({ "GRASS DISTANCE", R_CHOICE, &s.grassDist, nullptr, { "30 M", "60 M", "100 M", "150 M" } });
         r.push_back({ "SUN RAYS", R_CHOICE, &s.rays, nullptr, { "OFF", "LOW", "HIGH" } });
+        r.push_back({ "VOLUMETRIC CLOUDS", R_CHOICE, &s.clouds, nullptr, { "OFF", "LOW", "HIGH" } });
         r.push_back({ "BRIGHTNESS", R_SLIDER, nullptr, &s.bright, {} });
         r.push_back({ "CONTRAST", R_SLIDER, nullptr, &s.contrast, {} });
         r.push_back({ "SATURATION", R_SLIDER, nullptr, &s.sat, {} });
@@ -1312,7 +1389,6 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "SHOW FPS", R_TOGGLE, &s.showFps, nullptr, {} });
         r.push_back({ "DAY LENGTH", R_CHOICE, &s.dayLen, nullptr, { "12 MIN", "24 MIN", "48 MIN", "96 MIN" } });
         r.push_back({ "NEW GAME STARTS AT", R_CHOICE, &s.startTime, nullptr, { "MORNING", "NOON", "EVENING", "NIGHT" } });
-        r.push_back({ "CLOUDS", R_TOGGLE, &s.clouds, nullptr, {} });
         r.push_back({ "RUN ANIMATION", R_CHOICE, &s.anim, nullptr, { "PROCEDURAL", "DAYZ RTM" } });
     }
     return r;
