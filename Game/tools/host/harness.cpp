@@ -235,14 +235,15 @@ int main(int argc, char** argv)
     if (want("weather")) {
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         g.stats = Stats(); g.set.dayLen = 3;
-        g.tod = 10.f; g.wx.hours = 24.0 + 10.0; g.wx.rolledDay = 1; g.wx.rainStart = g.wx.hours - 2; g.wx.rainEnd = g.wx.hours + 3;
+        g.tod = 10.f; g.wx.hours = 24.0 + 10.0; g.wx.rolledDay = 1; g_rainOverride = 1.f;
         g.wx.rain = 1; g.wx.wet = 1; g.wx.puddle = 1;
         g.camPitch = rad(22.f); Frames(20, 0.033f); Shot("/tmp/z_rain.png");
         g.camPitch = rad(-8.f); Frames(5, 0.033f); Shot("/tmp/z_rain_sky.png");
-        g.wx.rainEnd = g.wx.hours - 0.8; g.wx.rain = 0; g.wx.puddle = 0.75f; g.wx.wet = 0.6f; g.wx.sinceRain = 0.8f;
+        g_rainOverride = 0.f; g.wx.rain = 0; g.wx.puddle = 0.75f; g.wx.wet = 0.6f; g.wx.sinceRain = 0.8f;
         g.tod = 11.f; g.wx.hours = 24.0 + 11.0; g.camPitch = rad(20.f); Frames(90, 0.033f); Shot("/tmp/z_drying.png");
         g.tod = 15.5f; g.wx.hours = 24.0 + 15.5; g.wx.puddle = 0.f; g.wx.wet = 0; g.wx.sinceRain = 9.f; g.wx.rainEnd = g.wx.hours - 5;
         g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z); g.camPitch = rad(-12.f); Frames(10, 0.033f); Shot("/tmp/z_flare.png");
+        g_rainOverride = -1.f;
     }
     if (want("fall")) {   // ragdoll: drop the character on a steep face and follow the tumble
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
@@ -462,6 +463,77 @@ int main(int argc, char** argv)
         }
         g.set.look = 0;
         g.hideHud = false;
+    }
+    if (want("map10")) {   // 0.10.0 map: terrain-matched tiles, waypoint, weather radar, forecast; minimap
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.tod = 11.f; g.wx.hours = 24.0 * 6 + 11.0; ComputeEnv(g.tod); BuildWxTex(true);
+        const V3 fp(-25.f, 0.f, -250.f);
+        g.pos = fp; g.pos.y = terrain::groundAt(fp.x, fp.z);
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+        double t0 = Now(); BuildRadar(g.pos.x, g.pos.z);
+        std::fprintf(stderr, "minimap tiles %.0f ms (%zu tiles)\n", (Now() - t0) * 1000.0, zmap::tiles.size());
+        g.wpOn = true; g.wp = V3(fp.x + 90.f, 0, fp.z - 60.f);
+        Frames(3, 0.033f); Shot("/tmp/z_m10_hud.png");
+        { const V3 w(g.wp.x, terrain::groundAt(g.wp.x, g.wp.z) + 2.0f, g.wp.z); const float* m = g.hudVP.m;
+          const float cx = m[0]*w.x+m[4]*w.y+m[8]*w.z+m[12], cy = m[1]*w.x+m[5]*w.y+m[9]*w.z+m[13], cw = m[3]*w.x+m[7]*w.y+m[11]*w.z+m[15];
+          std::fprintf(stderr, "wp proj %f %f %f ok=%d W=%f S=%f\n", cx/cw, cy/cw, cw, (int)g.hudVPok, g.ui.W, g.ui.S); }
+        if (std::getenv("ZMAPONLY")) return 0;
+        OpenMap(); g.mapMpp = 1.0f; g.mapWx = false;
+        t0 = Now(); zmap::Pump(0, g.mapCX, g.mapCZ, 1100.f, 1e7); zmap::Pump(1, g.mapCX, g.mapCZ, 9000.f, 1e7);
+        std::fprintf(stderr, "map tiles %.0f ms (%zu tiles)\n", (Now() - t0) * 1000.0, zmap::tiles.size());
+        Frames(2, 0.033f); Shot("/tmp/z_m10_close.png");
+        g.mapMpp = 12.f; g.mapWx = true; BuildWxTex(true); Frames(2, 0.033f); Shot("/tmp/z_m10_region.png");
+        g.mapMpp = 14.f; zmap::Pump(1, g.mapCX, g.mapCZ, 14000.f, 1e7); BuildWxTex(true); Frames(2, 0.033f); Shot("/tmp/z_m10_radar.png");
+        g.screen = Screen::Game;
+    }
+    if (want("v10")) {   // 0.10.0: day fog (reference image), summer, regional clouds, cloud detail near mountains, settings scroll
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g_rainOverride = 0.f;
+        g.set.clouds = 3;
+        // the highest ground within 3 km: look at it from the spawn
+        float best = -1; V3 hp;
+        for (int z = -3000; z <= 3000; z += 50) for (int x = -3000; x <= 3000; x += 50) { const float h = terrain::heightAt(g.pos.x + x, g.pos.z + z); if (h > best) { best = h; hp = V3(g.pos.x + x, h, g.pos.z + z); } }
+        const float yawM = std::atan2(hp.x - g.pos.x, hp.z - g.pos.z);
+        std::fprintf(stderr, "hill %.0f m at %.0f %.0f\n", best, hp.x, hp.z);
+        struct C { const char* f; float tod, fog, heat, cov, pitch; int frames; };
+        const C cs[] = { { "/tmp/z_v10_dayfog.png", 10.5f, 0.0f, 0.0f, 0.35f, 6.f, 30 }, { "/tmp/z_v10_fogbank.png", 9.0f, 1.0f, 0.0f, 0.55f, 6.f, 30 },
+                         { "/tmp/z_v10_summer.png", 13.0f, 0.0f, 1.0f, 0.2f, 6.f, 30 }, { "/tmp/z_v10_clouds.png", 15.0f, 0.0f, 0.0f, 0.55f, -10.f, 40 },
+                         { "/tmp/z_v10_clouds_low.png", 16.5f, 0.0f, 0.0f, 0.7f, -4.f, 40 } };
+        for (const C& c : cs) {
+            g_fogOverride = c.fog; g_heatOverride = c.heat; g_covOverride = c.cov; g.wx.cov = c.cov;
+            g.tod = c.tod; g.wx.hours = 72.0 + c.tod; ComputeEnv(g.tod);
+            g.yaw = yawM; g.camYaw = yawM; g.camPitch = rad(c.pitch); g.camDist = 4.f;
+            Frames(c.frames, 0.033f); Shot(c.f);
+        }
+        // the regional weather: free clouds (no fixed cover), late afternoon
+        g_fogOverride = g_heatOverride = -1.f; g_covOverride = -1.f; g_rainOverride = -1.f;
+        for (int k = 0; k < 3; ++k) {
+            g.tod = 11.f + k * 2.f; g.wx.hours = 24.0 * (5 + k) + g.tod; ComputeEnv(g.tod); BuildWxTex(true);
+            const WxSample w = WxField(g.pos.x, g.pos.z, g.wx.hours);
+            std::fprintf(stderr, "wx day %d: %s cover %.2f rain %.2f fog %.2f heat %.2f\n", 5 + k, WxName(w.kind), w.cover, w.rain, w.fog, w.heat);
+            g.camPitch = rad(-14.f); Frames(40, 0.033f);
+            char f[64]; std::snprintf(f, sizeof f, "/tmp/z_v10_wx%d.png", k); Shot(f);
+        }
+        // world shadows of the trees / rocks / flowers: forest edge by day and under the moon
+        {
+            g_covOverride = 0.15f; g.wx.cov = 0.15f; g_fogOverride = 0.f; g_heatOverride = 0.f; g_rainOverride = 0.f;
+            const V3 fp(-25.f, 0.f, -250.f);
+            g.pos = fp; g.pos.y = terrain::groundAt(fp.x, fp.z);
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+            const float ts[] = { 9.5f, 15.5f, 23.0f };
+            const char* fs[] = { "/tmp/z_v10_shadow_am.png", "/tmp/z_v10_shadow_pm.png", "/tmp/z_v10_shadow_night.png" };
+            for (int k = 0; k < 3; ++k) {
+                g.tod = ts[k]; g.wx.hours = 72.0 + ts[k]; ComputeEnv(g.tod);
+                const float yaw = std::atan2(-g.env.light.x, -g.env.light.z) + 0.6f;
+                g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(24.f); g.camDist = 6.f;
+                Frames(12, 0.033f); Shot(fs[k]);
+            }
+            g_covOverride = -1.f; g_fogOverride = g_heatOverride = g_rainOverride = -1.f;
+        }
+        // settings: graphics page scrolled to the bottom
+        g.hideHud = false;
+        g.screen = Screen::Settings; g.edit = g.set; g.settingsReturn = Screen::Pause; g.settingsTab = 0; g.settingsScroll = 1e5f;
+        Frames(1, 0.033f); Shot("/tmp/z_v10_settings.png"); g.screen = Screen::Game;
     }
     if (want("nature") || want("peaks")) { const bool onlyPeaks = want("peaks") && !want("nature");   // taiga forest, flower meadow, river with rocks, coral reef, snowy peaks
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);

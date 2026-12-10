@@ -46,7 +46,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.9.0";
+static const char* kVersion = "v0.10.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -91,7 +91,7 @@ struct Settings {
 
 
 // ============================================================================ app state
-enum class Screen { Menu, CharSelect, Settings, Game, Pause, Inventory };
+enum class Screen { Menu, CharSelect, Settings, Game, Pause, Inventory, Map };
 
 struct Pointer { int id; float sx, sy, x, y, lx, ly; int role; double t0; float moved; };
 enum { ROLE_UI = 0, ROLE_JOY = 1, ROLE_LOOK = 2 };
@@ -144,6 +144,8 @@ struct App {
     GLuint terrainIbo5[5] = { 0, 0, 0, 0, 0 }; GLsizei terrainIdx5[5] = { 0, 0, 0, 0, 0 };
     std::unordered_map<long long, terrain::Chunk> chunks;
     GLuint shadowFbo = 0, shadowTex = 0; int shadowSize = 0;
+    // world shadow map (trees, rocks, flowers, corals, character over ~80 m), see RenderScene
+    GLuint wshFbo = 0, wshTex = 0; int wshSize = 0; bool wshOk = false; M4 wshVP; GLuint progScatterSh = 0, progTreeSh = 0;
     // adaptive performance: render scale multiplier (0.5..1) and effect level (0 full .. 3 lightest), driven by frame time
     struct Perf { float scale = 1.f; int level = 0; double avg = 0, busy = 0, lastChange = 0, lastDrop = -100, avgStart = 0, ceil = 0, missT = 0, lastRaise = -100, holdUntil = 0; int fpsSet = -1; uint32_t frame = 0; } perf;
     GLuint sceneFbo = 0, sceneTex = 0, sceneDepth = 0, msFbo = 0, msColor = 0, msDepth = 0; int sceneW = 0, sceneH = 0, sceneSamples = 0;
@@ -169,7 +171,7 @@ struct App {
     float bobPh = 0, bobAmt = 0;      // camera head bob
     float skyTime = 0;
     float footG[2] = { 0, 0 };
-    struct Env { V3 sun, moon, light, lightCol, sky, gnd, fog, zenith; float night = 0, day = 1, shadowW = 1, mood = 0, mist = 0; } env;
+    struct Env { V3 sun, moon, light, lightCol, sky, gnd, fog, zenith; float night = 0, day = 1, shadowW = 1, mood = 0, mist = 0, dayFog = 0; } env;
     float previewYaw = 0;
     double lastTime = 0, saveTimer = 0;
     float fpsAcc = 0; int fpsFrames = 0; float fpsShown = 0;
@@ -178,11 +180,15 @@ struct App {
 
     // input
     std::vector<Pointer> ptrs;
-    float lookDX = 0, lookDY = 0, dragDX = 0;
+    float lookDX = 0, lookDY = 0, dragDX = 0, dragDY = 0; float settingsScroll = 0;
     int joyId = -1; float joyBaseX = 0, joyBaseY = 0, joyX = 0, joyY = 0;
     Rect hudPause, hudCam, hudHot[kHotbar + 1], hudRespawn;
     std::vector<Rect> hudAct;         // action buttons next to the crosshair (last frame)
     float radarCx = 0, radarCy = 0, radarR = 0;
+    // map screen (0.10.0): view centre, metres per screen pixel, weather radar layer; the waypoint
+    float mapCX = 0, mapCZ = 0, mapMpp = 1.2f; bool mapWx = true; float mapPinch = 0;
+    bool wpOn = false; V3 wp; M4 hudVP; bool hudVPok = false;
+    GLuint progMap = 0, progMapWx = 0;
 
     // survival
     Stats stats;
@@ -215,7 +221,13 @@ struct App {
         float wet = 0, puddle = 0;          // ground wetness, puddle fill 0..1
         float sinceRain = 99.f;             // game hours since the rain stopped
         float cov = 0.3f;                   // cloud cover 0 (clear) .. 1 (overcast), smoothed toward the forecast
+        float fog = 0, heat = 0;            // 0.10.0: local fog and summer heat 0..1 (from the regional weather field)
     } wx;
+    // weather map for the clouds (48 km square around the player, rebuilt every 1.5 s) and the map screen
+    GLuint wxTex = 0; float wxCX = 0, wxCZ = 0, wxHere = 0; double wxBuiltAt = -1;
+    // cloud temporal history (ping-pong) for the reprojection pass
+    GLuint cloudHistFbo[2] = { 0, 0 }, cloudHistTex[2] = { 0, 0 }; int cloudHistIdx = 0; bool cloudHistOk = false;
+    GLuint progCloudTAA = 0; M4 cloudPrevVP;
     struct Steam { V3 p; float t, life, size; };
     std::vector<Steam> steam; float steamAcc = 0;
     GLuint progRain = 0, progSteam = 0, steamVbo = 0, steamVao = 0;
@@ -226,15 +238,6 @@ static App g;
 // ---- weather (rain is rolled once per game day: ~35% of days, starting at a random hour, lasting 1-3 hours)
 static uint32_t WxHash(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
 static float WxRand(uint32_t a, uint32_t b) { return (WxHash(a * 0x9E3779B9U + WxHash(b + 0x632BE5ABU)) & 0xFFFFFF) / 16777216.f; }
-static void RollRain(int day)
-{
-    App::Weather& w = g.wx;
-    w.rolledDay = day;
-    if (WxRand((uint32_t)day, 1u) < 0.35f) {
-        const double start = day * 24.0 + 1.0 + WxRand((uint32_t)day, 2u) * 20.0;
-        w.rainStart = start; w.rainEnd = start + 1.0 + WxRand((uint32_t)day, 3u) * 2.0;
-    }
-}
 // Weather fronts: the cloud cover follows a slow random forecast over game hours (2 octaves of value noise, ~7 h
 // and ~2.5 h), so the sky drifts between clear, fair-weather cumulus, broken cloud and overcast; rain showers pull
 // the cover up to overcast before they start and it breaks up again after them (shafts of sun through the gaps).
@@ -245,18 +248,65 @@ static float WxSmoothNoise(double h, double cell, uint32_t salt)
     return lerpf(WxRand((uint32_t)(int64_t)i, salt), WxRand((uint32_t)(int64_t)(i + 1), salt), f);
 }
 static float g_covOverride = -1.f;   // test harness: fixed cloud cover
-static float WeatherCoverWant(const App::Weather& w)
+static float g_rainOverride = -1.f;  // test harness: fixed rain
+static float g_fogOverride = -1.f, g_heatOverride = -1.f;   // test harness: fixed fog / summer heat
+// ---- regional weather (0.10.0). The weather is a field over the world that drifts with the wind (~3.5 km per game
+// hour toward the east-north-east): big humid systems (~9 km) carry cloud and rain, a finer octave (~3 km) breaks
+// them into separate showers, and dry high-pressure spells are clear, hot summer weather. So it can be raining over
+// the next valley and sunny here; the map's weather radar and the forecast read the same field.
+enum { WX_FINE = 0, WX_CLOUDY, WX_FOG, WX_RAIN, WX_SUMMER };
+struct WxSample { float cover, rain, fog, heat, humid; int kind; };
+static float WxNoise3(double x, double y, double t, uint32_t salt)
 {
-    float n = WxSmoothNoise(w.hours, 7.0, 11u) * 0.7f + WxSmoothNoise(w.hours, 2.5, 12u) * 0.3f;
-    n = smooth01((n - 0.18f) / 0.64f);                       // spread: clear skies and overcast both happen
-    float want = 0.10f + 0.80f * n;
-    if (w.rainStart >= 0) {                                  // the shower's clouds build up 1.5 h ahead, clear 1 h after
-        const double a = (w.hours - (w.rainStart - 1.5)) / 1.5, b = ((w.rainEnd + 1.0) - w.hours) / 1.0;
-        const float k = smooth01((float)std::min(a, b));
-        want = std::max(want, 0.93f * k);
+    const double fx0 = std::floor(x), fy0 = std::floor(y), ft0 = std::floor(t);
+    float fx = (float)(x - fx0), fy = (float)(y - fy0), ft = (float)(t - ft0);
+    fx = fx * fx * (3.f - 2.f * fx); fy = fy * fy * (3.f - 2.f * fy); ft = ft * ft * (3.f - 2.f * ft);
+    const int64_t ix = (int64_t)fx0, iy = (int64_t)fy0, it = (int64_t)ft0;
+    auto r = [&](int64_t a, int64_t b, int64_t c) {
+        return WxRand((uint32_t)(a * 73856093LL) ^ (uint32_t)(b * 19349663LL), (uint32_t)(c * 83492791LL) + salt);
+    };
+    float v[2];
+    for (int k = 0; k < 2; ++k) {
+        const float a = lerpf(r(ix, iy, it + k), r(ix + 1, iy, it + k), fx);
+        const float b = lerpf(r(ix, iy + 1, it + k), r(ix + 1, iy + 1, it + k), fx);
+        v[k] = lerpf(a, b, fy);
     }
-    if (w.hours < 24.0 + 14.0) want = std::min(want, 0.42f);  // the first look around in a new world is fair weather
-    return want;
+    return lerpf(v[0], v[1], ft);
+}
+static WxSample WxField(float x, float z, double hours)
+{
+    const double wx = x - hours * 3200.0, wz = z - hours * 1300.0;   // the weather drifts with the wind
+    float humid = WxNoise3(wx / 9000.0, wz / 9000.0, hours / 9.0, 31u) * 0.58f
+                + WxNoise3(wx / 3200.0, wz / 3200.0, hours / 4.0, 32u) * 0.30f
+                + WxNoise3(wx / 1100.0, wz / 1100.0, hours / 2.0, 33u) * 0.12f;
+    // summer spells: some days a big high sits over the land (hot, dry, clear)
+    const float spell = smooth01((WxSmoothNoise(hours, 30.0, 34u) - 0.62f) / 0.18f);
+    humid -= 0.16f * spell;
+    WxSample s;
+    s.humid = humid;
+    s.cover = smooth01((humid - 0.22f) / 0.52f);
+    s.rain = smooth01((humid - 0.66f) / 0.08f);
+    s.heat = clampf(smooth01((0.40f - humid) / 0.12f) * (0.4f + 0.6f * spell) + spell * 0.25f, 0.f, 1.f);
+    // fog banks: moist air that is not raining, thickest in the early morning and evening, burnt off by summer heat
+    const double th = std::fmod(hours, 24.0);
+    const float morning = 0.55f + 0.45f * std::cos((float)(th - 6.0) / 24.f * 2.f * PI);
+    const float fb = WxNoise3(wx / 4200.0 + 7.0, wz / 4200.0 - 3.0, hours / 5.0, 35u);
+    s.fog = clampf(smooth01((fb - 0.52f) / 0.16f) * smooth01((humid - 0.40f) / 0.12f) * (1.f - s.rain * 0.7f) * (1.f - s.heat) * morning, 0.f, 1.f);
+    if (hours < 24.0 + 14.0) { s.rain = 0.f; s.cover = std::min(s.cover, 0.42f); s.fog *= 0.5f; }   // the first look around is fair
+    if (g.set.dusk) { s.rain = 0.f; s.cover = 0.62f; s.heat = 0.f; }
+    s.kind = s.rain > 0.3f ? WX_RAIN : s.heat > 0.5f ? WX_SUMMER : s.fog > 0.45f ? WX_FOG : s.cover > 0.55f ? WX_CLOUDY : WX_FINE;
+    return s;
+}
+static const char* WxName(int k)
+{
+    static const char* n[] = { "FINE", "CLOUDY", "FOG", "RAIN", "SUMMER" };
+    return n[std::max(0, std::min(4, k))];
+}
+// air temperature in C at a place and time (for the forecast)
+static float WxTemp(const WxSample& s, double hours)
+{
+    const float th = (float)std::fmod(hours, 24.0);
+    return 15.f + 9.f * s.heat + 5.f * std::cos((th - 15.f) / 24.f * 2.f * PI) - 4.f * s.rain - 2.5f * s.fog - 2.f * s.cover;
 }
 // 0 .. 1: how overcast the sky is (grey light, no sharp shadows)
 static float Overcast() { return smooth01((g.wx.cov - 0.62f) / 0.33f); }
@@ -265,7 +315,7 @@ static void ResetWeather()
     App::Weather& w = g.wx; w = App::Weather();
     w.hours = 24.0 + g.tod;            // day 1; the first day of a world is always dry, so the first look around is sunny
     w.rolledDay = 1;
-    w.cov = WeatherCoverWant(w);
+    { const WxSample s = WxField(g.pos.x, g.pos.z, w.hours); w.cov = 0.08f + 0.88f * s.cover; w.fog = s.fog; w.heat = s.heat; }
     g.steam.clear();
 }
 static void SaveWeather(FILE* f)
@@ -278,7 +328,7 @@ static bool LoadWeather(FILE* f)
     App::Weather w;
     if (std::fscanf(f, "%lf %lf %lf %d %f %f %f %f", &w.hours, &w.rainStart, &w.rainEnd, &w.rolledDay, &w.rain, &w.wet, &w.puddle, &w.sinceRain) != 8) return false;
     w.rain = clampf(w.rain, 0, 1); w.wet = clampf(w.wet, 0, 1); w.puddle = clampf(w.puddle, 0, 1);
-    w.cov = WeatherCoverWant(w);
+    { const WxSample s = WxField(g.pos.x, g.pos.z, w.hours); w.cov = 0.08f + 0.88f * s.cover; w.fog = s.fog; w.heat = s.heat; }
     g.wx = w;
     return true;
 }
@@ -290,13 +340,19 @@ static void UpdateWeather(float dh)
     // keep the clock and the weather day in step (the clock may have been set from a save or a setting)
     const int day = (int)std::floor(w.hours / 24.0);
     if (std::fabs(std::fmod(w.hours, 24.0) - g.tod) > 0.01) w.hours = day * 24.0 + g.tod;
-    if (day > w.rolledDay && w.hours > w.rainEnd) RollRain(day);
-    const bool raining = w.hours >= w.rainStart && w.hours < w.rainEnd;
-    // the shower builds up and fades over ~10 game minutes
-    const float want = raining && !g.set.dusk ? lerpf(0.55f, 1.f, WxRand((uint32_t)w.rolledDay, 4u)) : 0.f;
+    w.rolledDay = day;
+    // the weather here, from the regional field: walking (or the wind) carries you into and out of showers
+    const WxSample here = WxField(g.pos.x, g.pos.z, w.hours);
+    float want = g.set.dusk || g_covOverride >= 0.f ? 0.f : here.rain * (0.55f + 0.45f * here.rain);
+    if (g_rainOverride >= 0.f) want = g_rainOverride;
     w.rain += clampf(want - w.rain, -dh * 6.f, dh * 6.f);
+    w.fog += clampf(here.fog - w.fog, -dh * 2.f, dh * 2.f);
+    w.heat += clampf(here.heat - w.heat, -dh * 1.f, dh * 1.f);
+    if (dh > 0.5f) { w.fog = here.fog; w.heat = here.heat; w.rain = want; }
+    if (g_fogOverride >= 0.f) w.fog = g_fogOverride;
+    if (g_heatOverride >= 0.f) w.heat = g_heatOverride;
     // clouds gather or break up over ~1.5 game hours (a clock jump in the settings snaps them)
-    float cw = g_covOverride >= 0.f ? g_covOverride : WeatherCoverWant(w);
+    float cw = g_covOverride >= 0.f ? g_covOverride : 0.08f + 0.88f * here.cover;
     if (g.set.dusk && g_covOverride < 0.f) cw = 0.62f;   // always dusk: cloudy, but never raining
     w.cov = dh > 0.5f ? cw : w.cov + clampf(cw - w.cov, -dh * 0.7f, dh * 0.7f);
     if (w.rain > 0.05f) {
@@ -385,7 +441,7 @@ static void ResetSurvival()
 }
 static void SaveGame()
 {
-    if (g.screen != Screen::Game && g.screen != Screen::Pause && g.screen != Screen::Inventory && !(g.screen == Screen::Settings && g.settingsReturn == Screen::Pause)) return;
+    if (g.screen != Screen::Game && g.screen != Screen::Pause && g.screen != Screen::Inventory && g.screen != Screen::Map && !(g.screen == Screen::Settings && g.settingsReturn == Screen::Pause)) return;
     FILE* f = std::fopen(DataPath("save.txt").c_str(), "w"); if (!f) return;
     std::fprintf(f, "%d %f %f %f %f %f %f %d %f", g.charIndex, g.pos.x, g.pos.z, g.yaw, g.camYaw, g.camPitch, g.tod, g.fpp ? 1 : 0, g.animState.stamina);
     const Stats& s = g.stats;
@@ -551,6 +607,30 @@ static void CreateShadowMap()
     const int want = g.set.shadows == 0 ? 0 : g.set.shadows == 1 ? 1024 : g.set.shadows == 2 ? 2048 : 4096;
     GLint maxTex = 2048; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
     const int size = std::min(want, (int)maxTex);
+    {   // the world shadow map: 1024 on LOW, 2048 above
+        const int ws = g.set.shadows == 0 ? 0 : std::min(g.set.shadows == 1 ? 1024 : 2048, (int)maxTex);
+        if (ws != g.wshSize) {
+            if (g.wshFbo) { glDeleteFramebuffers(1, &g.wshFbo); glDeleteTextures(1, &g.wshTex); g.wshFbo = g.wshTex = 0; }
+            g.wshSize = ws; g.wshOk = false;
+            if (ws) {
+                glGenTextures(1, &g.wshTex);
+                glBindTexture(GL_TEXTURE_2D, g.wshTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, ws, ws, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+                glGenFramebuffers(1, &g.wshFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, g.wshFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.wshTex, 0);
+                GLenum none = GL_NONE; glDrawBuffers(1, &none); glReadBuffer(GL_NONE);
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ZERR("world shadow fbo incomplete");
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+        }
+    }
     if (size == g.shadowSize) return;
     if (g.shadowFbo) { glDeleteFramebuffers(1, &g.shadowFbo); glDeleteTextures(1, &g.shadowTex); g.shadowFbo = g.shadowTex = 0; }
     g.shadowSize = size;
@@ -585,6 +665,12 @@ static void DestroySceneTargets()
     if (g.cloudFbo) glDeleteFramebuffers(1, &g.cloudFbo);
     if (g.cloudTex) glDeleteTextures(1, &g.cloudTex);
     g.cloudFbo = g.cloudTex = 0; g.cloudW = g.cloudH = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (g.cloudHistFbo[i]) glDeleteFramebuffers(1, &g.cloudHistFbo[i]);
+        if (g.cloudHistTex[i]) glDeleteTextures(1, &g.cloudHistTex[i]);
+        g.cloudHistFbo[i] = g.cloudHistTex[i] = 0;
+    }
+    g.cloudHistOk = false;
     if (g.cloudShFbo) glDeleteFramebuffers(1, &g.cloudShFbo);
     if (g.cloudShTex) glDeleteTextures(1, &g.cloudShTex);
     g.cloudShFbo = g.cloudShTex = 0; g.cloudShOk = false;
@@ -593,9 +679,53 @@ static void DestroySceneTargets()
 // cloud uniforms shared by the sky pass and the cloud shadow pass (both must see exactly the same clouds)
 static float CloudCoverage() { return 0.04f + 0.90f * std::pow(clampf(g.wx.cov, 0.f, 1.f), 1.4f); }   // fair weather: scattered clouds
 static float CloudDark() { return std::max(smooth01(g.wx.rain), Overcast() * 0.6f); }
+// The weather map: 64 x 64 texels over 48 km around the player. R = cloud coverage (same curve as CloudCoverage),
+// G = rain, B = fog, A = summer heat. Rebuilt every 1.5 s (the field drifts slowly).
+static const float kWxSpan = 48000.f;
+static float WxCoverage(float cover) { return 0.04f + 0.90f * std::pow(clampf(0.08f + 0.88f * cover, 0.f, 1.f), 1.4f); }
+static void BuildWxTex(bool force)
+{
+    const double now = Now();
+    if (!force && g.wxTex && now - g.wxBuiltAt < 1.5) return;
+    g.wxBuiltAt = now;
+    static uint8_t px[64 * 64 * 4];
+    g.wxCX = g.pos.x; g.wxCZ = g.pos.z;
+    for (int j = 0; j < 64; ++j) for (int i = 0; i < 64; ++i) {
+        const float x = g.wxCX + ((i + 0.5f) / 64.f - 0.5f) * kWxSpan, z = g.wxCZ + ((j + 0.5f) / 64.f - 0.5f) * kWxSpan;
+        const WxSample w = WxField(x, z, g.wx.hours);
+        uint8_t* o = px + (j * 64 + i) * 4;
+        o[0] = (uint8_t)(clampf(WxCoverage(w.cover), 0, 1) * 255.f + 0.5f); o[1] = (uint8_t)(w.rain * 255.f + 0.5f);
+        o[2] = (uint8_t)(w.fog * 255.f + 0.5f); o[3] = (uint8_t)(w.heat * 255.f + 0.5f);
+    }
+    // the value right above the player, read the way the GPU will (bilinear at the centre = 4 texels 31/32)
+    float r = 0;
+    for (int j = 31; j <= 32; ++j) for (int i = 31; i <= 32; ++i) r += px[(j * 64 + i) * 4] / 255.f * 0.25f;
+    g.wxHere = r;
+    if (!g.wxTex) {
+        glGenTextures(1, &g.wxTex);
+        glBindTexture(GL_TEXTURE_2D, g.wxTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindTexture(GL_TEXTURE_2D, g.wxTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
 static void SetCloudUniforms(GLuint p, const V3& eye)
 {
     const App::Env& e = g.env;
+    {   // regional weather in the clouds (off when a fixed cover is forced: tests, always-dusk)
+        const bool on = g.wxTex && g_covOverride < 0.f && !g.set.dusk;
+        glActiveTexture(GL_TEXTURE14); glBindTexture(GL_TEXTURE_2D, g.wxTex);
+        glUniform1i(glGetUniformLocation(p, "uWxMap"), 14);
+        glUniform4f(glGetUniformLocation(p, "uWxXf"), g.wxCX, g.wxCZ, kWxSpan, on ? 1.f : 0.f);
+        glUniform1f(glGetUniformLocation(p, "uWxHere"), g.wxHere);
+        glUniform1f(glGetUniformLocation(p, "uFrame"), (float)(g.perf.frame % 1024));
+        glUniform1f(glGetUniformLocation(p, "uUltra"), g.set.clouds >= 3 && !(g.set.dynPerf && g.perf.level >= 1) ? 1.f : 0.f);
+        glActiveTexture(GL_TEXTURE0);
+    }
     glUniform3f(glGetUniformLocation(p, "uCamPos"), eye.x, eye.y, eye.z);
     glUniform3f(glGetUniformLocation(p, "uLightDir"), e.light.x, e.light.y, e.light.z);
     glUniform3f(glGetUniformLocation(p, "uLightCol"), e.lightCol.x, e.lightCol.y, e.lightCol.z);
@@ -648,8 +778,9 @@ static void DrawCloudShadow(const V3& eye)
 // reduced-resolution target for the volumetric cloud pass (1/2 of the scene on HIGH, 1/3 on LOW)
 static void EnsureCloudTarget()
 {
-    const int div = (g.set.clouds >= 2 ? 2 : 3) + (g.set.dynPerf && g.perf.level >= 2 ? 1 : 0);   // struggling: coarser clouds
-    const int w = std::max(8, g.sceneW / div), h = std::max(8, g.sceneH / div);
+    // ultra: 2/3 of the scene resolution (sharper cloud edges); the temporal pass then adds detail over frames
+    float div = (g.set.clouds >= 3 ? 1.5f : g.set.clouds >= 2 ? 2.f : 3.f) + (g.set.dynPerf && g.perf.level >= 2 ? 1.f : 0.f);   // struggling: coarser clouds
+    const int w = std::max(8, (int)(g.sceneW / div)), h = std::max(8, (int)(g.sceneH / div));
     if (g.cloudFbo && w == g.cloudW && h == g.cloudH) return;
     if (!g.cloudTex) glGenTextures(1, &g.cloudTex);
     glBindTexture(GL_TEXTURE_2D, g.cloudTex);
@@ -664,6 +795,20 @@ static void EnsureCloudTarget()
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ZERR("cloud fbo incomplete");
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     g.cloudW = w; g.cloudH = h;
+    for (int i = 0; i < 2; ++i) {
+        if (!g.cloudHistTex[i]) glGenTextures(1, &g.cloudHistTex[i]);
+        glBindTexture(GL_TEXTURE_2D, g.cloudHistTex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (!g.cloudHistFbo[i]) glGenFramebuffers(1, &g.cloudHistFbo[i]);
+        glBindFramebuffer(GL_FRAMEBUFFER, g.cloudHistFbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.cloudHistTex[i], 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g.cloudHistOk = false;
 }
 
 static void EnsureSceneTargets()
@@ -861,54 +1006,31 @@ static void StreamGrass(V3 p, float budgetMs)
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-// ============================================================================ radar map (128 x 128 px over 400 m)
-constexpr int kRadarPx = 128; constexpr float kRadarSpan = 400.f;
-static void BuildRadar(float cx, float cz)
+#include "map.inl"
+// ============================================================================ radar (minimap): 256 x 256 px over 512 m, from the map tiles
+constexpr float kRadarSpan = zmap::kMiniSpan;
+static void BuildRadar(float cx, float cz)   // blocking: every tile under the minimap (loading, tests)
 {
-    std::vector<float> h((kRadarPx + 2) * (kRadarPx + 2));
-    const float step = kRadarSpan / kRadarPx, x0 = cx - kRadarSpan * 0.5f, z0 = cz - kRadarSpan * 0.5f;
-    for (int j = -1; j <= kRadarPx; ++j)
-        for (int i = -1; i <= kRadarPx; ++i) h[(j + 1) * (kRadarPx + 2) + i + 1] = terrain::heightAt(x0 + (i + 0.5f) * step, z0 + (j + 0.5f) * step);
-    auto H = [&](int i, int j) { return h[(j + 1) * (kRadarPx + 2) + i + 1]; };
-    std::vector<uint8_t> px((size_t)kRadarPx * kRadarPx * 4);
-    const V3 L = norm(V3(-0.6f, 0.7f, -0.4f));
-    for (int j = 0; j < kRadarPx; ++j)
-        for (int i = 0; i < kRadarPx; ++i) {
-            const float y = H(i, j);
-            const float sx = (H(i + 1, j) - H(i - 1, j)) / (2 * step), sz = (H(i, j + 1) - H(i, j - 1)) / (2 * step);
-            const V3 n = norm(V3(-sx, 1.f, -sz));
-            const float slope = 1.f - n.y;
-            V3 col = mixc(V3(0.20f, 0.30f, 0.14f), V3(0.34f, 0.38f, 0.20f), smooth01((y - 20.f) / 60.f));   // grass, drier higher up
-            col = mixc(col, V3(0.42f, 0.40f, 0.37f), smooth01((slope - 0.10f) / 0.08f));                  // rock on slopes
-            col = mixc(col, V3(0.85f, 0.87f, 0.90f), smooth01((y - 180.f) / 14.f));                       // snow
-            col = mixc(col, V3(0.62f, 0.56f, 0.42f), smooth01((2.6f - y) / 1.2f));                        // sand beach
-            const float shade = 0.55f + 0.6f * std::max(0.f, dot(n, L));
-            col = col * shade;
-            if (y < 0.f) col = mixc(V3(0.20f, 0.42f, 0.50f), V3(0.05f, 0.16f, 0.30f), smooth01(-y / 25.f));   // sea, darker deeper
-            // contour lines every 10 m (index line every 50 m)
-            const float c0 = std::floor(y / 10.f);
-            const bool line = y > 0.f && (std::floor(H(i + 1, j) / 10.f) != c0 || std::floor(H(i, j + 1) / 10.f) != c0);
-            if (line) col = col * (std::fmod(c0 + 1000.f, 5.f) < 0.5f ? 0.55f : 0.75f);
-            uint8_t* o = &px[((size_t)j * kRadarPx + i) * 4];
-            o[0] = (uint8_t)clampf(col.x * 255, 0, 255); o[1] = (uint8_t)clampf(col.y * 255, 0, 255); o[2] = (uint8_t)clampf(col.z * 255, 0, 255); o[3] = 255;
-        }
-    if (!g.radarTex) {
-        glGenTextures(1, &g.radarTex);
-        glBindTexture(GL_TEXTURE_2D, g.radarTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    }
-    glBindTexture(GL_TEXTURE_2D, g.radarTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRadarPx, kRadarPx, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    zmap::Pump(0, cx, cz, 300.f, 1e7);
+    zmap::AssembleMini(g.radarTex, cx, cz);
     g.radarX = cx; g.radarZ = cz;
+}
+static void UpdateRadar()   // per frame: a few ms of tile building, re-assembled when the player moved or tiles came in
+{
+    zmap::Pump(0, g.pos.x, g.pos.z, 330.f, 2.5);
+    const bool moved = std::fabs(g.pos.x - g.radarX) > 32.f || std::fabs(g.pos.z - g.radarZ) > 32.f;
+    if (moved || zmap::miniBuilt != zmap::builtCount) {
+        zmap::AssembleMini(g.radarTex, g.pos.x, g.pos.z);
+        g.radarX = g.pos.x; g.radarZ = g.pos.z;
+    }
 }
 
 static bool InitGL()
 {
     g.progSkin = LinkProgram(kSkinVS, kSkinFS);
     g.progShadow = LinkProgram(kSkinVS, kShadowFS);
+    g.progScatterSh = LinkProgram(kScatterVS, kScatterShFS);
+    g.progTreeSh = LinkProgram(kTreeVS, kTreeShFS);
     g.progTerrain = LinkProgram(kTerrainVS, kTerrainFS);
     g.progSky = LinkProgram(kSkyVS, kSkyFS);
     g.progPost = LinkProgram(kPostVS, kPostFS);
@@ -916,6 +1038,9 @@ static bool InitGL()
     g.progGrass = LinkProgram(kGrassVS, kGrassFS);
     g.progRadar = LinkProgram(kRadarVS, kRadarFS);
     g.progCloud = LinkProgram(kSkyVS, kCloudFS);
+    g.progCloudTAA = LinkProgram(kSkyVS, kCloudTAAFS);
+    g.progMap = LinkProgram(kMapVS, kMapFS);
+    g.progMapWx = LinkProgram(kMapVS, kMapWxFS);
     {   // cloud shadow pass: the same cloud functions with a different main()
         static std::string src;
         src = kCloudFS; src = src.substr(0, src.find("void main() {")) + kCloudShadowMain;
@@ -1132,6 +1257,36 @@ static void ComputeEnv(float tod)
         e.fog = mixc(e.fog, grey * 1.2f, r * 0.85f);
         e.zenith = mixc(e.zenith, grey * 0.8f, r * 0.85f);
     }
+    // foggy day (0.10.0, Docs reference photo i-spent-the-day-updating-the-fog-in-my-horror-road-trip-v0-*.png): by
+    // day the air keeps a soft warm grey-mauve haze (sRGB ~172,164,164 sky, ~163,154,154 fog over the fields), the light
+    // is muted and the colours of the land wash out with distance. A light haze always, a thick bank in FOG weather,
+    // almost none on hot clear SUMMER days (warm golden light instead). The ambient light follows the haze: no fixed
+    // colour, it changes with the sun height, the weather and the fog around you.
+    {
+        const float hazeBase = 0.35f * (1.f - 0.85f * g.wx.heat);
+        const float fd = e.day * clampf(hazeBase + 0.75f * g.wx.fog, 0.f, 1.f);
+        e.dayFog = fd;
+        if (fd > 0.f) {
+            const float b = 0.35f + 0.65f * smooth01(el / 0.35f);              // dimmer when the sun is low
+            const V3 fogDay = mixc(V3(0.44f, 0.40f, 0.39f), V3(0.56f, 0.40f, 0.32f), dusk * 0.6f) * b;
+            e.fog = mixc(e.fog, fogDay, fd);
+            e.sky = mixc(e.sky, fogDay * 0.85f, fd * 0.75f);
+            e.zenith = mixc(e.zenith, fogDay * 0.62f, fd * 0.55f);
+            e.gnd = mixc(e.gnd, V3(0.12f, 0.11f, 0.10f) * b, fd * 0.5f);
+            // muted, slightly warm grey light through the haze (thick fog: soft shadows)
+            const float lum = (e.lightCol.x + e.lightCol.y + e.lightCol.z) / 3.f;
+            e.lightCol = mixc(e.lightCol, V3(1.03f, 0.97f, 0.92f) * lum, 0.45f * fd) * (1.f - 0.25f * fd - 0.4f * g.wx.fog * e.day);
+            e.shadowW *= 1.f - 0.6f * g.wx.fog;
+        }
+        // summer: hot, clear, golden light, deep blue zenith
+        const float su = g.wx.heat * e.day;
+        if (su > 0.f) {
+            const V3 t = mixc(V3(1, 1, 1), V3(1.10f, 1.02f, 0.86f), su);
+            e.lightCol = V3(e.lightCol.x * t.x, e.lightCol.y * t.y, e.lightCol.z * t.z);
+            e.zenith = mixc(e.zenith, V3(0.10f, 0.24f, 0.60f), su * 0.4f);
+            e.fog = mixc(e.fog, V3(0.72f, 0.66f, 0.54f) * smooth01(el / 0.35f), su * 0.3f);
+        }
+    }
     // misty moonlit night (Docs reference photo 17969098787445986522453985699025.jpg): after sunset the scene slides
     // into a cold, almost colourless grey-green haze lit by the moon. Not a fixed colour: it follows the light that is
     // actually there - the afterglow of the set sun first, then the moon, brighter the higher it climbs; with the moon
@@ -1155,6 +1310,7 @@ static void ComputeEnv(float tod)
     }
     // ground mist (per metre): thick on moonlit nights, a light haze around sunrise
     e.mist = 0.0062f * e.mood + 0.0016f * std::exp(-((el - 0.06f) * (el - 0.06f)) / (0.1f * 0.1f)) * (1.f - e.mood);
+    e.mist += (0.0018f * (1.f - g.wx.heat) + 0.0090f * g.wx.fog) * e.day * (1.f - e.mood);   // the day haze / fog banks
 }
 static const float kDuskTod = 18.45f;   // the sun ~3 deg below the horizon
 
@@ -1184,7 +1340,7 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
         glUniform3f(glGetUniformLocation(p, "uSunCol"), e.lightCol.x, e.lightCol.y, e.lightCol.z);
         glUniform3f(glGetUniformLocation(p, "uSkyCol"), e.sky.x, e.sky.y, e.sky.z);
         glUniform3f(glGetUniformLocation(p, "uGndCol"), e.gnd.x, e.gnd.y, e.gnd.z);
-        glUniform1f(glGetUniformLocation(p, "uFogDen"), 1.9f / ViewDistance());
+        glUniform1f(glGetUniformLocation(p, "uFogDen"), 1.9f / ViewDistance() * (1.f + 1.2f * e.dayFog + 7.f * g.wx.fog * e.day));
         glUniform3f(glGetUniformLocation(p, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
     }
     glUniform1f(glGetUniformLocation(p, "uMist"), studio ? 0.f : MistDensity());
@@ -1205,6 +1361,15 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
     glUniform1i(glGetUniformLocation(p, "uShadowTaps"), g.set.shadows >= 2 ? 9 : 1);
     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g.shadowTex);
     glUniform1i(glGetUniformLocation(p, "uShadow"), 2);
+    {   // world shadows: sharp sunlight by day; under the moon wider soft edges and fainter
+        const bool on = v.world && !studio && g.wshOk;
+        const float moonLit = g.env.light.y > 0.f && g.env.sun.y < -0.02f ? 1.f : g.env.mood;
+        glActiveTexture(GL_TEXTURE15); glBindTexture(GL_TEXTURE_2D, on ? g.wshTex : 0);
+        glUniform1i(glGetUniformLocation(p, "uWShadow"), 15);
+        glUniformMatrix4fv(glGetUniformLocation(p, "uWLightVP"), 1, GL_FALSE, g.wshVP.m);
+        glUniform4f(glGetUniformLocation(p, "uWShadowP"), on ? 1.f : 0.f, g.wshSize ? 1.f / g.wshSize : 0.f,
+                    lerpf(1.4f, 4.0f, moonLit), lerpf(1.0f, 0.72f, moonLit));
+    }
     const bool csh = v.world && !studio && g.set.clouds > 0 && g.cloudShOk;
     glActiveTexture(GL_TEXTURE11); glBindTexture(GL_TEXTURE_2D, csh ? g.cloudShTex : 0);
     glUniform1i(glGetUniformLocation(p, "uCloudSh"), 11);
@@ -1390,6 +1555,51 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
+    // ---- world shadow map: the trees, rocks, flowers, corals and the character around the player (~80 m square,
+    // shifted toward where the camera looks). Texel snapped so the shadow edges don't crawl as you walk.
+    g.wshOk = false;
+    if (g.wshSize && v.world && !studio && g.env.shadowW > 0.01f && !PerfMode()) {
+        const V3 L = g.env.light;
+        const float ext = g.set.shadows >= 3 ? 34.f : 40.f;
+        const V3 fwd = norm(V3(v.eye.x - g.pos.x, 0, v.eye.z - g.pos.z) * -1.f + V3(0, 0, 1e-4f));
+        V3 ctr = g.pos + fwd * (ext * 0.45f);
+        ctr.y = terrain::groundAt(ctr.x, ctr.z);
+        M4 lv = lookAt(ctr + L * 120.f, ctr, std::fabs(L.y) > 0.99f ? V3(0, 0, 1) : V3(0, 1, 0));
+        const float texel = 2.f * ext / g.wshSize;
+        const V3 c = xform(lv, ctr);
+        lv = translate(V3(-(c.x - std::floor(c.x / texel) * texel), -(c.y - std::floor(c.y / texel) * texel), 0)) * lv;
+        g.wshVP = ortho(-ext, ext, -ext, ext, 1.f, 260.f) * lv;
+        glBindFramebuffer(GL_FRAMEBUFFER, g.wshFbo);
+        glViewport(0, 0, g.wshSize, g.wshSize);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glDepthMask(GL_TRUE);
+        glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
+        glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(2.0f, 4.f);
+        const float tm = (float)std::fmod(g.skyTime, 10000.0);
+        glUseProgram(g.progScatterSh);
+        glUniformMatrix4fv(glGetUniformLocation(g.progScatterSh, "uVP"), 1, GL_FALSE, g.wshVP.m);
+        glUniformMatrix4fv(glGetUniformLocation(g.progScatterSh, "uLightVP"), 1, GL_FALSE, g.wshVP.m);
+        scatter::shProg = g.progScatterSh;
+        scatter::Draw(v.eye, g.wshVP, tm);
+        scatter::shProg = 0;
+        glUseProgram(g.progTreeSh);
+        glUniformMatrix4fv(glGetUniformLocation(g.progTreeSh, "uVP"), 1, GL_FALSE, g.wshVP.m);
+        glUniformMatrix4fv(glGetUniformLocation(g.progTreeSh, "uLightVP"), 1, GL_FALSE, g.wshVP.m);
+        scatter::shTreeProg = g.progTreeSh;
+        scatter::DrawTrees(v.eye, g.wshVP, tm, 0.55f + 0.3f * g.wx.cov + 0.9f * g.wx.rain);
+        scatter::DrawRocks(v.eye, g.wshVP);
+        scatter::shTreeProg = 0;
+        if (g.character && g.character->ok) {
+            glUseProgram(g.progShadow);
+            glUniformMatrix4fv(glGetUniformLocation(g.progShadow, "uVP"), 1, GL_FALSE, g.wshVP.m);
+            glUniformMatrix4fv(glGetUniformLocation(g.progShadow, "uLightVP"), 1, GL_FALSE, g.wshVP.m);
+            DrawCharacter(g.progShadow, charModel, true);
+        }
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glEnable(GL_CULL_FACE);
+        g.wshOk = true;
+    }
+
     // ---- volumetric clouds (reduced resolution, composited by the sky shader)
     const bool cloudsOn = v.world && g.set.clouds > 0;
     // The cloud image is drawn for one camera view. Re-using it for a later frame is only correct while the camera
@@ -1412,14 +1622,29 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniformMatrix4fv(glGetUniformLocation(g.progCloud, "uInvVP"), 1, GL_FALSE, inv.m);
         SetCloudUniforms(g.progCloud, v.eye);
         const int pl = g.set.dynPerf ? g.perf.level : 0;
-        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), (g.set.clouds >= 3 ? 64 : g.set.clouds >= 2 ? 32 : 16) >> (pl >= 2 ? 1 : 0));
+        glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), (g.set.clouds >= 3 ? 96 : g.set.clouds >= 2 ? 32 : 16) >> (pl >= 2 ? 1 : 0));
         glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 3 && pl < 1 ? 6 : g.set.clouds >= 2 && pl < 1 ? 4 : pl >= 3 ? 2 : 3);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progCloud, "uNoise"), 5);
         glBindVertexArray(g.emptyVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        // temporal resolve into the other history buffer
+        const int dst = g.cloudHistIdx ^ 1;
+        glBindFramebuffer(GL_FRAMEBUFFER, g.cloudHistFbo[dst]);
+        glUseProgram(g.progCloudTAA);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g.cloudTex);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g.cloudHistTex[g.cloudHistIdx]);
+        glUniform1i(glGetUniformLocation(g.progCloudTAA, "uCur"), 1);
+        glUniform1i(glGetUniformLocation(g.progCloudTAA, "uHist"), 2);
+        glUniformMatrix4fv(glGetUniformLocation(g.progCloudTAA, "uInvVP"), 1, GL_FALSE, inv.m);
+        // previous view-projection without the translation part (clouds reproject by direction)
+        glUniformMatrix4fv(glGetUniformLocation(g.progCloudTAA, "uPrevVP"), 1, GL_FALSE, g.cloudPrevVP.m);
+        glUniform2f(glGetUniformLocation(g.progCloudTAA, "uTexel"), 1.f / g.cloudW, 1.f / g.cloudH);
+        glUniform1f(glGetUniformLocation(g.progCloudTAA, "uBlend"), g.cloudHistOk ? 0.88f : 0.f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);
         glActiveTexture(GL_TEXTURE0);
+        g.cloudHistIdx = dst; g.cloudHistOk = true; g.cloudPrevVP = v.vp;
     }
 
     // ---- cloud shadows (every 4th frame: they drift slowly; always when the camera has moved far)
@@ -1546,7 +1771,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform1i(glGetUniformLocation(g.progSky, "uMoonTex"), 13);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progSky, "uNoise"), 5);
-        glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, cloudsOn ? g.cloudTex : 0);
+        glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, cloudsOn ? (g.cloudHistOk ? g.cloudHistTex[g.cloudHistIdx] : g.cloudTex) : 0);
         glUniform1i(glGetUniformLocation(g.progSky, "uCloudTex"), 6);
         glActiveTexture(GL_TEXTURE0);
         glUniform3f(glGetUniformLocation(g.progSky, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
@@ -1727,6 +1952,7 @@ static float Fov() { return rad(55.f + 30.f * g.set.fov); }
 static void SpawnNew(int index)
 {
     g.charIndex = index;
+    g.wpOn = false; std::remove(DataPath("waypoint.txt").c_str());   // a new world: no old waypoint
     g.pos = V3(0, 0, 0); g.yaw = 0; g.speed = 0; g.swim = false; g.swimLean = 0; g.dive = false; g.breath = 1.f;
     g.camYaw = 0; g.camPitch = rad(10.f);
     g.animState = AnimState(); g.animState.seed = (float)index;
@@ -1994,6 +2220,7 @@ static void UpdateGame(float dt)
     g.tod = std::fmod(g.tod, 24.f);
     if (g.set.dusk) g.tod = kDuskTod;
     UpdateWeather(dh);
+    BuildWxTex(false);
     g.skyTime += dt;
     ComputeEnv(g.tod);
     // joystick value (screen up = forward)
@@ -2197,7 +2424,7 @@ static void UpdateGame(float dt)
         StreamTerrain(g.pos, std::min(3.0f, fms * 0.16f));
         StreamGrass(g.pos, std::min(2.0f, fms * 0.11f)); scatter::Stream(g.pos, std::min(2.0f, fms * 0.11f), ScatterQ());
     }
-    if (std::fabs(g.pos.x - g.radarX) > 50.f || std::fabs(g.pos.z - g.radarZ) > 50.f) BuildRadar(g.pos.x, g.pos.z);
+    UpdateRadar();
     if (g.toastT > 0) g.toastT -= dt;
     UpdateSteam(dt);
 }
@@ -2500,7 +2727,7 @@ static void DrawSettings(App& a)
         const bool sel = a.settingsTab == i;
         u.Text(tx, 160 * S, 38 * S, tabs[i], sel ? kAccent : (u.Held(r) ? kWhite : kGrey));
         if (sel) u.RectF({ tx, 212 * S, tw, 4 * S }, kAccent);
-        if (u.Tapped(r)) { a.settingsTab = i; a.dropOpen = -1; }
+        if (u.Tapped(r)) { a.settingsTab = i; a.dropOpen = -1; a.settingsScroll = 0; }
         tx += tw + 70 * S;
     }
     u.RectF({ 120 * S, 222 * S, u.W - 240 * S, 1.5f * S }, kDim);
@@ -2508,7 +2735,22 @@ static void DrawSettings(App& a)
     {
         std::vector<Row> rows = SettingsRows(a.edit, a.settingsTab);
         const int perCol = std::max(5, (int)(rows.size() + 1) / 2);
-        const float colW = (u.W - 240 * S - 80 * S) * 0.5f, rowH = 88 * S, y0 = 260 * S;
+        const float colW = (u.W - 240 * S - 80 * S) * 0.5f, rowH = 88 * S, yTop = 240 * S;
+        // the rows scroll (drag up / down) when a page has more of them than fit above the bottom buttons
+        const float yBot = u.H - 150 * S, contentH = perCol * rowH + 20 * S;
+        const float maxScroll = std::max(0.f, contentH - (yBot - yTop));
+        if (a.dropOpen < 0) for (auto& d : u.downs) if (d.y > yTop && d.y < yBot) { a.settingsScroll -= a.dragDY; break; }
+        a.settingsScroll = clampf(a.settingsScroll, 0.f, maxScroll);
+        const float y0 = yTop + 20 * S - a.settingsScroll;
+        // taps and touches outside the scrolling panel never reach the hidden rows
+        std::vector<UI::Tap> outTaps;
+        for (auto it = u.taps.begin(); it != u.taps.end();) {
+            if (a.dropOpen < 0 && (it->y < yTop || it->y > yBot)) { outTaps.push_back(*it); it = u.taps.erase(it); } else ++it;
+        }
+        auto savedDowns = u.downs;
+        u.downs.erase(std::remove_if(u.downs.begin(), u.downs.end(), [&](const auto& d) { return d.y < yTop || d.y > yBot; }), u.downs.end());
+        u.Flush();
+        glEnable(GL_SCISSOR_TEST); glScissor(0, (int)(u.H - yBot), (int)u.W, (int)(yBot - yTop));
         // an open dropdown takes every tap first: pick an option, or tap anywhere else to close it
         auto dropRect = [&](int i, int k) {
             const int col = i / perCol, ri = i % perCol;
@@ -2568,6 +2810,15 @@ static void DrawSettings(App& a)
                 u.taps.erase(std::remove_if(u.taps.begin(), u.taps.end(), [&](const UI::Tap& t) { return hit.in(t.x, t.y); }), u.taps.end());
             }
         }
+        if (maxScroll > 0.f) {   // scrollbar
+            const float th = (yBot - yTop) * (yBot - yTop) / contentH, ty = yTop + (yBot - yTop - th) * (a.settingsScroll / maxScroll);
+            u.RectF({ u.W - 96 * S, yTop, 6 * S, yBot - yTop }, rgba(40, 40, 46, 200));
+            u.RectF({ u.W - 96 * S, ty, 6 * S, th }, kAccent);
+        }
+        u.Flush();
+        glDisable(GL_SCISSOR_TEST);
+        for (auto& t : outTaps) u.taps.push_back(t);
+        u.downs = savedDowns;
         if (a.dropOpen >= 0) {
             const Row& row = rows[a.dropOpen];
             for (int k = 0; k < (int)row.opts.size(); ++k) {
@@ -2686,6 +2937,7 @@ static bool HudHit(float x, float y)
 {
     if (g.dead) return true;
     if (g.hudPause.in(x, y) || g.hudCam.in(x, y)) return true;
+    { const float dx = x - g.radarCx, dy = y - g.radarCy; if (dx * dx + dy * dy < g.radarR * g.radarR) return true; }   // the minimap opens the map
     for (const Rect& r : g.hudHot) if (r.in(x, y)) return true;
     for (const Rect& r : g.hudAct) if (r.in(x, y)) return true;
     return false;
@@ -2748,9 +3000,218 @@ static void DrawRadar(App& a)
     auto t0 = P(1.f, 0), t1 = P(-0.7f, 0.65f), t2 = P(-0.35f, 0), t3 = P(-0.7f, -0.65f);
     u.Tri(t0.first, t0.second, t1.first, t1.second, t2.first, t2.second, kWhite);
     u.Tri(t0.first, t0.second, t2.first, t2.second, t3.first, t3.second, kWhite);
+    // waypoint on the minimap (on the rim when it is farther than the minimap shows)
+    if (a.wpOn) {
+        const float k = a.radarR / 120.f;   // px per metre (120 m radius)
+        auto q = toScr(V3(a.wp.x - a.pos.x, 0, a.wp.z - a.pos.z));
+        float mx = q.first * k, my = q.second * k; const float l = std::sqrt(mx * mx + my * my), lim = a.radarR * 0.86f;
+        if (l > lim) { mx *= lim / l; my *= lim / l; }
+        const float px = a.radarCx + mx, py = a.radarCy + my, r = 11 * S;
+        u.Tri(px, py - r, px + r, py, px, py + r, kAccent); u.Tri(px, py - r, px, py + r, px - r, py, kAccent);
+    }
     // north marker (world -Z) on the rim
     auto n = toScr(V3(0, 0, -1));
     u.Text(a.radarCx + n.first * a.radarR * 0.80f, a.radarCy + n.second * a.radarR * 0.80f - 15 * S, 26 * S, "N", kWhite, 1);
+}
+
+// ---- waypoint
+static void SaveWaypoint()
+{
+    FILE* f = std::fopen(DataPath("waypoint.txt").c_str(), "w"); if (!f) return;
+    std::fprintf(f, "%d %f %f", g.wpOn ? 1 : 0, g.wp.x, g.wp.z); std::fclose(f);
+}
+static void LoadWaypoint()
+{
+    FILE* f = std::fopen(DataPath("waypoint.txt").c_str(), "r"); g.wpOn = false; if (!f) return;
+    int on = 0; float x = 0, z = 0;
+    if (std::fscanf(f, "%d %f %f", &on, &x, &z) == 3) { g.wpOn = on != 0; g.wp = V3(x, 0, z); }
+    std::fclose(f);
+}
+static void OpenMap()
+{
+    g.screen = Screen::Map; g.mapCX = g.pos.x; g.mapCZ = g.pos.z; g.joyId = -1; g.joyX = g.joyY = 0;
+    if (g.mapMpp <= 0.f) g.mapMpp = 1.2f;
+}
+// waypoint in the 3D view: a diamond over the spot with the distance, held at the screen edge when it is off screen
+static void DrawWaypointHud(App& a)
+{
+    if (!a.wpOn || !a.hudVPok) return;
+    UI& u = a.ui; const float S = u.S;
+    const V3 w(a.wp.x, terrain::groundAt(a.wp.x, a.wp.z) + 2.0f, a.wp.z);
+    const float* m = a.hudVP.m;
+    const float cx = m[0] * w.x + m[4] * w.y + m[8] * w.z + m[12], cy = m[1] * w.x + m[5] * w.y + m[9] * w.z + m[13];
+    const float cw = m[3] * w.x + m[7] * w.y + m[11] * w.z + m[15];
+    float nx, ny; bool on = cw > 0.1f;
+    if (on) { nx = cx / cw; ny = cy / cw; on = std::fabs(nx) < 1.f && std::fabs(ny) < 1.f; }
+    else { nx = cx; ny = -std::fabs(cy) - std::fabs(cx) * 0.25f; }   // behind: keep the side (clip x keeps its sign), push to the bottom
+    float sx = (nx * 0.5f + 0.5f) * u.W, sy = (0.5f - ny * 0.5f) * u.H;
+    if (!on) {   // clamp to an ellipse inside the screen edges
+        const float ex = u.W * 0.5f - 70 * S, ey = u.H * 0.5f - 70 * S;
+        float dx = sx - u.W * 0.5f, dy = sy - u.H * 0.5f; if (cw <= 0.1f) { dx = nx; dy = -ny; }
+        const float l = std::sqrt(dx * dx / (ex * ex) + dy * dy / (ey * ey)); if (l > 1e-4f) { dx /= l; dy /= l; }
+        sx = u.W * 0.5f + dx; sy = u.H * 0.5f + dy;
+    }
+    const float r = 15 * S;
+    u.Tri(sx, sy - r, sx + r, sy, sx, sy + r, withA(kAccent, 0.95f)); u.Tri(sx, sy - r, sx, sy + r, sx - r, sy, withA(kAccent, 0.95f));
+    const float d = std::sqrt((a.wp.x - a.pos.x) * (a.wp.x - a.pos.x) + (a.wp.z - a.pos.z) * (a.wp.z - a.pos.z));
+    char b[32]; if (d < 1000.f) std::snprintf(b, sizeof b, "%d m", (int)d); else std::snprintf(b, sizeof b, "%.1f km", d / 1000.f);
+    u.Text(sx, sy + r + 4 * S, 26 * S, b, kWhite, 1);
+}
+// ---- the map screen: drag to look around, pinch or +/- to zoom, tap to set a waypoint, tap it again to remove it
+static void DrawMap(App& a)
+{
+    UI& u = a.ui; const float S = u.S;
+    u.RectF({ 0, 0, u.W, u.H }, rgba(6, 8, 10, 235));
+    const Rect P{ 40 * S, 40 * S, u.W - 80 * S - 440 * S, u.H - 80 * S };   // map panel; the forecast on the right
+    const float pcx = P.x + P.w * 0.5f, pcy = P.y + P.h * 0.5f;
+    // buttons first (they take their taps before the map does)
+    const float bs = 84 * S, bx = P.x + P.w - bs - 16 * S;
+    const Rect bClose{ u.W - 40 * S - bs, 40 * S, bs, bs }, bPlus{ bx, P.y + 16 * S, bs, bs }, bMinus{ bx, P.y + 26 * S + bs, bs, bs };
+    const Rect bHome{ bx, P.y + 36 * S + 2 * bs, bs, bs }, bWx{ P.x + 16 * S, P.y + 16 * S, 300 * S, 70 * S };
+    if (u.Tapped(bClose)) { a.screen = Screen::Game; return; }
+    if (u.Tapped(bPlus)) a.mapMpp /= 1.6f;
+    if (u.Tapped(bMinus)) a.mapMpp *= 1.6f;
+    if (u.Tapped(bHome)) { a.mapCX = a.pos.x; a.mapCZ = a.pos.z; }
+    if (u.Tapped(bWx)) a.mapWx = !a.mapWx;
+    // drag / pinch (pointers that started on the panel)
+    {
+        std::vector<const Pointer*> on;
+        for (const auto& p : a.ptrs) if (P.in(p.sx, p.sy)) on.push_back(&p);
+        if (on.size() >= 2) {
+            const float d = std::sqrt((on[0]->x - on[1]->x) * (on[0]->x - on[1]->x) + (on[0]->y - on[1]->y) * (on[0]->y - on[1]->y));
+            if (a.mapPinch > 0.f && d > 10.f) a.mapMpp *= a.mapPinch / d;
+            a.mapPinch = d;
+        } else {
+            a.mapPinch = 0.f;
+            if (on.size() == 1) { a.mapCX -= a.dragDX * a.mapMpp; a.mapCZ -= a.dragDY * a.mapMpp; }
+        }
+    }
+    a.mapMpp = clampf(a.mapMpp, 0.25f, 14.f);
+    const float mpp = a.mapMpp;
+    const float wx0 = a.mapCX - (pcx - P.x) * mpp, wz0 = a.mapCZ - (pcy - P.y) * mpp, ww = P.w * mpp, wh = P.h * mpp;
+    // build the tiles that are on screen (region tiles first, then the close-up ones when zoomed in)
+    const float rad = 0.5f * std::sqrt(ww * ww + wh * wh);
+    zmap::Pump(1, a.mapCX, a.mapCZ, std::min(rad, 14000.f), 3.0);
+    const bool fine = mpp < 5.f;
+    if (fine) zmap::Pump(0, a.mapCX, a.mapCZ, rad, 4.0);
+    // draw
+    u.Flush();
+    glEnable(GL_SCISSOR_TEST); glScissor((int)P.x, (int)(u.H - (P.y + P.h)), (int)P.w, (int)P.h);
+    glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(a.progMap);
+    glUniform2f(glGetUniformLocation(a.progMap, "uScreen"), u.W, u.H);
+    glUniform1f(glGetUniformLocation(a.progMap, "uAlpha"), 1.f);
+    glUniform1i(glGetUniformLocation(a.progMap, "uTex"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(a.emptyVao);
+    const double now = Now();
+    for (int lv = 1; lv >= (fine ? 0 : 1); --lv) {
+        const float TS = zmap::kSpan[lv];
+        const int tx0 = (int)std::floor(wx0 / TS), tx1 = (int)std::floor((wx0 + ww) / TS);
+        const int tz0 = (int)std::floor(wz0 / TS), tz1 = (int)std::floor((wz0 + wh) / TS);
+        for (int tz = tz0; tz <= tz1; ++tz) for (int tx = tx0; tx <= tx1; ++tx) {
+            zmap::Tile* t = zmap::Find(lv, tx, tz);
+            if (!t) continue;
+            t->used = now;
+            const float sx = pcx + (tx * TS - a.mapCX) / mpp, sy = pcy + (tz * TS - a.mapCZ) / mpp, sw = TS / mpp;
+            glUniform4f(glGetUniformLocation(a.progMap, "uRect"), sx, sy, sw + 0.5f, sw + 0.5f);
+            glBindTexture(GL_TEXTURE_2D, t->tex);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+    }
+    if (a.mapWx && a.wxTex) {
+        glUseProgram(a.progMapWx);
+        glUniform2f(glGetUniformLocation(a.progMapWx, "uScreen"), u.W, u.H);
+        glUniform4f(glGetUniformLocation(a.progMapWx, "uRect"), P.x, P.y, P.w, P.h);
+        glUniform4f(glGetUniformLocation(a.progMapWx, "uWRect"), wx0, wz0, ww, wh);
+        glUniform4f(glGetUniformLocation(a.progMapWx, "uWxXf"), a.wxCX, a.wxCZ, kWxSpan, 1.f);
+        glUniform1f(glGetUniformLocation(a.progMapWx, "uAlpha"), 1.f);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, a.wxTex);
+        glUniform1i(glGetUniformLocation(a.progMapWx, "uWx"), 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    // markers: the player arrow, the waypoint
+    auto S2 = [&](float x, float z) { return std::pair<float, float>(pcx + (x - a.mapCX) / mpp, pcy + (z - a.mapCZ) / mpp); };
+    {
+        const auto c = S2(a.pos.x, a.pos.z);
+        const float s = 24 * S, fx = std::sin(a.yaw), fz = std::cos(a.yaw);
+        auto Pt = [&](float fw, float sd) { return std::pair<float, float>(c.first + (fx * fw - fz * sd) * s, c.second + (fz * fw + fx * sd) * s); };
+        const auto t0 = Pt(1.f, 0), t1 = Pt(-0.7f, 0.65f), t2 = Pt(-0.35f, 0), t3 = Pt(-0.7f, -0.65f);
+        u.Disc(c.first, c.second, 30 * S, rgba(0, 0, 0, 90));
+        u.Tri(t0.first, t0.second, t1.first, t1.second, t2.first, t2.second, kWhite);
+        u.Tri(t0.first, t0.second, t2.first, t2.second, t3.first, t3.second, kWhite);
+    }
+    // taps on the map: set the waypoint, or remove it when tapping on it
+    for (auto it = u.taps.begin(); it != u.taps.end();) {
+        if (!P.in(it->x, it->y)) { ++it; continue; }
+        const float x = a.mapCX + (it->x - pcx) * mpp, z = a.mapCZ + (it->y - pcy) * mpp;
+        bool removed = false;
+        if (a.wpOn) { const auto w = S2(a.wp.x, a.wp.z); const float dx = it->x - w.first, dy = it->y - (w.second - 20 * S); if (dx * dx + dy * dy < 46 * S * 46 * S) { a.wpOn = false; removed = true; } }
+        if (!removed) { a.wpOn = true; a.wp = V3(x, 0, z); }
+        SaveWaypoint();
+        it = u.taps.erase(it);
+    }
+    if (a.wpOn) {
+        const auto w = S2(a.wp.x, a.wp.z);
+        const float r = 16 * S, px = w.first, py = w.second - 20 * S;
+        u.Tri(px - 10 * S, py + 8 * S, px + 10 * S, py + 8 * S, px, w.second, kAccent);
+        u.Tri(px, py - r, px + r, py, px, py + r, kAccent); u.Tri(px, py - r, px, py + r, px - r, py, kAccent);
+        u.Disc(px, py, 5 * S, rgba(20, 20, 20));
+    }
+    u.Flush();
+    glDisable(GL_SCISSOR_TEST);
+    u.Frame(P, 2 * S, rgba(90, 90, 96));
+    // scale bar (bottom left)
+    {
+        static const float steps[] = { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
+        float m = steps[0]; for (float s : steps) if (s / mpp < 260 * S) m = s;
+        const float L = m / mpp, x = P.x + 24 * S, y = P.y + P.h - 36 * S;
+        u.RectF({ x, y, L, 5 * S }, kWhite);
+        u.RectF({ x, y - 10 * S, 3 * S, 15 * S }, kWhite); u.RectF({ x + L - 3 * S, y - 10 * S, 3 * S, 15 * S }, kWhite);
+        char b[32]; if (m < 1000) std::snprintf(b, sizeof b, "%d m", (int)m); else std::snprintf(b, sizeof b, "%d km", (int)(m / 1000));
+        u.Text(x, y - 44 * S, 26 * S, b, kWhite);
+    }
+    // north + buttons
+    u.Text(P.x + P.w * 0.5f, P.y + 12 * S, 30 * S, "N", kWhite, 1);
+    auto btn = [&](const Rect& r, const char* t) {
+        u.RectF(r, rgba(20, 20, 24, 220)); u.Frame(r, 2 * S, u.Held(r) ? kAccent : rgba(90, 90, 96));
+        u.Text(r.x + r.w * 0.5f, r.y + r.h * 0.5f - 22 * S, 40 * S, t, kWhite, 1);
+    };
+    btn(bPlus, "+"); btn(bMinus, "-"); btn(bHome, "o"); btn(bClose, "X");
+    u.RectF(bWx, rgba(20, 20, 24, 220)); u.Frame(bWx, 2 * S, a.mapWx ? kAccent : rgba(90, 90, 96));
+    u.Text(bWx.x + 20 * S, bWx.y + 18 * S, 28 * S, a.mapWx ? "WEATHER RADAR ON" : "WEATHER RADAR OFF", a.mapWx ? kAccent : kGrey);
+    // ---- forecast for where you are (the same weather field the sky and the radar use)
+    const float fx = P.x + P.w + 30 * S, fw = u.W - 40 * S - fx;
+    float fy = 150 * S;
+    u.Text(fx, fy, 34 * S, "FORECAST", kWhite); fy += 56 * S;
+    {
+        const WxSample now = WxField(a.pos.x, a.pos.z, a.wx.hours);
+        char b[64]; std::snprintf(b, sizeof b, "NOW  %s  %d C", WxName(now.kind), (int)std::lround(WxTemp(now, a.wx.hours)));
+        u.Text(fx, fy, 30 * S, b, kAccent); fy += 50 * S;
+        static const int hrs[] = { 1, 2, 3, 6, 9, 12, 24 };
+        for (int k = 0; k < 7; ++k) {
+            const double h = a.wx.hours + hrs[k];
+            const WxSample w = WxField(a.pos.x, a.pos.z, h);
+            const int hh = (int)std::fmod(h, 24.0);
+            u.RectF({ fx, fy - 6 * S, fw, 50 * S }, rgba(22, 22, 26, 200));
+            std::snprintf(b, sizeof b, "%02d:00", hh); u.Text(fx + 14 * S, fy, 26 * S, b, kGrey);
+            u.Text(fx + 120 * S, fy, 26 * S, WxName(w.kind), w.kind == WX_RAIN ? rgba(120, 200, 255) : w.kind == WX_SUMMER ? rgba(255, 170, 70) : kWhite);
+            std::snprintf(b, sizeof b, "%d C", (int)std::lround(WxTemp(w, h))); u.Text(fx + fw - 14 * S, fy, 26 * S, b, kWhite, 2);
+            fy += 58 * S;
+        }
+        // legend
+        fy += 14 * S;
+        u.Text(fx, fy, 24 * S, "RAIN", kGrey);
+        const Col rc[4] = { rgba(40, 190, 60), rgba(240, 225, 40), rgba(255, 110, 20), rgba(215, 20, 25) };
+        for (int k = 0; k < 4; ++k) u.RectF({ fx + 90 * S + k * 50 * S, fy + 4 * S, 44 * S, 22 * S }, rc[k]);
+        fy += 40 * S;
+        u.RectF({ fx, fy + 4 * S, 44 * S, 22 * S }, rgba(205, 190, 225)); u.Text(fx + 56 * S, fy, 24 * S, "FOG", kGrey);
+        u.RectF({ fx + 150 * S, fy + 4 * S, 44 * S, 22 * S }, rgba(255, 150, 60)); u.Text(fx + 206 * S, fy, 24 * S, "SUMMER", kGrey);
+        fy += 50 * S;
+        u.Text(fx, fy, 22 * S, a.wpOn ? "TAP THE MARKER TO REMOVE IT" : "TAP THE MAP TO SET A WAYPOINT", kGrey);
+    }
 }
 
 static void DrawHud(App& a)
@@ -2769,6 +3230,8 @@ static void DrawHud(App& a)
         else { a.camPitch = clampf(a.camPitch + rad(8.f), rad(-30.f), rad(65.f)); }
     }
     DrawRadar(a);
+    if (!a.dead && u.Tapped({ a.radarCx - a.radarR, a.radarCy - a.radarR, 2 * a.radarR, 2 * a.radarR })) OpenMap();
+    DrawWaypointHud(a);
 
     // ---- joystick: white ring + white knob only
     const float R = JoyRadius();
@@ -3043,7 +3506,7 @@ static void PointerMove(int id, float x, float y)
             const float l = std::sqrt(jx * jx + jy * jy);
             if (l > 1.f) { jx /= l; jy /= l; }
             g.joyX = jx; g.joyY = jy;
-        } else g.dragDX += dx;
+        } else { g.dragDX += dx; g.dragDY += dy; }
     }
 }
 static void PointerUp(int id, bool cancel)
@@ -3063,6 +3526,7 @@ static void HandleBack()
     case Screen::Game: g.screen = Screen::Pause; g.pauseSel = 0; SaveGame(); break;
     case Screen::Pause: g.screen = Screen::Game; break;
     case Screen::Inventory: g.invSel = -1; g.screen = Screen::Game; break;
+    case Screen::Map: g.screen = Screen::Game; break;
     case Screen::Settings: g.edit = g.set; g.screen = g.settingsReturn; break;
     case Screen::CharSelect: g.screen = Screen::Menu; break;
     case Screen::Menu: ANativeActivity_finish(g.app->activity); break;
@@ -3159,7 +3623,7 @@ static void Frame()
         DrawLoading(g, dt);
         u.taps.clear();
         u.End();
-        g.lookDX = g.lookDY = g.dragDX = 0;
+        g.lookDX = g.lookDY = g.dragDX = g.dragDY = 0;
         return;
     }
 
@@ -3188,10 +3652,11 @@ static void Frame()
     case Screen::Game:
     case Screen::Pause:
     case Screen::Inventory:
+    case Screen::Map:
     case Screen::Settings: {
         const bool inWorld = g.screen != Screen::Settings || g.settingsReturn == Screen::Pause;
         if (inWorld) {
-            if (g.screen == Screen::Game || g.screen == Screen::Inventory) {
+            if (g.screen == Screen::Game || g.screen == Screen::Inventory || g.screen == Screen::Map) {
                 UpdateGame(dt);
                 g.saveTimer += dt;
                 if (g.saveTimer > 10.0) { g.saveTimer = 0; SaveGame(); }
@@ -3200,7 +3665,7 @@ static void Frame()
             }
             ComputeEnv(g.tod);
             View v; GameView(v);
-            g_audEye = v.eye;
+            g_audEye = v.eye; g.hudVP = v.vp; g.hudVPok = true;
             const M4 model = CharModel();
             RenderScene(v, model, g.fall.on ? g.fall.c : g.pos + V3(0, 0.9f, 0), false, g.fpp && !g.fall.on);
         } else {
@@ -3210,6 +3675,7 @@ static void Frame()
         }
         if (g.screen == Screen::Game) { if (!g.hideHud) DrawHud(g); }
         else if (g.screen == Screen::Inventory) DrawInventory(g, dt);
+        else if (g.screen == Screen::Map) DrawMap(g);
         else if (g.screen == Screen::Pause) DrawPause(g);
         else DrawSettings(g);
         break;
@@ -3218,7 +3684,7 @@ static void Frame()
     if (g.screen == Screen::Game) birds::Update(dt, g.pos);
     gaud::Update(dt, g_audEye, g.camYaw);
     u.End();
-    g.lookDX = g.lookDY = g.dragDX = 0;
+    g.lookDX = g.lookDY = g.dragDX = g.dragDY = 0;
 }
 
 void android_main(android_app* app)
@@ -3228,6 +3694,7 @@ void android_main(android_app* app)
     app->onInputEvent = OnInput;
     g.dataDir = app->activity->internalDataPath ? app->activity->internalDataPath : ".";
     LoadSettings();
+    LoadWaypoint();
     {
         FILE* f = std::fopen(DataPath("save.txt").c_str(), "r");
         if (f) { g.hasSave = true; std::fclose(f); }
@@ -3267,7 +3734,7 @@ void android_main(android_app* app)
             // a 60 Hz screen cannot show 120 fps: once lowering the quality is seen not to help, that rate is the ceiling
             const double T = 1.0 / (pf.ceil > 0 ? std::min<double>(TargetFps(), pf.ceil) : TargetFps());
             if (dtF > 0 && dtF < 0.5) pf.avg = pf.avg <= 0 ? dtF : pf.avg + (dtF - pf.avg) * 0.08;
-            const bool inGame = g.screen == Screen::Game || g.screen == Screen::Inventory;
+            const bool inGame = g.screen == Screen::Game || g.screen == Screen::Inventory || g.screen == Screen::Map;
             if (pf.avg > T * 1.12) pf.missT += dtF; else pf.missT = 0;
             if (g.set.dynPerf && inGame && pf.avg > 0 && t0 - pf.lastChange > 1.0) {
                 if (pf.missT > 0.75) {                                    // missing the target for a while (not one hitch)

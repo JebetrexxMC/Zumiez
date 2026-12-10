@@ -30,6 +30,18 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.10.0
+
+![Day fog](Docs/screenshots/fog_0100.jpg)
+![Map](Docs/screenshots/map_0100.jpg)
+
+- **Live weather that differs from place to place**: weather is now a moving field across the whole island. It can rain over the mountains while the meadow stays fine, and fronts drift with the wind. There are fine, cloudy, rain, storm, fog and summer spells (hot, clear, golden light). The time no longer always sets the weather: the same hour can be sunny one day and foggy the next.
+- **Day fog from the reference photo**: daytime fog banks are a soft, warm grey (not white), with muted ambient light and colour, so the far hills fade out as in the reference.
+- **Ultra clouds without pixels**: the clouds are rendered with jittered steps and a temporal resolve, so they no longer show pixels or blocks when they move slow or fast. The low clouds around mountains, which caused most of the blockiness, are now sampled finely near the camera. ULTRA adds extra detail and a third light-scattering pass for realistic, photo-like clouds. The upper cloud sheet has extra fine detail that fades out softly with distance.
+- **Map screen with weather radar and forecast**: tap the minimap to open the map. Drag to explore, pinch or use +/- to zoom, and tap to set a waypoint (tap it again to remove it). The map is drawn from the real terrain, so the ground matches the world: forests, flowers, rocks, dirt, rivers and coral reefs all show. WEATHER RADAR overlays the live rain, cloud, fog and summer areas, and the forecast lists the next 24 hours with temperatures. The waypoint shows in the world and on the minimap with its distance.
+- **Shadows from everything**: trees, rocks, flowers, coral and the character now cast shadows on the ground and on each other. Day shadows are sharp; moonlit night shadows are soft and faint.
+- **Scrolling settings**: GRAPHICS and the other settings tabs now scroll by dragging, with a scrollbar, so every option can be reached on small screens.
+
 ## What's new in 0.9.0
 
 ![Misty dusk](Docs/screenshots/dusk_090.jpg)

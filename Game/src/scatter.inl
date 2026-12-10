@@ -807,6 +807,7 @@ static GLuint LoadArray(const char* path, int layers, bool coverage)
 }
 struct TreeGpu { GLuint vbo = 0, ibo = 0; GLsizei n = 0; };
 static TreeGpu tmesh[kTreeKinds][kLods];
+static GLuint shProg = 0, shTreeProg = 0;   // set while drawing into the world shadow map
 static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0, texRock = 0, texRockN = 0;
 static TreeGpu rmesh[3][kLods];   // scanned rocks (drawn with the tree program, rock texture arrays)
 static int treeTris = 0;
@@ -867,6 +868,7 @@ static int lastDraws = 0, lastInst = 0;
 static void Draw(V3 eye, const M4& vp, float time)
 {
     if (!prog || !vao) return;
+    const GLuint prog = shProg ? shProg : scatter::prog;
     glUniform1f(glGetUniformLocation(prog, "uTime"), time);
     glUniform3f(glGetUniformLocation(prog, "uEye"), eye.x, eye.y, eye.z);
     const GLint uFar = glGetUniformLocation(prog, "uFar");
@@ -919,6 +921,7 @@ static void Draw(V3 eye, const M4& vp, float time)
 static void DrawTrees(V3 eye, const M4& vp, float time, float wind)
 {
     if (!treeProg || !treeVao || !texLeaf) return;
+    const GLuint treeProg = shTreeProg ? shTreeProg : scatter::treeProg;
     glUniform1f(glGetUniformLocation(treeProg, "uTime"), time);
     glUniform1f(glGetUniformLocation(treeProg, "uWind"), wind);
     glUniform3f(glGetUniformLocation(treeProg, "uEye"), eye.x, eye.y, eye.z);
@@ -991,6 +994,7 @@ static int rockTris = 0;
 static void DrawRocks(V3 eye, const M4& vp)
 {
     if (!treeProg || !treeVao || !texRock || !rmesh[0][0].n) return;
+    const GLuint treeProg = shTreeProg ? shTreeProg : scatter::treeProg;
     const Layer& ly = layers[L_ROCK];
     const float R = LayerRadius(L_ROCK);
     glUniform1f(glGetUniformLocation(treeProg, "uFar"), R);

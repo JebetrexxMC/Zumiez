@@ -243,3 +243,10 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - Breathing sounds removed (gameaudio.inl, audio index, make_sounds.py).
 - Harness mode `dusk`: moon shot, rock close-up + collision check, first person DOF.
 - Post filter looks (`Settings::look`, `sharpen`, `grain`; `kLook` table in RenderScene): X-PostProcessing-Library ports (SharpenV3, GlitchRGBSplit, BleachBypass, LensFilter, WhiteBalance) and CorgiFX CanvasFog (`assets/fx/fognoise.jpg`, needs scene depth). All off in PERFORMANCE.
+
+## 0.10.0 (regional weather, map screen, world shadows, cloud TAA)
+- Weather: `WxField(x,z,hours)` in main.cpp is a drifting regional field (cover/rain/fog/heat); `BuildWxTex` uploads 64x64 over 48 km to unit 14 for the clouds and the map radar. Test overrides g_rainOverride / g_fogOverride / g_heatOverride / g_covOverride.
+- Clouds: per-frame jitter + `kCloudTAAFS` history resolve; quadratic step spacing when the camera is inside a layer (fixes blocky low clouds at mountains). Ultra = 1/1.5 res, 96 steps, extra erosion + 3rd scattering octave.
+- World shadows: second shadow map (unit 15, 1024/2048) drawn from trees, rocks, flowers, coral and the character; `shadowAll()` in ZLIGHT_COMMON. Grass receives but does not cast.
+- Map: src/map.inl (namespace zmap) builds terrain-matched tiles incrementally (LRU 240); Screen::Map with drag/pinch, waypoint (waypoint.txt), radar overlay and forecast. Harness modes `v10` and `map10`.
+- Settings rows scroll by drag (a.settingsScroll), scissor-clipped.

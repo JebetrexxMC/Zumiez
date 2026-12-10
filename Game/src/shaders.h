@@ -62,6 +62,36 @@ float shadowAt(vec4 lp, float nl) {
         s += texture(uShadow, vec3(c.xy + vec2(float(x), float(y)) * t, c.z));
     return mix(1.0, s / 9.0, uShadowW);
 }
+// world shadows (0.10.0): a second, wider shadow map (~80 m around the player) that the trees, rocks, flowers,
+// corals and the character are drawn into, so the land, the grass and the plants lie in their shadows. Sharp by day;
+// softer and fainter under the moon (uWShadowP.z = filter radius in texels, .w = strength)
+uniform highp sampler2DShadow uWShadow; uniform mat4 uWLightVP; uniform vec4 uWShadowP;   // on, texel, radius, strength
+float wshadowAt(vec3 wp, float nl) {
+    if (uWShadowP.x < 0.5 || uShadowW < 0.01) return 1.0;
+    vec4 lp = uWLightVP * vec4(wp, 1.0);
+    vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
+    vec2 e = abs(c.xy - 0.5);
+    float m = max(e.x, e.y);
+    if (m > 0.5 || c.z > 1.0) return 1.0;
+    c.z -= 0.0004 + 0.0016 * (1.0 - clamp(nl, 0.0, 1.0));
+    float s;
+    if (uShadowTaps <= 1) s = texture(uWShadow, c);
+    else {
+        float r = uWShadowP.y * uWShadowP.z;
+        s = texture(uWShadow, c) * 0.2;
+        s += texture(uWShadow, vec3(c.xy + vec2( 0.94,  0.34) * r, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2(-0.34,  0.94) * r, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2(-0.94, -0.34) * r, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2( 0.34, -0.94) * r, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2( 0.45,  0.45) * r * 0.5, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2(-0.45,  0.45) * r * 0.5, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2(-0.45, -0.45) * r * 0.5, c.z)) * 0.1;
+        s += texture(uWShadow, vec3(c.xy + vec2( 0.45, -0.45) * r * 0.5, c.z)) * 0.1;
+    }
+    float fade = smoothstep(0.5, 0.42, m);
+    return mix(1.0, s, uShadowW * uWShadowP.w * fade);
+}
+float shadowAll(vec4 lp, vec3 wp, float nl) { return min(shadowAt(lp, nl), wshadowAt(wp, nl)); }
 // cloud shadows: project the point along the sun to the 1000 m plane of the cloud shadow map (see DrawCloudShadow)
 uniform sampler2D uCloudSh; uniform vec4 uCloudShXf;   // x, z of the map centre, 1 / size, on
 float cloudSh(vec3 wp) {
@@ -139,7 +169,7 @@ void main() {
     if ((uFlags & 8) != 0) { float l = dot(alb, vec3(0.3, 0.59, 0.11)); alb = mix(vec3(l), alb, 0.55) * vec3(0.85, 0.9, 1.0) + vec3(0.0, 0.004, 0.006); }
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float nl = dot(N, L);
-    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
+    float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
     vec3 diff;
     float spec, rough;
     if ((uFlags & 2) != 0) {                 // skin: wrap light + subsurface tint
@@ -192,7 +222,7 @@ void main() {
     if (!gl_FrontFacing) N = -N;
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float nl = dot(N, L);
-    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
+    float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
     vec3 alb = pow(vCol.rgb, vec3(2.2));
     float gloss = vCol.a;
     float sp = pow(max(dot(N, H), 0.0), mix(8.0, 120.0, gloss)) * gloss;
@@ -267,13 +297,25 @@ void main() {
     gl_Position = uVP * vec4(wp, 1.0);
 }
 )";
+// depth-only passes of the instanced scatter / tree shaders for the world shadow map (foliage cards alpha tested)
+static const char* kScatterShFS = R"(#version 300 es
+precision mediump float;
+void main() {}
+)";
+static const char* kTreeShFS = R"(#version 300 es
+precision mediump float;
+precision mediump sampler2DArray;
+uniform sampler2DArray uLeaf;
+in vec2 vUV; in vec4 vM;
+void main() { if (vM.x > 9.5 && texture(uLeaf, vec3(vUV, vM.x - 10.0)).a < 0.42) discard; }
+)";
 static const char* kTreeFS = "#version 300 es\nprecision highp float;\nprecision mediump sampler2DArray;\n" ZLIGHT_COMMON R"(
 uniform sampler2DArray uLeaf; uniform sampler2DArray uBark; uniform sampler2DArray uBarkN;
 in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vM; in vec3 vTint; in vec4 vLPos;
 out vec4 oCol;
 void main() {
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
-    float sh = cloudSh(vWPos);
+    float sh = cloudSh(vWPos) * wshadowAt(vWPos, 0.6);
     vec3 amb;
     vec3 col;
     float ao = vM.y;
@@ -434,7 +476,7 @@ void main() {
     }
     vec3 L = normalize(uSunDir);
     float nl = max(dot(N, L), 0.0);
-    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
+    float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * (0.85 + 0.15 * n2);
     vec3 V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float gloss = max(max(wet * 0.35, pud), wetSand * tSand * 0.5);
@@ -587,7 +629,11 @@ uniform mat4 uInvVP; uniform vec3 uCamPos; uniform vec3 uLightDir; uniform vec3 
 uniform vec3 uZenith; uniform vec3 uFogCol; uniform float uNight; uniform float uTime;
 uniform int uSteps; uniform int uLightSteps; uniform float uCoverage; uniform float uDark;
 uniform sampler3D uNoise; uniform vec3 uMoonDir; uniform float uMoonClear;
+// regional weather (0.10.0): cloud cover / rain of the world weather field around the camera (48 km map), so it can
+// be raining under dark clouds over there and clear here. uWxHere = the map value right above the player.
+uniform sampler2D uWxMap; uniform vec4 uWxXf; uniform float uWxHere; uniform float uFrame; uniform float uUltra;
 in vec2 vNdc; out vec4 oCol;
+vec2 wxAt(vec3 p) { return texture(uWxMap, (p.xz - uWxXf.xy) / uWxXf.z + 0.5).rg; }
 const float R = 6371000.0;
 float remap(float v, float l0, float h0, float l1, float h1) { return l1 + (v - l0) * (h1 - l1) / (h0 - l0); }
 vec3 C;   // planet centre
@@ -611,6 +657,7 @@ float density(vec3 p, vec4 L, float cov0, bool detail) {
     float hf = (h - L.x) / (L.y - L.x);
     if (hf < 0.0 || hf > 1.0) return 0.0;
     vec3 w = windOf(L.w);
+    if (uWxXf.w > 0.5) cov0 = clamp(cov0 + (wxAt(p).x - uWxHere) * (L.z > 2.0 ? 0.9 : 1.0), 0.0, 1.0);
     float cov = weather(p, w, L.z, cov0);
     if (cov < 0.01) return 0.0;
     float prof = smoothstep(0.0, 0.07, hf) * smoothstep(1.0, 0.2 + 0.6 * cov, hf);
@@ -623,7 +670,13 @@ float density(vec3 p, vec4 L, float cov0, bool detail) {
     vec3 dn = texture(uNoise, (p + w * 1.6) * 0.0019 * L.z).gba;
     float df = dn.x * 0.625 + dn.y * 0.25 + dn.z * 0.125;
     df = mix(df, 1.0 - df, clamp(hf * 3.0, 0.0, 1.0));
-    return clamp(remap(d, df * 0.32, 1.0, 0.0, 1.0), 0.0, 1.0);
+    float e = df * 0.32;
+    if (uUltra > 0.5) {   // ultra: a second, finer erosion octave, swirled by the first (wispy, torn edges like photos)
+        vec3 dn2 = texture(uNoise, (p + w * 2.1) * 0.0071 * L.z + dn * 0.35).gba;
+        float df2 = dn2.x * 0.5 + dn2.y * 0.3 + dn2.z * 0.2;
+        e += mix(df2, 1.0 - df2, clamp(hf * 2.0, 0.0, 1.0)) * 0.14 * (1.0 - d);
+    }
+    return clamp(remap(d, e, 1.0, 0.0, 1.0), 0.0, 1.0);
 }
 float hg(float mu, float g) { float g2 = g * g; return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * mu, 1.5); }   // x 4 pi
 // march one volumetric layer, front to back, adding into acc / T
@@ -632,13 +685,18 @@ void march(vec3 ro, vec3 d, vec4 L, float cov, int steps, float jit, float ph, i
     tHit = t0;
     if (t1 <= 0.0 || t0 > 160000.0) return;
     t1 = min(t1, t0 + (L.y - L.x) * 6.0 + 2000.0);
-    float dt = (t1 - t0) / float(steps);
+    float span = t1 - t0, dt = span / float(steps);
     float t = t0 + dt * jit;
+    // camera inside the layer (on a mountain in the low clouds): samples packed near the eye (quadratic spacing), so
+    // the cloud right around you is not cut into big blocks by 300 m steps
+    float ra = alt(ro);
+    bool inside = ra > L.x - 50.0 && ra < L.y + 50.0;
     vec3 Ld = normalize(uLightDir);
     const float sigma = 0.032;
     float fade = exp(-max(t0 - 3000.0, 0.0) / 30000.0);       // aerial perspective
     for (int i = 0; i < 96; ++i) {
         if (i >= steps || T < 0.02) break;
+        if (inside) { float u = (float(i) + jit) / float(steps); t = t0 + span * u * u; dt = max(span * 2.0 * u / float(steps), 4.0); }
         vec3 p = ro + d * t;
         float den = density(p, L, cov, true);
         if (den > 0.002) {
@@ -654,12 +712,14 @@ void march(vec3 ro, vec3 d, vec4 L, float cov, int steps, float jit, float ph, i
             float powder = 1.0 - exp(-den * 18.0);
             float hf = clamp((alt(p) - L.x) / (L.y - L.x), 0.0, 1.0);
             vec3 amb = mix(uFogCol * 0.45, uZenith * 1.25 + uFogCol * 0.35, hf) * (0.7 + 0.3 * hf);
-            vec3 Ls = (uLightCol * (beer * ph + ms) * mix(0.55, 1.0, powder) * 0.75 + amb) * (1.0 - 0.55 * uDark);
+            float dk = uWxXf.w > 0.5 ? max(uDark, smoothstep(0.1, 0.8, wxAt(p).y) * 0.9) : uDark;   // rain clouds are dark
+            float ms2 = uUltra > 0.5 ? exp(-od * sigma * 0.06) * 0.18 : 0.0;   // ultra: a third scattering octave (soft bright cores)
+            vec3 Ls = (uLightCol * (beer * ph + ms + ms2) * mix(0.55, 1.0, powder) * 0.75 + amb) * (1.0 - 0.55 * dk);
             float tr = exp(-den * sigma * dt);
             acc += T * Ls * (1.0 - tr) * fade;
             T *= mix(1.0, tr, fade);
         }
-        t += dt;
+        if (!inside) t += dt;
     }
 }
 // thin 2D layer on a shell: returns (light, alpha)
@@ -670,8 +730,13 @@ vec4 sheet(vec3 ro, vec3 d, float h, float scale, float speed, float cov, float 
     vec3 w = windOf(speed);
     vec2 q = (p.xz + w.xz) * scale;
     q.x *= stretch;                                            // cirrus: long streaks along the jet stream
-    float n = texture(uNoise, vec3(q * 0.21, 0.13)).r * 0.6 + texture(uNoise, vec3(q * 0.63, 0.57)).g * 0.3 + texture(uNoise, vec3(q * 1.9, 0.91)).b * 0.1;
-    float a = smoothstep(0.62 - cov * 0.25, 0.86 - cov * 0.15, n);
+    // the fine octaves fade out with distance (they shimmer into pixels near the horizon); ultra adds a 4th octave
+    float far = clamp(t / 60000.0, 0.0, 1.0);
+    float n = texture(uNoise, vec3(q * 0.21, 0.13)).r * 0.6 + texture(uNoise, vec3(q * 0.63, 0.57)).g * 0.3
+            + mix(texture(uNoise, vec3(q * 1.9, 0.91)).b, 0.5, far) * 0.1;
+    if (uUltra > 0.5) n += (texture(uNoise, vec3(q * 5.3, 0.37)).a - 0.5) * 0.07 * (1.0 - far);
+    float soft = 0.24 - cov * 0.10 + far * 0.12;   // softer edges far away
+    float a = smoothstep(0.62 - cov * 0.25, 0.62 - cov * 0.25 + soft, n);
     a *= exp(-t / 140000.0);                                   // thinner toward the horizon haze
     vec3 Ls = uLightCol * (0.35 + 0.65 * ph * 0.25) * 0.9 + uZenith * 1.1 + uFogCol * 0.3;
     return vec4(Ls * (1.0 - 0.5 * uDark), a);
@@ -684,7 +749,9 @@ void main() {
     // below the horizon dip (a little under eye level on a round planet) the ground is in the way
     float dip = -sqrt(2.0 * max(ro.y, 1.0) / R);
     if (d.y < dip - 0.004) { oCol = vec4(0.0, 0.0, 0.0, 1.0); return; }
-    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    // per-pixel jitter that changes every frame (golden ratio): the temporal pass averages it away, so there is no
+    // fixed dither pattern for the moving clouds to crawl through (the old 'pixels')
+    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + uFrame * 0.61803399);
     vec3 Ld = normalize(uLightDir);
     float mu = dot(d, Ld);
     float ph = mix(hg(mu, 0.7), hg(mu, -0.2), 0.35);
@@ -705,6 +772,32 @@ void main() {
     float clr = uMoonClear * smoothstep(0.985, 0.9965, dot(d, normalize(uMoonDir)));
     acc *= 1.0 - clr * 0.8; T = mix(T, 1.0, clr * 0.8);
     oCol = vec4(sqrt(acc * 0.25), T);   // sqrt encode: no banding in dim night clouds
+}
+)";
+
+// temporal resolve for the clouds: this frame's (jittered, low resolution) clouds blended with last frame's result,
+// reprojected by view direction (clouds are far away). The history is clamped to the colour range around the pixel
+// in this frame, so fast-moving clouds don't smear.
+static const char* kCloudTAAFS = R"(#version 300 es
+precision highp float;
+uniform sampler2D uCur; uniform sampler2D uHist; uniform mat4 uInvVP; uniform mat4 uPrevVP; uniform vec2 uTexel; uniform float uBlend;
+in vec2 vNdc; out vec4 oCol;
+void main() {
+    vec2 uv = vNdc * 0.5 + 0.5;
+    vec4 c = texture(uCur, uv);
+    vec4 mn = c, mx = c;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (i == 0 && j == 0) continue;
+        vec4 s = texture(uCur, uv + vec2(float(i), float(j)) * uTexel);
+        mn = min(mn, s); mx = max(mx, s);
+    }
+    vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
+    vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+    vec4 pc = uPrevVP * vec4(d, 0.0);
+    vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+    float ok = (pc.w > 0.0 && all(greaterThan(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) ? uBlend : 0.0;
+    vec4 h = clamp(texture(uHist, puv), mn - 0.02, mx + 0.02);
+    oCol = mix(c, h, ok);
 }
 )";
 
@@ -827,7 +920,10 @@ void main() {
     col += night + sunDisc;
     // volumetric clouds (reduced-resolution pass): sky * transmittance + in-scattered light
     if (uClouds > 0.5) {
-        vec4 c = texture(uCloudTex, vNdc * 0.5 + 0.5);
+        // smooth upsample (5 taps): no blocky texels from the reduced-resolution cloud pass
+        vec2 cuv = vNdc * 0.5 + 0.5, ct = 0.5 / vec2(textureSize(uCloudTex, 0));
+        vec4 c = texture(uCloudTex, cuv) * 0.4 + (texture(uCloudTex, cuv + vec2(ct.x, ct.y)) + texture(uCloudTex, cuv + vec2(-ct.x, ct.y))
+               + texture(uCloudTex, cuv + vec2(ct.x, -ct.y)) + texture(uCloudTex, cuv - ct)) * 0.15;
         col = col * c.a + c.rgb * c.rgb * 4.0;
     }
     if (uMoonOn > 0.5) {   // the Moon (NASA LRO colour map), never hidden by the clouds; full, a little limb-darkened
@@ -1214,7 +1310,7 @@ void main() {
     float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
     float nl = dot(N, L);
-    float sh = shadowAt(vLPos, nl) * cloudSh(vWPos);
+    float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
     float wrap = max(nl * 0.6 + 0.4, 0.0);
     float trans = pow(max(dot(V, -L), 0.0), 4.0) * 0.6 * vT;          // sun shining through the blades
     vec3 amb = mix(uGndCol, uSkyCol, 0.75);
@@ -1248,6 +1344,48 @@ void main() {
     float ring = smoothstep(0.93, 0.965, r) * (1.0 - smoothstep(0.975, 1.0, r));
     vec3 col = mix(m, vec3(0.92), ring * 0.8);
     oCol = vec4(col, uAlpha * edge * mix(0.85, 1.0, ring));
+}
+)";
+
+// ---------------------------------------------------------------- map screen: tile quads and the weather radar layer
+static const char* kMapVS = R"(#version 300 es
+uniform vec2 uScreen; uniform vec4 uRect; uniform vec4 uWRect;
+out vec2 vUV; out vec2 vW;
+void main() {
+    vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    vUV = p; vW = uWRect.xy + p * uWRect.zw;
+    vec2 s = uRect.xy + p * uRect.zw;
+    gl_Position = vec4(s.x / uScreen.x * 2.0 - 1.0, 1.0 - s.y / uScreen.y * 2.0, 0.0, 1.0);
+}
+)";
+static const char* kMapFS = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uTex; uniform float uAlpha;
+in vec2 vUV; in vec2 vW; out vec4 oCol;
+void main() { oCol = vec4(texture(uTex, vUV).rgb, uAlpha); }
+)";
+// weather radar: rain as the usual radar colours (green - yellow - orange - red), cloud as soft white, fog banks as
+// lilac grey, summer heat as a warm orange wash, all from the same weather field the sky uses
+static const char* kMapWxFS = R"(#version 300 es
+precision highp float;
+uniform sampler2D uWx; uniform vec4 uWxXf; uniform float uAlpha; uniform float uTime;
+in vec2 vUV; in vec2 vW; out vec4 oCol;
+void main() {
+    vec2 uv = (vW - uWxXf.xy) / uWxXf.z + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { oCol = vec4(0.0); return; }
+    vec4 w = texture(uWx, uv);
+    float cover = clamp((w.r - 0.04) / 0.9, 0.0, 1.0);
+    vec4 c = vec4(1.0, 1.0, 1.0, smoothstep(0.25, 0.9, cover) * 0.28);
+    c = mix(c, vec4(0.80, 0.74, 0.88, 0.45), smoothstep(0.3, 0.8, w.b));
+    c = mix(c, vec4(1.0, 0.55, 0.15, 0.22), smoothstep(0.4, 0.9, w.a) * (1.0 - c.a));
+    float r = w.g;
+    if (r > 0.08) {
+        vec3 rc = r < 0.35 ? mix(vec3(0.15, 0.75, 0.25), vec3(0.10, 0.55, 0.15), (r - 0.08) / 0.27)
+                : r < 0.6 ? mix(vec3(0.95, 0.90, 0.15), vec3(1.0, 0.65, 0.10), (r - 0.35) / 0.25)
+                : mix(vec3(1.0, 0.40, 0.08), vec3(0.85, 0.08, 0.10), clamp((r - 0.6) / 0.3, 0.0, 1.0));
+        c = vec4(rc, mix(0.45, 0.75, smoothstep(0.08, 0.6, r)));
+    }
+    oCol = vec4(c.rgb, c.a * uAlpha);
 }
 )";
 
