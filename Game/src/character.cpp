@@ -9,6 +9,7 @@
 #include "character.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 struct Rd {
@@ -119,7 +120,43 @@ static void Spring(float& x, float& v, float target, float omega, float dt)
     x = detX * det; v = detV * det;
 }
 
-void Animator::Bind(const ZModel& m)
+bool ZLoadClip(ZClip& c, const uint8_t* data, size_t size)
+{
+    Rd r{ data, data + size };
+    char mg[4]; if (!r.bytes(mg, 4) || std::memcmp(mg, "ZANM", 4) != 0) return false;
+    int32_t nb = 0, ns = 0; float stride = 0, leg = 0;
+    if (!r.bytes(&nb, 4) || !r.bytes(&ns, 4) || !r.bytes(&stride, 4) || !r.bytes(&leg, 4) || nb <= 0 || nb > 64 || ns <= 1 || ns > 1024) return false;
+    c.tracks.assign(nb, {}); c.samples = ns; c.stride = stride; c.legLen = leg;
+    for (auto& t : c.tracks) {
+        char nm[16]; float d[3];
+        if (!r.bytes(nm, 16) || !r.bytes(d, 12)) return false;
+        t.bone.assign(nm, strnlen(nm, 16)); t.bindDir = V3(d[0], d[1], d[2]);
+        t.q.resize(ns);
+        for (auto& q : t.q) { float f[4]; if (!r.bytes(f, 16)) return false; q = { f[0], f[1], f[2], f[3] }; }
+    }
+    c.root.resize(ns);
+    for (auto& p : c.root) { float f[3]; if (!r.bytes(f, 12)) return false; p = V3(f[0], f[1], f[2]); }
+    return true;
+}
+
+static Q qnlerp(Q a, Q b, float t)
+{
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) b = { -b.x, -b.y, -b.z, -b.w };
+    Q r{ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t };
+    const float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    return { r.x / l, r.y / l, r.z / l, r.w / l };
+}
+// model-space deltas of every clip track at phase ph (0..1)
+static void SampleClip(const ZClip& c, const std::vector<Q>& align, float ph, std::vector<Q>& delta, V3* root)
+{
+    const float u = (ph - std::floor(ph)) * c.samples;
+    const int k0 = (int)u % c.samples, k1 = (k0 + 1) % c.samples; const float t = u - std::floor(u);
+    delta.resize(c.tracks.size());
+    for (size_t i = 0; i < c.tracks.size(); ++i) delta[i] = qnlerp(c.tracks[i].q[k0], c.tracks[i].q[k1], t) * align[i];
+    if (root) *root = lerp(c.root[k0], c.root[k1], t);
+}
+
+void Animator::Bind(const ZModel& m, const ZClip* runClip)
 {
     pelvis = m.bone("pelvis"); spine1 = m.bone("spine_01"); spine2 = m.bone("spine_02"); spine3 = m.bone("spine_03");
     neck = m.bone("neck_01"); head = m.bone("head");
@@ -143,6 +180,53 @@ void Animator::Bind(const ZModel& m)
         if (hand[s] >= 0) role[hand[s]] = R_HAND;
     }
     if (thigh[0] >= 0 && foot[0] >= 0) legLen = len(T3(m.bones[thigh[0]].rest) - T3(m.bones[foot[0]].rest));
+    // ---- clip retarget setup
+    run = nullptr; clipBone.clear(); clipParent.clear(); clipAlign.clear();
+    if (!runClip || runClip->tracks.empty()) return;
+    for (const auto& t : runClip->tracks) {
+        const int b = m.bone(t.bone.c_str());
+        clipBone.push_back(b);
+        // pelvis: use the rotation as is; other bones: first point our rest bone along the source bind bone
+        clipAlign.push_back(b >= 0 && t.bone != "pelvis" ? fromTo(boneDir(m.bones[b]), t.bindDir) : Q());
+    }
+    for (size_t i = 0; i < clipBone.size(); ++i) {
+        int p = -1;
+        if (clipBone[i] >= 0)
+            for (size_t j = 0; j < clipBone.size(); ++j) if (clipBone[j] == m.bones[clipBone[i]].parent) p = (int)j;
+        clipParent.push_back(p);
+    }
+    run = runClip;
+    clipScale = legLen / std::max(0.3f, runClip->legLen);
+    // lift: the lowest the ankles ever get over the cycle must not go below the rest ankle height
+    clipLift = -1e9f;
+    std::vector<Q> d;
+    auto track = [&](int bone) { for (size_t i = 0; i < clipBone.size(); ++i) if (clipBone[i] == bone) return (int)i; return -1; };
+    const int tp = track(pelvis);
+    for (int k = 0; k < runClip->samples; ++k) {
+        V3 root; SampleClip(*runClip, clipAlign, (float)k / runClip->samples, d, &root);
+        const Q dp = tp >= 0 ? d[tp] : Q();
+        float lowest = 1e9f;
+        for (int s = 0; s < 2; ++s) {
+            const int ti = track(thigh[s]), tc = track(calf[s]);
+            if (ti < 0 || tc < 0 || pelvis < 0) continue;
+            const V3 P = T3(m.bones[pelvis].rest), H = T3(m.bones[thigh[s]].rest), K = T3(m.bones[calf[s]].rest), A = restAnkle[s];
+            const V3 h = P + qrot(dp, H - P), kn = h + qrot(d[ti], K - H), an = kn + qrot(d[tc], A - K);
+            lowest = std::min(lowest, an.y + root.y * clipScale);
+        }
+        if (lowest < 1e8f) clipLift = std::max(clipLift, restAnkle[0].y - lowest);
+    }
+    if (clipLift < -1e8f) clipLift = 0;
+}
+
+// Where the thumb should point for a forearm / hand along d: forward when the arm hangs, tipping up as the
+// elbow bends the forearm forward (run), so it stays perpendicular to the bone and never flips backwards.
+static V3 ThumbAim(V3 d, V3 fwd, V3 up, float cold)
+{
+    const float e = std::atan2(dot(d, fwd), std::max(0.05f, -dot(d, up)));   // 0 hanging, ~90 deg forearm level
+    V3 t = fwd * std::cos(e) + up * std::sin(e);
+    t = lerp(t, up, cold * 0.7f);
+    t = t - d * dot(t, d);
+    return len(t) > 1e-5f ? norm(t) : V3();
 }
 
 void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
@@ -219,7 +303,8 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     else s.mood = MOOD_CALM;
 
     // ------------------------------------------------------------------ gait
-    const float freq = lerpf(0.0f, 0.82f + 0.12f * v, walkW) + runW * 0.25f;
+    float freq = lerpf(0.0f, 0.82f + 0.12f * v, walkW) + runW * 0.25f;
+    if (run) freq = lerpf(freq, v / std::max(0.5f, run->stride * clipScale), runW);   // feet don't slide on the DayZ run
     s.phase += freq * dt; s.phase -= std::floor(s.phase);
     const float stepLen = freq > 0.05f ? v / (2.f * freq) : 0.f;
     const float A = std::asin(clampf(stepLen * 0.5f / std::max(0.5f, legLen), 0.f, 0.75f)) * walkW;   // thigh amplitude
@@ -298,6 +383,25 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             qm[clav[side]] = qaxis(Z, sg * (rad(0.9f) * breathe * (1.f + exW) + rad(7.f) * coldW + rad(9.f) * s.startle + rad(6.f) * roll)) *
                              qaxis(Y, -sg * rad(6.f) * roll * std::cos(PI * s.fidgetT));
         }
+    }
+
+    // ------------------------------------------------------------------ DayZ run (legs, pelvis, spine), blended in with speed
+    const float clipW = run ? runW * walkW : 0.f;
+    if (clipW > 0.001f) {
+        std::vector<Q> d; V3 croot;
+        SampleClip(*run, clipAlign, s.phase, d, &croot);
+        for (size_t i = 0; i < d.size(); ++i) {
+            const int b = clipBone[i]; if (b < 0) continue;
+            Q local = clipParent[i] >= 0 ? qconj(d[clipParent[i]]) * d[i] : d[i];
+            // keep the look-around and turn lean on top of the clip in the torso
+            if (b == spine3 || b == spine2) local = qaxis(Y, s.lookYaw * 0.1f) * local;
+            // the source chest lurches like the zombie it was made for: legs + pelvis full, spine only partly
+            const float bw = (b == spine1 || b == spine2 || b == spine3) ? 0.4f : 1.f;
+            qm[b] = qnlerp(qm[b], local, clipW * bw);
+        }
+        V3 rr = croot * clipScale; rr.x *= 0.6f;   // less side-to-side than the source
+        rr.y += clipLift - s.drop;
+        root = lerp(root, rr, clipW);
     }
 
     // ------------------------------------------------------------------ FK pass (reference) + constrained pass
@@ -396,10 +500,10 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                 const V3 d = Dir(w[i]);
                 const M4 hw = w[i] * m.bones[hI].localRest;
                 V3 th = T3(hw * m.bones[thumb[side]].localRest) - T3(hw); th = th - d * dot(th, d);
-                V3 wantT = lerp(tFwd, tUp, coldW * 0.7f); wantT = wantT - d * dot(wantT, d);
+                V3 wantT = ThumbAim(d, tFwd, tUp, coldW);
                 if (len(th) > 1e-5f && len(wantT) > 1e-5f) {
-                    th = norm(th); wantT = norm(wantT);
-                    const float ang = std::atan2(dot(cross(th, wantT), d), dot(th, wantT));
+                    th = norm(th);
+                    const float ang = clampf(std::atan2(dot(cross(th, wantT), d), dot(th, wantT)), rad(-160.f), rad(160.f));
                     RotAbout(w[i], qaxis(d, ang * 0.5f));
                 }
             }
@@ -419,10 +523,11 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             if (thumb[side] >= 0) {
                 const V3 d = Dir(w[i]);
                 V3 th = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]); th = th - d * dot(th, d);
-                V3 wantT = lerp(tFwd, tUp, coldW * 0.7f); wantT = wantT - d * dot(wantT, d);
+                V3 wantT = ThumbAim(d, tFwd, tUp, coldW);
                 if (len(th) > 1e-5f && len(wantT) > 1e-5f) {
-                    th = norm(th); wantT = norm(wantT);
-                    const float ang = std::atan2(dot(cross(th, wantT), d), dot(th, wantT));
+                    th = norm(th);
+                    // the forearm already took half: the wrist only finishes it, never more than 70 deg
+                    const float ang = clampf(std::atan2(dot(cross(th, wantT), d), dot(th, wantT)), rad(-70.f), rad(70.f));
                     RotAbout(w[i], qaxis(d, ang));
                 }
                 V3 th2 = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]);

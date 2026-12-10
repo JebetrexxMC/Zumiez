@@ -1,13 +1,30 @@
 # Zumiez
 
-A native Android 3D game. It has realistic characters (about 300,000 vertices each at Ultra detail), an endless terrain-only open world with a 24-hour day/night cycle and clouds, a menu screen on an empty black background, a touch joystick, drag-to-look, and third-person (over the shoulder) and first-person cameras.
+A native Android 3D game. It has realistic characters (about 300,000 vertices each at Ultra detail), an endless terrain-only open world with streamed grass, sun rays, a 24-hour day/night cycle and clouds, survival stats, a hotbar and inventory, a radar, a menu screen on an empty black background, a touch joystick, drag-to-look, and third-person (over the shoulder) and first-person cameras.
 
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
+![HUD, grass and radar](Docs/screenshots/hud.jpg)
+![Sunrise rays](Docs/screenshots/sunrise.jpg)
+![Inventory](Docs/screenshots/inventory.jpg)
 ![In game](Docs/screenshots/game_idle.jpg)
 ![First person](Docs/screenshots/game_fpp.jpg)
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.3.0
+
+- **Grass**: instanced, wind-animated grass in 7 height variants (12 cm lawn to 1 m seeded meadow grass with golden tips). It grows in patches, leaves bare spots, stays off rock and snow and bends away from the player. Grass is streamed in 16 m tiles around the player, with full density near you and a smooth fade further out. New settings in Graphics: **Grass quality** (Off / Low / Medium / High / Ultra) and **Grass distance** (30 / 60 / 100 / 150 m).
+- **Sun rays**: light shafts from the sun stream past hills, grass blades and the character. They are strongest at sunrise and sunset. Setting: **Sun rays** (Off / Low / High).
+- **New HUD** (based on the reference images):
+  - Top-right: icon-only buttons (switch character, TPP / FPP, pause) in a row, with a rotating **radar** minimap under them (terrain colours, hillshade, 10 m contour lines, player arrow and a north marker).
+  - Bottom-right: **temperature, energy, food, blood, hydration and health** icons, each filled from the bottom by its level (white, then yellow below 40% and red below 20%; temperature turns blue when cold and red when hot). Above them is the stamina bar with a sprint icon, with no text.
+  - The joystick is a plain white ring and knob. The hint text and the mood label were removed. The clock stays at the top-left.
+- **Hotbar**: 7 item slots plus the **=** slot that opens the inventory. Tap a slot to select it and tap it again to use the item.
+- **Inventory**: a transparent overlay with 10 tabs on the left (Backpack is active, the other 9 are locked: "coming soon"). There is a player panel with your character floating in 3D (drag to rotate) and all your stats, an 8 x 4 backpack grid, the hotbar row, item details and a USE button. Tap an item, then tap another slot to move, swap or stack it.
+- **Survival**: hydration and food drain over time (faster when running). Energy follows effort. Body temperature follows the environment (cold nights and snowy peaks), and being cold makes the character shiver. Blood regenerates when you are fed. Health drops from dehydration, starvation, hypothermia or blood loss. If it reaches zero you die and can respawn. Items: water bottle, apple, canned beans, bandage. Stats and items are saved.
+- **DayZ RTM run animation**: the run now uses the `zmbErcSprint9.rtm` clip from [JebetrexxMC/DayZ-Source](https://github.com/JebetrexxMC/DayZ-Source), retargeted to our skeleton (pelvis, spine and legs; arms stay procedural). Settings > Gameplay > **Run animation** switches between DayZ RTM and the procedural run. Walk and idle stay procedural: that repository only has zombie, dog and melee clips, and the erect zombie sprint is the only one with a human-looking gait (the zombie walks are shuffles).
+- **Hand twist fixed**: while running, the hands no longer twist backwards. The thumb target now follows the elbow bend, and the forearm / wrist twist is limited.
 
 ## What's new in 0.2.0
 
@@ -42,12 +59,13 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 - **Controls**:
   - Left joystick: moves relative to the camera (in first person: forward, back and strafe). Push the stick fully to run.
   - Drag on the right side to look around.
-  - **TPP / FPP** switches the camera. **CHAR** switches character. **II** pauses (Resume / Settings / Main Menu). The Android back button also works.
-- **HUD**: clock, mood and stamina bar.
+  - Top-right icons: switch character, TPP / FPP camera, pause (Resume / Settings / Main Menu). The Android back button also works (it closes the inventory).
+  - Hotbar: tap to select, tap again to use. **=** opens the inventory.
+- **HUD**: clock, icon buttons, radar, hotbar, survival stats and stamina bar (see 0.3.0 above).
 - **Settings**:
-  - Graphics: resolution scale, level of detail (Low / High / Ultra), shadows, anti-aliasing (FXAA / MSAA 2x / 4x), FPS limit, V-sync, world streaming (450 m / 1 km / 2 km / 4.5 km), brightness, contrast, saturation.
+  - Graphics: resolution scale, level of detail (Low / High / Ultra), shadows, anti-aliasing (FXAA / MSAA 2x / 4x), FPS limit, V-sync, world streaming (450 m / 1 km / 2 km / 4.5 km), grass quality, grass distance, sun rays, brightness, contrast, saturation.
   - Controls: look sensitivity, invert Y, joystick size, left-handed layout.
-  - Gameplay: default view (TPP / FPP), TPP shoulder, head bob, field of view, FPS counter, day length, new game start time (morning / noon / evening / night), clouds.
+  - Gameplay: default view (TPP / FPP), TPP shoulder, head bob, field of view, FPS counter, day length, new game start time (morning / noon / evening / night), clouds, run animation (procedural / DayZ RTM).
   - Audio: coming soon.
   - Buttons: SAVE CHANGES, RESET TO DEFAULT, DISCARD CHANGES.
 
@@ -55,8 +73,10 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 
 | Path | What it is |
 |---|---|
-| `Game/src` | C++17 game: `main.cpp` (app, rendering, screens, input), `character.*` (mesh loader and animation), `terrain.h`, `ui.*`, `shaders.h` |
-| `Game/assets` | Data packed into the APK: `.zmesh` characters, textures, Oswald font |
+| `Game/src` | C++17 game: `main.cpp` (app, rendering, screens, HUD, inventory, input), `character.*` (mesh loader, animation, RTM clip playback), `terrain.h`, `grass.h`, `ui.*`, `shaders.h` |
+| `Game/assets` | Data packed into the APK: `.zmesh` characters, textures, Oswald font, `ui/icons.png`, `anim/dayz_run.zanim` |
+| `Tools/dayz` | `rtm.py` (DayZ / Arma `RTM_0101` reader) and `rtm2zanim.py` (retargets an RTM clip to the game's `.zanim` format) |
+| `Tools/ui/make_icons.py` | Builds the HUD icon sheet from Material Symbols |
 | `Game/build.sh` | Builds and signs `dist/Zumiez.apk` |
 | `Game/tools/posetest.cpp` | Desktop tool: poses a character with the game's animator and writes an OBJ |
 | `Game/tools/host` | Desktop harness that renders the real game screens offscreen with Mesa (the screenshots above) |
@@ -92,9 +112,22 @@ For each character the script:
 - The game uses the Android NDK directly (NativeActivity + OpenGL ES 3) and has no engine dependency. The Unreal Engine source repository could not be accessed from the build environment (GitHub returns 403 because of the EpicGames organization's access rules), and building Unreal for Android isn't practical there. The rigged `.glb` characters in `Assets/Characters` import straight into Unreal Engine or Blender if you want to move to Unreal later.
 - Audio isn't implemented yet.
 
+## DayZ RTM notes
+
+The RTM files in DayZ-Source are `RTM_0101` clips: a header, the bone names, then for each frame a phase and a 4x3 model-space matrix per bone. `Tools/dayz/rtm2zanim.py` recovers each joint position from the matrices, removes the root yaw, aligns the cycle so that phase 0 is the left foot forward, averages the 3 cycles of the sprint into 32 samples and writes bone directions relative to the Arma bind pose. The game then maps those onto its own rest pose, scales the stride to the character's leg length and blends the clip in by speed.
+
+```bash
+gh api -H "Accept: application/vnd.github.raw" repos/JebetrexxMC/DayZ-Source/contents/Legacy/dayz_anim/zmb/zmbErcSprint9.rtm > zmbErcSprint9.rtm
+python3 Tools/dayz/rtm2zanim.py Game/assets/anim/dayz_run.zanim zmbErcSprint9.rtm 3
+```
+
+The DayZ Mod animation data belongs to Bohemia Interactive. Its assets are usually released under the Arma Public License Share Alike (non-commercial), and the DayZ-Source repository has no license file, so check the terms before any commercial use.
+
 ## Credits
 
 - Human models, clothes, hair and skin: [MakeHuman system assets](https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html), CC0. Built with [MPFB2](https://github.com/makehumancommunity/mpfb2).
 - Font: [Oswald](https://github.com/google/fonts/tree/main/ofl/oswald), SIL Open Font License (`Game/assets/fonts/OFL.txt`).
 - [stb_image, stb_truetype, stb_image_write](https://github.com/nothings/stb), public domain / MIT.
 - Android `native_app_glue`, from the Android NDK (Apache 2.0).
+- HUD icons: [Material Symbols](https://github.com/google/material-design-icons), Apache 2.0.
+- Run animation: DayZ Mod `zmbErcSprint9.rtm` (Bohemia Interactive), from [JebetrexxMC/DayZ-Source](https://github.com/JebetrexxMC/DayZ-Source).

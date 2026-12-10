@@ -4,6 +4,8 @@
 #include "character.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cmath>
 #include <vector>
 int main(int argc, char** argv)
 {
@@ -14,7 +16,15 @@ int main(int argc, char** argv)
     ZModel m; std::string err;
     if (!ZLoad(m, d.data(), d.size(), &err)) { std::printf("load: %s\n", err.c_str()); return 3; }
     std::printf("bones %zu parts %zu verts %zu tris %zu height %.2f\n", m.bones.size(), m.parts.size(), m.vertexCount, m.triCount, m.height);
-    Animator a; a.Bind(m);
+    ZClip clip; bool hasClip = false;
+    if (const char* cp = getenv("ZCLIP")) {
+        FILE* cf = std::fopen(cp, "rb"); std::vector<uint8_t> cd;
+        if (cf) { std::fseek(cf, 0, SEEK_END); cd.resize(std::ftell(cf)); std::fseek(cf, 0, SEEK_SET); if (std::fread(cd.data(), 1, cd.size(), cf) != cd.size()) cd.clear(); std::fclose(cf); }
+        hasClip = !cd.empty() && ZLoadClip(clip, cd.data(), cd.size());
+        std::printf("clip %s: %s\n", cp, hasClip ? "ok" : "FAILED");
+    }
+    Animator a; a.Bind(m, hasClip ? &clip : nullptr);
+    if (hasClip) std::printf("clip scale %.3f lift %.3f stride %.2f\n", a.clipScale, a.clipLift, clip.stride);
     std::printf("legLen %.3f\n", a.legLen);
     AnimState s; s.speed = std::atof(argv[3]);
     Pose p;

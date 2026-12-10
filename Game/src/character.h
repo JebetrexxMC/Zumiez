@@ -66,6 +66,17 @@ struct Pose {
     V3 rootOffset;           // pelvis bob, applied by the skeleton
 };
 
+// Retargeted loop converted from a DayZ Mod RTM (Tools/dayz/rtm2zanim.py): per bone a model-space rotation track
+// (bind -> animated, our axes) and the source bind direction, plus a hip-centre track. Phase 0 = left foot forward.
+struct ZClip {
+    struct Track { std::string bone; V3 bindDir; std::vector<Q> q; };
+    std::vector<Track> tracks;
+    std::vector<V3> root;
+    int samples = 0;
+    float stride = 1, legLen = 0.84f;   // metres per cycle and source leg length (source units)
+};
+bool ZLoadClip(ZClip& c, const uint8_t* data, size_t size);
+
 struct Animator {
     // resolved bone indices
     int pelvis = -1, spine1 = -1, spine2 = -1, spine3 = -1, neck = -1, head = -1;
@@ -76,7 +87,12 @@ struct Animator {
     std::vector<int8_t> role;          // per bone: what constraint applies
     float legLen = 0.9f;
     V3 restAnkle[2];
-    void Bind(const ZModel& m);
+    // DayZ run clip (optional)
+    const ZClip* run = nullptr;
+    std::vector<int> clipBone, clipParent;   // per track: our bone, index of the parent's track (-1 none)
+    std::vector<Q> clipAlign;                // per track: our rest direction -> source bind direction
+    float clipScale = 1, clipLift = 0;
+    void Bind(const ZModel& m, const ZClip* runClip = nullptr);
     // Advances the gait / behaviour and builds the pose.
     void Update(const ZModel& m, AnimState& s, float dt, Pose& out) const;
 };

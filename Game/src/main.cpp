@@ -1,7 +1,7 @@
 // Zumiez - native Android game (NativeActivity, OpenGL ES 3.0).
 // Main menu (Play / New Game / Settings / Quit) on an empty black background, character select, settings,
-// a terrain-only open world, realistic MakeHuman-based characters (>100k vertices each) with procedural
-// human animation, a virtual joystick, drag-to-look and a free camera.
+// a terrain-only open world with streamed grass and sun rays, realistic MakeHuman-based characters (>100k vertices each)
+// with procedural + DayZ RTM animation, survival stats, a hotbar + inventory, a radar and touch controls.
 #include <android_native_app_glue.h>
 #include <android/asset_manager.h>
 #include <android/window.h>
@@ -31,6 +31,7 @@
 #include "character.h"
 #include "terrain.h"
 #include "ui.h"
+#include "grass.h"
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
@@ -40,7 +41,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.2.0";
+static const char* kVersion = "v0.3.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -70,11 +71,15 @@ struct Settings {
     int startTime = 0;     // new game: 0 morning, 1 noon, 2 evening, 3 night
     int clouds = 1;
     float fov = 0.5f; int showFps = 0;
+    int anim = 1;          // run animation: 0 procedural, 1 DayZ RTM (retargeted)
+    int grassQ = 2;        // grass quality: 0 off, 1 low, 2 medium, 3 high, 4 ultra
+    int grassDist = 1;     // grass streaming distance: 30 / 60 / 100 / 150 m
+    int rays = 2;          // sun rays: 0 off, 1 low, 2 high
 };
 
 
 // ============================================================================ app state
-enum class Screen { Menu, CharSelect, Settings, Game, Pause };
+enum class Screen { Menu, CharSelect, Settings, Game, Pause, Inventory };
 
 struct Pointer { int id; float sx, sy, x, y, lx, ly; int role; double t0; float moved; };
 enum { ROLE_UI = 0, ROLE_JOY = 1, ROLE_LOOK = 2 };
@@ -87,7 +92,22 @@ struct GpuModel {
     bool ok = false;
 };
 
+// ---- survival items
+enum { IT_NONE = 0, IT_WATER, IT_APPLE, IT_BEANS, IT_BANDAGE, IT_COUNT };
+struct ItemInfo { const char* name; const char* desc; int icon; int stack; };
+static const ItemInfo kItems[IT_COUNT] = {
+    { "", "", -1, 0 },
+    { "WATER BOTTLE", "Clean drinking water. +35% hydration.", 22, 3 },
+    { "APPLE", "Fresh and juicy. +15% food, +5% hydration.", 23, 5 },
+    { "CANNED BEANS", "Filling meal. +35% food.", 24, 3 },
+    { "BANDAGE", "Stops bleeding. Restores blood and health.", 25, 4 },
+};
+struct Slot { int id = 0, n = 0; };
+constexpr int kHotbar = 7, kBagCols = 8, kBagRows = 4, kBag = kBagCols * kBagRows;
+struct Stats { float hydration = 1, food = 1, energy = 1, blood = 1, health = 1, temp = 36.8f; };
+
 struct App {
+    ZClip runClip;                 // DayZ run (assets/anim/dayz_run.zanim)
     android_app* app = nullptr;
     EGLDisplay dpy = EGL_NO_DISPLAY; EGLSurface surf = EGL_NO_SURFACE; EGLContext ctx = EGL_NO_CONTEXT; EGLConfig cfg = nullptr;
     int W = 0, H = 0;
@@ -95,7 +115,10 @@ struct App {
     std::string dataDir;
 
     // GL resources
-    GLuint progSkin = 0, progShadow = 0, progTerrain = 0, progSky = 0, progPost = 0;
+    GLuint progSkin = 0, progShadow = 0, progTerrain = 0, progSky = 0, progPost = 0, progGrass = 0, progRadar = 0;
+    GLuint grassVao = 0, grassMesh = 0, grassIbo = 0; GLsizei grassIdx = 0;
+    std::unordered_map<long long, grass::Tile> grassTiles;
+    GLuint radarTex = 0; float radarX = 1e9f, radarZ = 1e9f;
     GLuint emptyVao = 0, terrainVao = 0;
     GLuint terrainIbo5[5] = { 0, 0, 0, 0, 0 }; GLsizei terrainIdx5[5] = { 0, 0, 0, 0, 0 };
     std::unordered_map<long long, terrain::Chunk> chunks;
@@ -130,7 +153,17 @@ struct App {
     std::vector<Pointer> ptrs;
     float lookDX = 0, lookDY = 0, dragDX = 0;
     int joyId = -1; float joyBaseX = 0, joyBaseY = 0, joyX = 0, joyY = 0;
-    Rect hudPause, hudCam, hudChar;
+    Rect hudPause, hudCam, hudChar, hudHot[kHotbar + 1], hudRespawn;
+    float radarCx = 0, radarCy = 0, radarR = 0;
+
+    // survival
+    Stats stats;
+    bool dead = false;
+    Slot hotbar[kHotbar], bag[kBag];
+    int hotSel = 0;                  // selected hotbar slot
+    int invSel = -1;                 // inventory selection: 0..31 bag, 32..38 hotbar
+    float invYaw = 0;
+    std::string toast; float toastT = 0;
 };
 static App g;
 
@@ -151,7 +184,8 @@ static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
-    X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i)
+    X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
+    X(grassQ, i) X(grassDist, i) X(rays, i)
 static void SaveSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "w"); if (!f) return;
@@ -178,13 +212,27 @@ static void LoadSettings()
     if (!v2) return;   // old 0.1.x file: start from the new defaults
     s.resScale = std::clamp(s.resScale, 0, 2); s.lod = std::clamp(s.lod, 0, 2); s.shadows = std::clamp(s.shadows, 0, 3); s.aa = std::clamp(s.aa, 0, 3);
     s.fps = std::clamp(s.fps, 0, 2); s.view = std::clamp(s.view, 0, 3); s.dayLen = std::clamp(s.dayLen, 0, 3); s.startTime = std::clamp(s.startTime, 0, 3);
+    s.anim = std::clamp(s.anim, 0, 1); s.grassQ = std::clamp(s.grassQ, 0, 4); s.grassDist = std::clamp(s.grassDist, 0, 3); s.rays = std::clamp(s.rays, 0, 2);
     g.set = s;
+}
+static void ResetSurvival()
+{
+    g.stats = Stats(); g.dead = false; g.hotSel = 0; g.invSel = -1;
+    for (Slot& s : g.hotbar) s = Slot();
+    for (Slot& s : g.bag) s = Slot();
+    g.hotbar[0] = { IT_WATER, 2 }; g.hotbar[1] = { IT_APPLE, 3 }; g.hotbar[2] = { IT_BEANS, 1 }; g.hotbar[3] = { IT_BANDAGE, 2 };
+    g.bag[0] = { IT_WATER, 1 }; g.bag[1] = { IT_APPLE, 2 }; g.bag[2] = { IT_BANDAGE, 1 };
 }
 static void SaveGame()
 {
-    if (g.screen != Screen::Game && g.screen != Screen::Pause && !(g.screen == Screen::Settings && g.settingsReturn == Screen::Pause)) return;
+    if (g.screen != Screen::Game && g.screen != Screen::Pause && g.screen != Screen::Inventory && !(g.screen == Screen::Settings && g.settingsReturn == Screen::Pause)) return;
     FILE* f = std::fopen(DataPath("save.txt").c_str(), "w"); if (!f) return;
-    std::fprintf(f, "%d %f %f %f %f %f %f %d %f\n", g.charIndex, g.pos.x, g.pos.z, g.yaw, g.camYaw, g.camPitch, g.tod, g.fpp ? 1 : 0, g.animState.stamina);
+    std::fprintf(f, "%d %f %f %f %f %f %f %d %f", g.charIndex, g.pos.x, g.pos.z, g.yaw, g.camYaw, g.camPitch, g.tod, g.fpp ? 1 : 0, g.animState.stamina);
+    const Stats& s = g.stats;
+    std::fprintf(f, " %f %f %f %f %f %f %d", s.hydration, s.food, s.energy, s.blood, s.health, s.temp, g.hotSel);
+    for (const Slot& sl : g.hotbar) std::fprintf(f, " %d %d", sl.id, sl.n);
+    for (const Slot& sl : g.bag) std::fprintf(f, " %d %d", sl.id, sl.n);
+    std::fprintf(f, "\n");
     std::fclose(f);
     g.hasSave = true;
 }
@@ -193,8 +241,24 @@ static bool LoadGame()
     FILE* f = std::fopen(DataPath("save.txt").c_str(), "r"); if (!f) return false;
     int c, fp = 0; float x, z, y, cy, cp, tod = 8.f, st = 1.f;
     const int nread = std::fscanf(f, "%d %f %f %f %f %f %f %d %f", &c, &x, &z, &y, &cy, &cp, &tod, &fp, &st);
+    // 0.3.0: survival stats + items (older saves start with full stats and the starting items)
+    Stats s; int hs = 0;
+    const bool hasStats = nread >= 9 && std::fscanf(f, "%f %f %f %f %f %f %d", &s.hydration, &s.food, &s.energy, &s.blood, &s.health, &s.temp, &hs) == 7;
+    Slot hb[kHotbar], bg[kBag]; bool hasItems = hasStats;
+    for (int i = 0; i < kHotbar + kBag && hasItems; ++i) {
+        Slot& sl = i < kHotbar ? hb[i] : bg[i - kHotbar];
+        if (std::fscanf(f, "%d %d", &sl.id, &sl.n) != 2) hasItems = false;
+        if (sl.id <= 0 || sl.id >= IT_COUNT || sl.n <= 0) sl = Slot();
+    }
     std::fclose(f);
     if (nread < 6 || c < 0 || c >= kRosterN) return false;
+    ResetSurvival();
+    if (hasStats) {
+        s.hydration = clampf(s.hydration, 0, 1); s.food = clampf(s.food, 0, 1); s.energy = clampf(s.energy, 0, 1);
+        s.blood = clampf(s.blood, 0, 1); s.health = clampf(s.health, 0.05f, 1); s.temp = clampf(s.temp, 30.f, 41.f);
+        g.stats = s; g.hotSel = std::clamp(hs, 0, kHotbar - 1);
+    }
+    if (hasItems) { std::copy(hb, hb + kHotbar, g.hotbar); std::copy(bg, bg + kBag, g.bag); }
     g.charIndex = c; g.pos = V3(x, 0, z); g.yaw = y; g.camYaw = cy; g.camPitch = cp;
     g.tod = nread >= 7 ? std::fmod(std::fabs(tod), 24.f) : 8.f;
     g.fpp = nread >= 8 ? fp != 0 : g.set.fppDefault == 1;
@@ -276,7 +340,11 @@ static bool LoadCharacter(int index)
         p.vcount = (uint32_t)p.idx.size();   // reused as index count from here on
         p.idx.clear(); p.idx.shrink_to_fit();
     }
-    m->anim.Bind(m->model);
+    if (g.set.anim == 1 && g.runClip.tracks.empty()) {
+        std::vector<uint8_t> cd = LoadAsset("anim/dayz_run.zanim");
+        if (cd.empty() || !ZLoadClip(g.runClip, cd.data(), cd.size())) ZERR("dayz_run.zanim: load failed (procedural run)");
+    }
+    m->anim.Bind(m->model, g.set.anim == 1 && !g.runClip.tracks.empty() ? &g.runClip : nullptr);
     m->ok = true;
     ZLOG("character %s lod%d: %zu verts %zu tris", kRoster[index].file, lod, m->model.vertexCount, m->model.triCount);
     g.character = std::move(m);
@@ -378,6 +446,7 @@ static void InitTerrain()
 }
 
 static float ViewDistance() { static const float d[4] = { 450.f, 1000.f, 2000.f, 4500.f }; return d[std::clamp(g.set.view, 0, 3)]; }
+static V3 mixc(V3 a, V3 b, float t) { return a + (b - a) * clampf(t, 0.f, 1.f); }
 static long long ChunkKey(int cx, int cz) { return ((long long)cx << 32) ^ (long long)(uint32_t)cz; }
 // detail level by distance from the player to the chunk (full detail near the player so feet + shadow match the ground)
 static int LevelFor(float d) { return d < 300.f ? 0 : d < 700.f ? 1 : d < 1500.f ? 2 : d < 3000.f ? 3 : 4; }
@@ -438,6 +507,121 @@ static void StreamTerrain(V3 p, float budgetMs)
 }
 static void FreeTerrain() { for (auto& kv : g.chunks) glDeleteBuffers(1, &kv.second.vbo); g.chunks.clear(); }
 
+// ============================================================================ grass
+static void InitGrass()
+{
+    std::vector<float> v; std::vector<uint16_t> idx;
+    grass::BuildClump(v, idx);
+    glGenVertexArrays(1, &g.grassVao); glBindVertexArray(g.grassVao);
+    glGenBuffers(1, &g.grassMesh); glBindBuffer(GL_ARRAY_BUFFER, g.grassMesh);
+    glBufferData(GL_ARRAY_BUFFER, v.size() * 4, v.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 32, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, (void*)16);
+    glGenBuffers(1, &g.grassIbo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.grassIbo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * 2, idx.data(), GL_STATIC_DRAW);
+    g.grassIdx = (GLsizei)idx.size();
+    glEnableVertexAttribArray(2); glVertexAttribDivisor(2, 1);    // per clump instance, pointer set per tile
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+static void FreeGrass() { for (auto& kv : g.grassTiles) glDeleteBuffers(1, &kv.second.vbo); g.grassTiles.clear(); }
+static float TileDist(int tx, int tz, V3 p)
+{
+    const float x0 = tx * grass::kTile, z0 = tz * grass::kTile;
+    const float ex = std::max({ x0 - p.x, 0.f, p.x - (x0 + grass::kTile) }), ez = std::max({ z0 - p.z, 0.f, p.z - (z0 + grass::kTile) });
+    return std::sqrt(ex * ex + ez * ez);
+}
+// Streams grass tiles around the player. A tile keeps a prefix of its clump sequence (in 0.6x steps), enough for its
+// distance; the draw call then uses exactly the clumps needed for the current distance, so density fades smoothly.
+static void StreamGrass(V3 p, float budgetMs)
+{
+    const grass::Quality q = grass::QualityFor(g.set.grassQ);
+    if (q.density <= 0) { if (!g.grassTiles.empty()) FreeGrass(); return; }
+    const float R = grass::DistanceFor(g.set.grassDist);
+    const int full = (int)(q.density * grass::kTile * grass::kTile);
+    const int r = (int)std::ceil(R / grass::kTile) + 1;
+    const int ptx = (int)std::floor(p.x / grass::kTile), ptz = (int)std::floor(p.z / grass::kTile);
+    struct Job { int tx, tz, count; float d; };
+    std::vector<Job> jobs;
+    for (int dz = -r; dz <= r; ++dz)
+        for (int dx = -r; dx <= r; ++dx) {
+            const int tx = ptx + dx, tz = ptz + dz;
+            const float d = TileDist(tx, tz, p);
+            if (d > R) continue;
+            const float frac = grass::Fraction(d, q.nearR);
+            const int need = std::min(full, (int)std::ceil(full * frac));
+            const float k = std::floor(std::log(std::max(frac, 1e-4f)) / std::log(0.6f));
+            const int build = std::min(full, (int)std::ceil(full * std::pow(0.6f, k)));
+            auto it = g.grassTiles.find(ChunkKey(tx, tz));
+            if (it == g.grassTiles.end()) jobs.push_back({ tx, tz, build, d - 1e5f });
+            else if (it->second.full != full || it->second.count < need) jobs.push_back({ tx, tz, build, d - 1e5f });
+            else if (it->second.count > build * 3) jobs.push_back({ tx, tz, build, d + 1e4f });   // shrink: low priority
+        }
+    for (auto it = g.grassTiles.begin(); it != g.grassTiles.end();) {
+        if (TileDist(it->second.tx, it->second.tz, p) > R + grass::kTile * 1.5f) { glDeleteBuffers(1, &it->second.vbo); it = g.grassTiles.erase(it); }
+        else ++it;
+    }
+    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.d < b.d; });
+    const double t0 = Now();
+    std::vector<float> v;
+    for (size_t k = 0; k < jobs.size(); ++k) {
+        if (budgetMs >= 0 && k > 0 && (Now() - t0) * 1000.0 > budgetMs) break;
+        const Job& j = jobs[k];
+        float ymin, ymax;
+        grass::BuildTile(j.tx, j.tz, full, j.count, v, ymin, ymax);
+        grass::Tile& t = g.grassTiles[ChunkKey(j.tx, j.tz)];
+        if (!t.vbo) glGenBuffers(1, &t.vbo);
+        t.tx = j.tx; t.tz = j.tz; t.count = j.count; t.full = full;
+        t.center = V3((j.tx + 0.5f) * grass::kTile, (ymin + ymax) * 0.5f + 0.5f, (j.tz + 0.5f) * grass::kTile);
+        t.radius = len(V3(grass::kTile * 0.5f + 0.3f, (ymax - ymin) * 0.5f + 0.8f, grass::kTile * 0.5f + 0.3f));
+        glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+        glBufferData(GL_ARRAY_BUFFER, std::max<size_t>(v.size(), 4) * 4, v.empty() ? nullptr : v.data(), GL_STATIC_DRAW);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+// ============================================================================ radar map (128 x 128 px over 400 m)
+constexpr int kRadarPx = 128; constexpr float kRadarSpan = 400.f;
+static void BuildRadar(float cx, float cz)
+{
+    std::vector<float> h((kRadarPx + 2) * (kRadarPx + 2));
+    const float step = kRadarSpan / kRadarPx, x0 = cx - kRadarSpan * 0.5f, z0 = cz - kRadarSpan * 0.5f;
+    for (int j = -1; j <= kRadarPx; ++j)
+        for (int i = -1; i <= kRadarPx; ++i) h[(j + 1) * (kRadarPx + 2) + i + 1] = terrain::heightAt(x0 + (i + 0.5f) * step, z0 + (j + 0.5f) * step);
+    auto H = [&](int i, int j) { return h[(j + 1) * (kRadarPx + 2) + i + 1]; };
+    std::vector<uint8_t> px((size_t)kRadarPx * kRadarPx * 4);
+    const V3 L = norm(V3(-0.6f, 0.7f, -0.4f));
+    for (int j = 0; j < kRadarPx; ++j)
+        for (int i = 0; i < kRadarPx; ++i) {
+            const float y = H(i, j);
+            const float sx = (H(i + 1, j) - H(i - 1, j)) / (2 * step), sz = (H(i, j + 1) - H(i, j - 1)) / (2 * step);
+            const V3 n = norm(V3(-sx, 1.f, -sz));
+            const float slope = 1.f - n.y;
+            V3 col = mixc(V3(0.20f, 0.30f, 0.14f), V3(0.34f, 0.38f, 0.20f), smooth01((y - 20.f) / 60.f));   // grass, drier higher up
+            col = mixc(col, V3(0.42f, 0.40f, 0.37f), smooth01((slope - 0.10f) / 0.08f));                  // rock on slopes
+            col = mixc(col, V3(0.85f, 0.87f, 0.90f), smooth01((y - 108.f) / 10.f));                       // snow
+            const float shade = 0.55f + 0.6f * std::max(0.f, dot(n, L));
+            col = col * shade;
+            // contour lines every 10 m (index line every 50 m)
+            const float c0 = std::floor(y / 10.f);
+            const bool line = std::floor(H(i + 1, j) / 10.f) != c0 || std::floor(H(i, j + 1) / 10.f) != c0;
+            if (line) col = col * (std::fmod(c0 + 1000.f, 5.f) < 0.5f ? 0.55f : 0.75f);
+            uint8_t* o = &px[((size_t)j * kRadarPx + i) * 4];
+            o[0] = (uint8_t)clampf(col.x * 255, 0, 255); o[1] = (uint8_t)clampf(col.y * 255, 0, 255); o[2] = (uint8_t)clampf(col.z * 255, 0, 255); o[3] = 255;
+        }
+    if (!g.radarTex) {
+        glGenTextures(1, &g.radarTex);
+        glBindTexture(GL_TEXTURE_2D, g.radarTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindTexture(GL_TEXTURE_2D, g.radarTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRadarPx, kRadarPx, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    g.radarX = cx; g.radarZ = cz;
+}
+
 static bool InitGL()
 {
     g.progSkin = LinkProgram(kSkinVS, kSkinFS);
@@ -445,12 +629,22 @@ static bool InitGL()
     g.progTerrain = LinkProgram(kTerrainVS, kTerrainFS);
     g.progSky = LinkProgram(kSkyVS, kSkyFS);
     g.progPost = LinkProgram(kPostVS, kPostFS);
+    g.progGrass = LinkProgram(kGrassVS, kGrassFS);
+    g.progRadar = LinkProgram(kRadarVS, kRadarFS);
     glGenVertexArrays(1, &g.emptyVao);
     const char* ext = (const char*)glGetString(GL_EXTENSIONS);
     if (ext && std::strstr(ext, "GL_EXT_texture_filter_anisotropic")) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &g.maxAniso);
     ZLOG("GL %s | %s", (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
-    if (!g.ui.Init(LoadAsset("fonts/Oswald.ttf"))) ZERR("font init failed");
+    {
+        std::vector<uint8_t> id = LoadAsset("ui/icons.png");
+        int iw = 0, ih = 0, n = 0;
+        uint8_t* ip = id.empty() ? nullptr : stbi_load_from_memory(id.data(), (int)id.size(), &iw, &ih, &n, 1);
+        if (!ip) ZERR("ui/icons.png: decode failed");
+        if (!g.ui.Init(LoadAsset("fonts/Oswald.ttf"), ip, iw, ih)) ZERR("font init failed");
+        if (ip) stbi_image_free(ip);
+    }
     InitTerrain();
+    InitGrass();
     CreateShadowMap();
     return true;
 }
@@ -517,7 +711,6 @@ static void UploadBones(GLuint prog, const Pose& p)
 }
 
 // 24 hour cycle: sun path (rises ~6:00 in the east, highest at noon toward the south, sets ~18:00), moon opposite.
-static V3 mixc(V3 a, V3 b, float t) { return a + (b - a) * clampf(t, 0.f, 1.f); }
 static void ComputeEnv(float tod)
 {
     App::Env& e = g.env;
@@ -707,6 +900,32 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glDrawElements(GL_TRIANGLES, g.terrainIdx5[c.level], GL_UNSIGNED_INT, nullptr);
         }
         glBindVertexArray(0);
+        if (!g.grassTiles.empty()) {
+            const grass::Quality q = grass::QualityFor(g.set.grassQ);
+            const float R = grass::DistanceFor(g.set.grassDist);
+            glDisable(GL_CULL_FACE);
+            glUseProgram(g.progGrass);
+            SetLightUniforms(g.progGrass, v, lightVP, false);
+            glUniform3f(glGetUniformLocation(g.progGrass, "uPlayer"), g.pos.x, g.pos.y, g.pos.z);
+            glUniform1f(glGetUniformLocation(g.progGrass, "uTime"), (float)std::fmod(g.skyTime, 10000.0));
+            glUniform1f(glGetUniformLocation(g.progGrass, "uFar"), R);
+            const GLint uW = glGetUniformLocation(g.progGrass, "uWidthMul");
+            glBindVertexArray(g.grassVao);
+            for (const auto& kv : g.grassTiles) {
+                const grass::Tile& t = kv.second;
+                const float d = TileDist(t.tx, t.tz, g.pos);
+                if (d > R || t.count <= 0 || !SphereVisible(v.vp, t.center, t.radius)) continue;
+                const int n = std::min(t.count, (int)std::ceil(t.full * grass::Fraction(d, q.nearR)));
+                if (n <= 0) continue;
+                glUniform1f(uW, std::min(3.f, std::sqrt((float)t.full / n)));
+                glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+                glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 16, (void*)0);
+                glDrawElementsInstanced(GL_TRIANGLES, g.grassIdx, GL_UNSIGNED_SHORT, nullptr, n);
+            }
+            glBindVertexArray(0);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glEnable(GL_CULL_FACE);
+        }
     }
 
     glUseProgram(g.progSkin);
@@ -753,6 +972,32 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     glUniform1f(glGetUniformLocation(g.progPost, "uContrast"), g.set.contrast);
     glUniform1f(glGetUniformLocation(g.progPost, "uSat"), g.set.sat);
     glUniform1f(glGetUniformLocation(g.progPost, "uVignette"), studio ? 0.6f : 0.35f);
+    {
+        // sun rays: project the sun, fade at the screen edges, behind the camera and at night; strongest at dusk / dawn
+        float amt = 0, su = 0.5f, sv = 0.5f;
+        const V3 sun = g.env.sun;
+        if (v.world && !studio && g.set.rays > 0 && sun.y > -0.06f) {
+            const V3 p = v.eye + sun * 1000.f;
+            const M4& m = v.vp;
+            const float cx = m(0, 0) * p.x + m(0, 1) * p.y + m(0, 2) * p.z + m(0, 3);
+            const float cy = m(1, 0) * p.x + m(1, 1) * p.y + m(1, 2) * p.z + m(1, 3);
+            const float cw = m(3, 0) * p.x + m(3, 1) * p.y + m(3, 2) * p.z + m(3, 3);
+            if (cw > 0.f) {
+                su = cx / cw * 0.5f + 0.5f; sv = cy / cw * 0.5f + 0.5f;
+                const float ex = std::max(std::fabs(su - 0.5f), std::fabs(sv - 0.5f));
+                const float edge = 1.f - smooth01((ex - 0.55f) / 0.45f);
+                const float up = smooth01((sun.y + 0.06f) / 0.10f);
+                const float dusk = std::exp(-(sun.y * sun.y) / (0.22f * 0.22f));
+                amt = edge * up * (0.45f + 0.75f * dusk) * (g.set.rays == 1 ? 0.6f : 1.f);
+            }
+        }
+        const float el = clampf(sun.y, 0.f, 1.f);
+        const V3 rc = mixc(V3(1.0f, 0.62f, 0.32f), V3(1.0f, 0.93f, 0.80f), smooth01(el / 0.45f));
+        glUniform2f(glGetUniformLocation(g.progPost, "uSunUV"), su, sv);
+        glUniform1f(glGetUniformLocation(g.progPost, "uRays"), amt);
+        glUniform1i(glGetUniformLocation(g.progPost, "uRaySteps"), g.set.rays == 1 ? 16 : 40);
+        glUniform3f(glGetUniformLocation(g.progPost, "uRayCol"), rc.x, rc.y, rc.z);
+    }
     glBindVertexArray(g.emptyVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
@@ -770,6 +1015,51 @@ static void SpawnNew(int index)
     static const float starts[4] = { 7.5f, 12.f, 17.6f, 22.f };
     g.tod = starts[std::clamp(g.set.startTime, 0, 3)];
     g.fpp = g.set.fppDefault == 1;
+    ResetSurvival();
+}
+
+static void ShowToast(const std::string& s) { g.toast = s; g.toastT = 2.2f; }
+
+static void UseItem(Slot& s)
+{
+    if (s.id <= IT_NONE || s.id >= IT_COUNT || s.n <= 0 || g.dead) return;
+    Stats& st = g.stats;
+    switch (s.id) {
+    case IT_WATER: st.hydration = std::min(1.f, st.hydration + 0.35f); ShowToast("DRANK WATER"); break;
+    case IT_APPLE: st.food = std::min(1.f, st.food + 0.15f); st.hydration = std::min(1.f, st.hydration + 0.05f); ShowToast("ATE AN APPLE"); break;
+    case IT_BEANS: st.food = std::min(1.f, st.food + 0.35f); ShowToast("ATE CANNED BEANS"); break;
+    case IT_BANDAGE: st.blood = std::min(1.f, st.blood + 0.2f); st.health = std::min(1.f, st.health + 0.12f); ShowToast("APPLIED A BANDAGE"); break;
+    }
+    if (--s.n <= 0) s = Slot();
+}
+
+// Survival: hydration and food drain over time (faster when running), energy follows effort, body temperature moves
+// toward the environment (cold nights and snowy peaks), blood regenerates when fed, health suffers from starvation,
+// dehydration, hypothermia and blood loss.
+static void UpdateStats(float dt)
+{
+    Stats& s = g.stats;
+    const bool run = g.speed > 2.4f, walk = g.speed > 0.3f;
+    const float m = 1.f / 60.f;   // per minute -> per second
+    s.hydration -= dt * 0.012f * m * (run ? 3.f : walk ? 1.4f : 1.f);
+    s.food -= dt * 0.008f * m * (run ? 2.f : walk ? 1.3f : 1.f);
+    if (run) s.energy -= dt * 0.030f * m;
+    else if (walk) s.energy -= dt * 0.008f * m;
+    else if (s.food > 0.1f && s.hydration > 0.1f) s.energy += dt * 0.025f * m;
+    const float envT = lerpf(12.f, 24.f, g.env.day) - 18.f * smooth01((g.pos.y - 100.f) / 50.f);
+    const float target = 36.8f + (envT - 20.f) * 0.09f + (run ? 0.7f : walk ? 0.2f : 0.f);
+    s.temp += (target - s.temp) * clampf(dt / 90.f, 0.f, 1.f);
+    if (s.hydration > 0.3f && s.food > 0.3f) s.blood += dt * 0.02f * m;
+    float hurt = 0;
+    if (s.hydration <= 0.f) hurt += 0.10f;
+    if (s.food <= 0.f) hurt += 0.06f;
+    if (s.temp < 35.f) hurt += 0.08f * (35.f - s.temp);
+    if (s.blood < 0.5f) hurt += 0.15f;
+    if (hurt > 0) s.health -= dt * hurt * m;
+    else if (s.hydration > 0.5f && s.food > 0.5f && s.blood > 0.8f) s.health += dt * 0.03f * m;
+    s.hydration = clampf(s.hydration, 0, 1); s.food = clampf(s.food, 0, 1); s.energy = clampf(s.energy, 0, 1);
+    s.blood = clampf(s.blood, 0, 1); s.health = clampf(s.health, 0, 1); s.temp = clampf(s.temp, 30.f, 41.f);
+    if (s.health <= 0.f && !g.dead) { g.dead = true; g.speed = 0; }
 }
 
 static void RequestCharacter(int index, Screen after)
@@ -791,7 +1081,7 @@ static void UpdateGame(float dt)
     // joystick value (screen up = forward)
     float jx = g.joyX, jy = -g.joyY;
     float mag = std::min(1.f, std::sqrt(jx * jx + jy * jy));
-    if (mag < 0.08f) { jx = jy = 0; mag = 0; }
+    if (mag < 0.08f || g.dead || g.screen != Screen::Game) { jx = jy = 0; mag = 0; }
     AnimState& as = g.animState;
 
     g.camYaw -= g.lookDX * sens;
@@ -801,7 +1091,7 @@ static void UpdateGame(float dt)
     V3 dir = fg * jy + rg * jx;
     // stamina: running drains it, resting refills it; empty = exhausted until it is back above 45%
     const bool wantRun = mag > 0.85f;
-    float runSpeed = lerpf(2.9f, 4.0f, smooth01(as.stamina / 0.35f));
+    float runSpeed = lerpf(2.9f, 4.0f, smooth01(as.stamina / 0.35f)) * lerpf(0.85f, 1.f, smooth01(g.stats.energy / 0.3f));
     float target = wantRun && !as.exhausted ? runSpeed : std::min(1.4f, 1.4f * (mag / 0.85f));
     if (as.exhausted) target = std::min(target, 1.0f);
     if (g.fpp && jy < -0.1f) target = std::min(target, 1.6f);     // walking backwards is slower
@@ -836,7 +1126,8 @@ static void UpdateGame(float dt)
     g.pos.y = terrain::groundAt(g.pos.x, g.pos.z);
     // environment feelings: cold up in the snow and at night, nervous in the dark
     const float alt = smooth01((g.pos.y - 105.f) / 45.f);
-    as.cold = clampf(alt + g.env.night * 0.25f - (g.speed > 2.f ? 0.3f : 0.f), 0.f, 1.f);
+    UpdateStats(dt);
+    as.cold = clampf(std::max((36.6f - g.stats.temp) / 1.4f, alt * 0.6f), 0.f, 1.f);
     as.fear = clampf(g.env.night * 0.85f, 0.f, 1.f);
     // feet on the real ground: height + slope under each foot (from the last pose), in the character's frame
     if (g.character && g.character->ok && !g.pose.world.empty()) {
@@ -858,6 +1149,9 @@ static void UpdateGame(float dt)
     // head bob phase follows the steps (idle = breathing sway), like the Idle / Walk / Run states of a head bob component
     g.bobPh = as.phase;
     StreamTerrain(g.pos, 3.0f);
+    StreamGrass(g.pos, 2.0f);
+    if (std::fabs(g.pos.x - g.radarX) > 50.f || std::fabs(g.pos.z - g.radarZ) > 50.f) BuildRadar(g.pos.x, g.pos.z);
+    if (g.toastT > 0) g.toastT -= dt;
 }
 
 static void GameView(View& v)
@@ -999,6 +1293,9 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "FPS LIMIT", R_CHOICE, &s.fps, nullptr, { "30", "60", "UNLIMITED" } });
         r.push_back({ "V-SYNC", R_TOGGLE, &s.vsync, nullptr, {} });
         r.push_back({ "WORLD STREAMING", R_CHOICE, &s.view, nullptr, { "450 M", "1 KM", "2 KM", "4.5 KM" } });
+        r.push_back({ "GRASS QUALITY", R_CHOICE, &s.grassQ, nullptr, { "OFF", "LOW", "MEDIUM", "HIGH", "ULTRA" } });
+        r.push_back({ "GRASS DISTANCE", R_CHOICE, &s.grassDist, nullptr, { "30 M", "60 M", "100 M", "150 M" } });
+        r.push_back({ "SUN RAYS", R_CHOICE, &s.rays, nullptr, { "OFF", "LOW", "HIGH" } });
         r.push_back({ "BRIGHTNESS", R_SLIDER, nullptr, &s.bright, {} });
         r.push_back({ "CONTRAST", R_SLIDER, nullptr, &s.contrast, {} });
         r.push_back({ "SATURATION", R_SLIDER, nullptr, &s.sat, {} });
@@ -1016,6 +1313,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "DAY LENGTH", R_CHOICE, &s.dayLen, nullptr, { "12 MIN", "24 MIN", "48 MIN", "96 MIN" } });
         r.push_back({ "NEW GAME STARTS AT", R_CHOICE, &s.startTime, nullptr, { "MORNING", "NOON", "EVENING", "NIGHT" } });
         r.push_back({ "CLOUDS", R_TOGGLE, &s.clouds, nullptr, {} });
+        r.push_back({ "RUN ANIMATION", R_CHOICE, &s.anim, nullptr, { "PROCEDURAL", "DAYZ RTM" } });
     }
     return r;
 }
@@ -1025,6 +1323,18 @@ static void ApplySettings(const Settings& old)
     if (old.shadows != g.set.shadows) CreateShadowMap();
     if (old.vsync != g.set.vsync || old.fps != g.set.fps) ApplySwapInterval();
     if (old.view != g.set.view && (g.settingsReturn == Screen::Pause)) StreamTerrain(g.pos, -1.f);
+    if (old.grassQ != g.set.grassQ || old.grassDist != g.set.grassDist) {
+        FreeGrass();
+        if (g.settingsReturn == Screen::Pause) StreamGrass(g.pos, -1.f);
+    }
+    if (old.anim != g.set.anim && g.character && g.character->ok && old.lod == g.set.lod) {
+        if (g.set.anim == 1 && g.runClip.tracks.empty()) {
+            std::vector<uint8_t> cd = LoadAsset("anim/dayz_run.zanim");
+            if (cd.empty() || !ZLoadClip(g.runClip, cd.data(), cd.size())) ZERR("dayz_run.zanim: load failed");
+        }
+        g.character->anim.Bind(g.character->model, g.set.anim == 1 && !g.runClip.tracks.empty() ? &g.runClip : nullptr);
+        g.pose.world.clear();
+    }
     if (old.lod != g.set.lod && g.character) {
         const int idx = g.character->index;
         FreeCharacter();         // force reload with the new detail level
@@ -1056,7 +1366,7 @@ static void DrawSettings(App& a)
         u.Text(120 * S, 360 * S, 30 * S, "Music, effects and voice volume will appear here.", kDim);
     } else {
         std::vector<Row> rows = SettingsRows(a.edit, a.settingsTab);
-        const int perCol = 5;
+        const int perCol = std::max(5, (int)(rows.size() + 1) / 2);
         const float colW = (u.W - 240 * S - 80 * S) * 0.5f, rowH = 88 * S, y0 = 260 * S;
         for (size_t i = 0; i < rows.size(); ++i) {
             const int col = (int)i / perCol, ri = (int)i % perCol;
@@ -1126,64 +1436,291 @@ static void JoyDefault(float& x, float& y)
     x = g.set.leftHanded ? g.ui.W - R - m - 60 * g.ui.S : R + m + 60 * g.ui.S;
     y = g.ui.H - R - m;
 }
+// mirror an x range for left-handed mode
+static float MX(float x, float w) { return g.set.leftHanded ? g.ui.W - x - w : x; }
 static void LayoutHud()
 {
-    const float S = g.ui.S, W = g.ui.W, b = 100 * S, m = 40 * S;
-    const float x = g.set.leftHanded ? m : W - m - b;
-    g.hudPause = { x, m, b, b };
-    g.hudCam = { x, m + b + 24 * S, b, b };
-    g.hudChar = { x, m + 2 * (b + 24 * S), b, b };
+    const float S = g.ui.S, W = g.ui.W, H = g.ui.H, b = 64 * S, gap = 36 * S, m = 40 * S;
+    // top-right, horizontal icon buttons: [switch character] [TPP / FPP] [pause]
+    g.hudPause = { MX(W - m - b, b), m, b, b };
+    g.hudCam = { MX(W - m - 2 * b - gap, b), m, b, b };
+    g.hudChar = { MX(W - m - 3 * b - 2 * gap, b), m, b, b };
+    // radar under them
+    g.radarR = 130 * S;
+    g.radarCx = MX(W - m - g.radarR, 0); g.radarCy = m + b + 34 * S + g.radarR;
+    // hotbar: 7 item slots + the inventory slot, bottom centre
+    const float sz = 92 * S, sg = 10 * S, tw = (kHotbar + 1) * sz + kHotbar * sg;
+    for (int i = 0; i <= kHotbar; ++i) g.hudHot[i] = { (W - tw) * 0.5f + i * (sz + sg), H - 40 * S - 26 * S - sz, sz, sz };
+    g.hudRespawn = { W * 0.5f - 200 * S, H * 0.5f + 40 * S, 400 * S, 96 * S };
+}
+static bool HudHit(float x, float y)
+{
+    if (g.dead) return true;
+    if (g.hudPause.in(x, y) || g.hudCam.in(x, y) || g.hudChar.in(x, y)) return true;
+    for (const Rect& r : g.hudHot) if (r.in(x, y)) return true;
+    return false;
+}
+
+static Col StatCol(float f) { return f < 0.2f ? rgba(235, 70, 55) : f < 0.4f ? rgba(250, 200, 50) : kWhite; }
+
+// one status icon: outline + solid silhouette filled from the bottom by the level
+static void StatusIcon(int id, const Rect& r, float frac, Col c)
+{
+    UI& u = g.ui;
+    u.Icon(id * 2, r, withA(c, 0.85f));
+    u.IconFill(id * 2 + 1, r, frac, withA(c, 0.92f));
+}
+static Col TempCol(float t) { return t < 35.8f ? rgba(90, 170, 255) : t > 38.f ? rgba(235, 70, 55) : kWhite; }
+
+static void DrawSlot(const Rect& r, const Slot& s, bool sel, float alpha = 1.f)
+{
+    UI& u = g.ui; const float S = u.S;
+    u.RectF(r, rgba(0, 0, 0, (int)(105 * alpha)));
+    u.Frame(r, 2 * S, sel ? kAccent : rgba(255, 255, 255, (int)(70 * alpha)));
+    if (s.id > IT_NONE && s.id < IT_COUNT) {
+        const float p = r.w * 0.16f;
+        u.Icon(kItems[s.id].icon, { r.x + p, r.y + p, r.w - 2 * p, r.h - 2 * p }, withA(kWhite, alpha));
+        if (s.n > 1) { char b[8]; std::snprintf(b, sizeof b, "%d", s.n); u.Text(r.x + r.w - 8 * S, r.y + r.h - 32 * S, 24 * S, b, kWhite, 2); }
+    }
+}
+
+static void OpenInventory() { g.screen = Screen::Inventory; g.invSel = -1; g.invYaw = 0; g.joyId = -1; g.joyX = g.joyY = 0; }
+
+static void DrawRadar(App& a)
+{
+    UI& u = a.ui; const float S = u.S;
+    if (!a.radarTex) return;
+    u.Flush();
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(a.progRadar);
+    glUniform2f(glGetUniformLocation(a.progRadar, "uScreen"), u.W, u.H);
+    glUniform2f(glGetUniformLocation(a.progRadar, "uCenter"), a.radarCx, a.radarCy);
+    glUniform1f(glGetUniformLocation(a.progRadar, "uRadius"), a.radarR);
+    glUniform2f(glGetUniformLocation(a.progRadar, "uOfs"), (a.pos.x - a.radarX) / kRadarSpan, (a.pos.z - a.radarZ) / kRadarSpan);
+    // screen right / down -> world (camera forward is up)
+    const V3 f(std::sin(a.camYaw), 0, std::cos(a.camYaw)), rt(-f.z, 0, f.x);
+    glUniform4f(glGetUniformLocation(a.progRadar, "uAxes"), rt.x, -f.x, rt.z, -f.z);
+    glUniform1f(glGetUniformLocation(a.progRadar, "uZoom"), 120.f / kRadarSpan);    // 120 m radius
+    glUniform1f(glGetUniformLocation(a.progRadar, "uAlpha"), 0.82f);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, a.radarTex);
+    glUniform1i(glGetUniformLocation(a.progRadar, "uMap"), 0);
+    glBindVertexArray(a.emptyVao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    // world direction -> radar screen offset
+    auto toScr = [&](V3 w) { return std::pair<float, float>(dot(w, rt), -dot(w, f)); };
+    // player arrow (heading relative to the camera)
+    const V3 pf(std::sin(a.yaw), 0, std::cos(a.yaw)), pr(-pf.z, 0, pf.x);
+    const float s = 20 * S;
+    auto P = [&](float fw, float sd) { auto q = toScr(pf * fw + pr * sd); return std::pair<float, float>(a.radarCx + q.first * s, a.radarCy + q.second * s); };
+    auto t0 = P(1.f, 0), t1 = P(-0.7f, 0.65f), t2 = P(-0.35f, 0), t3 = P(-0.7f, -0.65f);
+    u.Tri(t0.first, t0.second, t1.first, t1.second, t2.first, t2.second, kWhite);
+    u.Tri(t0.first, t0.second, t2.first, t2.second, t3.first, t3.second, kWhite);
+    // north marker (world -Z) on the rim
+    auto n = toScr(V3(0, 0, -1));
+    u.Text(a.radarCx + n.first * a.radarR * 0.80f, a.radarCy + n.second * a.radarR * 0.80f - 15 * S, 26 * S, "N", kWhite, 1);
 }
 
 static void DrawHud(App& a)
 {
     UI& u = a.ui; const float S = u.S;
     LayoutHud();
-    auto roundBtn = [&](const Rect& r, const char* t) {
-        const bool h = u.Held(r);
-        u.Disc(r.x + r.w * 0.5f, r.y + r.h * 0.5f, r.w * 0.5f, h ? rgba(255, 196, 46, 120) : rgba(0, 0, 0, 110));
-        u.Ring(r.x + r.w * 0.5f, r.y + r.h * 0.5f, r.w * 0.5f, rgba(255, 255, 255, 150));
-        u.Text(r.x + r.w * 0.5f, r.y + r.h * 0.5f - 17 * S, 28 * S, t, kWhite, 1);
-        return u.Tapped(r);
+    // ---- top-right icon buttons (no circles or outlines)
+    auto iconBtn = [&](const Rect& r, int icon) {
+        u.Icon(icon, r, u.Held(r) ? kAccent : rgba(255, 255, 255, 225));
+        return !a.dead && u.Tapped(r);
     };
-    if (roundBtn(a.hudPause, "II")) { a.screen = Screen::Pause; SaveGame(); }
-    if (roundBtn(a.hudCam, a.fpp ? "FPP" : "TPP")) {   // switch first / third person
+    if (iconBtn(a.hudPause, 15)) { a.screen = Screen::Pause; SaveGame(); }
+    if (iconBtn(a.hudCam, a.fpp ? 16 : 17)) {   // switch first / third person
         a.fpp = !a.fpp;
         if (a.fpp) a.camPitch = clampf(a.camPitch - rad(8.f), rad(-70.f), rad(75.f));
         else { a.camPitch = clampf(a.camPitch + rad(8.f), rad(-30.f), rad(65.f)); }
     }
-    if (roundBtn(a.hudChar, "CHAR")) { a.charIndex = (a.charIndex + 1) % kRosterN; a.animState.seed = (float)a.charIndex; RequestCharacter(a.charIndex, Screen::Game); }
+    if (iconBtn(a.hudChar, 18)) { a.charIndex = (a.charIndex + 1) % kRosterN; a.animState.seed = (float)a.charIndex; RequestCharacter(a.charIndex, Screen::Game); }
+    DrawRadar(a);
 
-    // joystick
+    // ---- joystick: white ring + white knob only
     const float R = JoyRadius();
     float bx = a.joyBaseX, by = a.joyBaseY;
     if (a.joyId < 0) JoyDefault(bx, by);
-    u.Disc(bx, by, R, rgba(0, 0, 0, 70));
-    u.Ring(bx, by, R, rgba(255, 255, 255, a.joyId >= 0 ? 170 : 90));
+    u.Ring(bx, by, R, rgba(255, 255, 255, a.joyId >= 0 ? 190 : 120));
     const float kx = bx + a.joyX * R, ky = by + a.joyY * R;
-    u.Disc(kx, ky, R * 0.42f, a.joyId >= 0 ? rgba(255, 255, 255, 190) : rgba(255, 255, 255, 110));
-    if (a.joyId >= 0 && std::sqrt(a.joyX * a.joyX + a.joyY * a.joyY) > 0.85f) u.Ring(bx, by, R * 1.08f, withA(kAccent, 0.8f));
+    u.Disc(kx, ky, R * 0.40f, rgba(255, 255, 255, a.joyId >= 0 ? 200 : 130));
 
-    // labels
-    const float sx = a.set.leftHanded ? 40 * S : u.W - 40 * S;
-    u.Text(sx, u.H - 80 * S, 26 * S, a.fpp ? "FIRST PERSON - DRAG TO LOOK, STICK TO WALK / STRAFE" : "DRAG TO LOOK - PUSH STICK FULLY TO RUN", rgba(255, 255, 255, 110), a.set.leftHanded ? 0 : 2);
-    // clock, mood, stamina
+    // ---- clock (top-left)
     {
         const float hx = a.set.leftHanded ? u.W - 40 * S : 40 * S; const int al = a.set.leftHanded ? 2 : 0;
         const float y0 = a.set.showFps ? 80 * S : 30 * S;
         const int hh = (int)a.tod, mm = (int)((a.tod - hh) * 60.f);
         char b[64]; std::snprintf(b, sizeof b, "%02d:%02d", hh, mm);
         u.Text(hx, y0, 44 * S, b, kWhite, al);
-        u.Text(hx, y0 + 58 * S, 26 * S, MoodName(a.animState.mood), a.animState.mood >= MOOD_EXHAUSTED ? kAccent : kGrey, al);
-        const float bw = 220 * S, bh = 10 * S, bx = a.set.leftHanded ? hx - bw : hx, by = y0 + 100 * S;
-        u.RectF({ bx, by, bw, bh }, rgba(0, 0, 0, 120));
-        const Col sc = a.animState.exhausted ? rgba(230, 80, 60) : a.animState.stamina < 0.3f ? kAccent : rgba(235, 235, 235, 200);
-        u.RectF({ bx, by, bw * a.animState.stamina, bh }, sc);
     }
     if (a.set.showFps) {
         char b[64]; std::snprintf(b, sizeof b, "%.0f FPS", a.fpsShown);
-        u.Text(a.set.leftHanded ? u.W - 40 * S : 40 * S, 30 * S, 30 * S, b, kAccent, a.set.leftHanded ? 2 : 0);   // clock goes below
+        u.Text(a.set.leftHanded ? u.W - 40 * S : 40 * S, 30 * S, 30 * S, b, kAccent, a.set.leftHanded ? 2 : 0);
     }
+
+    // ---- status (bottom-right): temperature, energy, food, blood, hydration, health; stamina bar + sprint icon above
+    {
+        const Stats& st = a.stats;
+        const float is = 58 * S, ig = 14 * S, total = 6 * is + 5 * ig;
+        const float x0 = MX(u.W - 40 * S - total, total), y0 = u.H - 40 * S - is;
+        const float tf = clampf((st.temp - 34.f) / 5.f, 0.f, 1.f);
+        const float vals[6] = { tf, st.energy, st.food, st.blood, st.hydration, st.health };
+        for (int i = 0; i < 6; ++i) {
+            const Rect r{ x0 + i * (is + ig), y0, is, is };
+            StatusIcon(i, r, vals[i], i == 0 ? TempCol(st.temp) : StatCol(vals[i]));
+        }
+        const float sy = y0 - 44 * S, ics = 36 * S;
+        const float barX = x0 + ics + 12 * S, barW = total - ics - 12 * S, barH = 10 * S;
+        const Col sc = a.animState.exhausted ? rgba(235, 70, 55) : a.animState.stamina < 0.3f ? rgba(250, 200, 50) : rgba(255, 255, 255, 220);
+        u.Icon(12, { x0, sy - ics * 0.5f + barH * 0.5f, ics, ics }, a.speed > 2.4f ? kAccent : sc);
+        u.RectF({ barX, sy, barW, barH }, rgba(0, 0, 0, 120));
+        u.RectF({ barX, sy, barW * a.animState.stamina, barH }, sc);
+    }
+
+    // ---- hotbar (bottom centre): 7 slots + inventory
+    for (int i = 0; i < kHotbar; ++i) {
+        const Rect& r = a.hudHot[i];
+        DrawSlot(r, a.hotbar[i], i == a.hotSel);
+        char b[4]; std::snprintf(b, sizeof b, "%d", i + 1);
+        u.Text(r.x + r.w * 0.5f, r.y + r.h + 2 * S, 22 * S, b, i == a.hotSel ? kAccent : rgba(255, 255, 255, 150), 1);
+        if (!a.dead && u.Tapped(r)) {
+            if (i == a.hotSel) UseItem(a.hotbar[i]);
+            else a.hotSel = i;
+        }
+    }
+    {
+        const Rect& r = a.hudHot[kHotbar];
+        u.RectF(r, rgba(0, 0, 0, 105)); u.Frame(r, 2 * S, rgba(255, 255, 255, 70));
+        const float p = r.w * 0.2f;
+        u.Icon(20, { r.x + p, r.y + p, r.w - 2 * p, r.h - 2 * p }, u.Held(r) ? kAccent : kWhite);
+        if (!a.dead && u.Tapped(r)) OpenInventory();
+    }
+    if (a.hotSel >= 0 && a.hotbar[a.hotSel].id > IT_NONE) {
+        const Rect& r = a.hudHot[a.hotSel];
+        u.Text(r.x + r.w * 0.5f, r.y - 40 * S, 26 * S, kItems[a.hotbar[a.hotSel].id].name, rgba(255, 255, 255, 210), 1);
+    }
+    if (a.toastT > 0) u.Text(u.W * 0.5f, 120 * S, 34 * S, a.toast, withA(kWhite, clampf(a.toastT / 0.4f, 0.f, 1.f)), 1);
+
+    // ---- death
+    if (a.dead) {
+        u.RectF({ 0, 0, u.W, u.H }, rgba(40, 0, 0, 170));
+        u.Text(u.W * 0.5f, u.H * 0.5f - 140 * S, 110 * S, "YOU DIED", rgba(235, 70, 55), 1);
+        if (Button(a.hudRespawn, "RESPAWN", 40 * S, true)) {
+            ResetSurvival();
+            a.pos = V3(0, terrain::groundAt(0, 0), 0); a.speed = 0;
+            a.animState.stamina = 1; a.animState.exhausted = false;
+            StreamTerrain(a.pos, -1.f); StreamGrass(a.pos, -1.f);
+            SaveGame();
+        }
+    }
+}
+
+// ---- inventory: player panel with a floating 3D character + stats, backpack grid, hotbar row
+static void DrawInventoryCharacter(App& a, const Rect& r)
+{
+    UI& u = a.ui;
+    if (!a.character || !a.character->ok || a.pose.skin.empty()) return;
+    u.Flush();
+    const int vx = (int)r.x, vy = (int)(u.H - (r.y + r.h)), vw = (int)r.w, vh = (int)r.h;
+    glEnable(GL_SCISSOR_TEST); glScissor(vx, vy, vw, vh);
+    glViewport(vx, vy, vw, vh);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE);
+    glEnable(GL_CULL_FACE); glCullFace(GL_BACK);
+    View v; v.world = false; v.farZ = 50.f;
+    v.proj = perspective(rad(28.f), (float)vw / std::max(1, vh), 0.1f, 50.f);
+    v.eye = V3(0, 0.95f, 3.95f);
+    v.view = lookAt(v.eye, V3(0, 0.90f, 0), V3(0, 1, 0));
+    v.vp = v.proj * v.view;
+    glUseProgram(a.progSkin);
+    SetLightUniforms(a.progSkin, v, M4(), true);
+    glUniform1f(glGetUniformLocation(a.progSkin, "uShadowOn"), 0.f);
+    DrawCharacter(a.progSkin, rotY(a.invYaw), false);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, g.W, g.H);
+}
+
+static void DrawInventory(App& a, float dt)
+{
+    UI& u = a.ui; const float S = u.S;
+    u.RectF({ 0, 0, u.W, u.H }, rgba(0, 0, 0, 165));
+    // tabs: backpack + 9 locked
+    for (int i = 0; i < 10; ++i) {
+        const Rect r{ 40 * S, 100 * S + i * 88 * S, 80 * S, 80 * S };
+        u.RectF(r, i == 0 ? rgba(255, 196, 46, 60) : rgba(0, 0, 0, 120));
+        u.Frame(r, 2 * S, i == 0 ? kAccent : rgba(255, 255, 255, 50));
+        const float p = 18 * S;
+        u.Icon(i == 0 ? 14 : 13, { r.x + p, r.y + p, r.w - 2 * p, r.h - 2 * p }, i == 0 ? kAccent : rgba(255, 255, 255, 90));
+        if (u.Tapped(r) && i > 0) ShowToast("COMING SOON");
+    }
+    // player panel
+    const Rect pp{ 150 * S, 100 * S, 520 * S, 880 * S };
+    u.RectF(pp, rgba(16, 16, 20, 175));
+    u.Text(pp.x + 30 * S, pp.y + 20 * S, 46 * S, kRoster[a.charIndex].name, kWhite);
+    u.RectF({ pp.x + 32 * S, pp.y + 80 * S, 80 * S, 4 * S }, kAccent);
+    const Rect cr{ pp.x, pp.y + 95 * S, pp.w, 520 * S };
+    // drag on the character to rotate it
+    a.invYaw += dt * 0.25f;
+    for (auto& d : u.downs) if (cr.in(d.x, d.y)) { a.invYaw += a.dragDX * 0.01f / std::max(0.5f, S); break; }
+    DrawInventoryCharacter(a, cr);
+    u.Text(cr.x + cr.w * 0.5f, cr.y + cr.h - 4 * S, 20 * S, "DRAG TO ROTATE", kDim, 1);
+    {
+        const Stats& st = a.stats;
+        const char* names[6] = { "TEMPERATURE", "ENERGY", "FOOD", "BLOOD", "HYDRATION", "HEALTH" };
+        const float vals[6] = { clampf((st.temp - 34.f) / 5.f, 0, 1), st.energy, st.food, st.blood, st.hydration, st.health };
+        float y = cr.y + cr.h + 30 * S;
+        for (int i = 0; i < 6; ++i, y += 38 * S) {
+            const Col c = i == 0 ? TempCol(st.temp) : StatCol(vals[i]);
+            StatusIcon(i, { pp.x + 30 * S, y, 32 * S, 32 * S }, vals[i], c);
+            u.Text(pp.x + 80 * S, y, 26 * S, names[i], rgba(220, 220, 220), 0);
+            char b[32];
+            if (i == 0) std::snprintf(b, sizeof b, "%.1f C", st.temp); else std::snprintf(b, sizeof b, "%d%%", (int)std::lround(vals[i] * 100));
+            u.Text(pp.x + pp.w - 30 * S, y, 26 * S, b, c, 2);
+        }
+    }
+    // backpack grid + hotbar row
+    const float gx = pp.x + pp.w + 40 * S, cell = 100 * S, sz = 92 * S;
+    u.Text(gx, 100 * S, 40 * S, "BACKPACK", kWhite);
+    auto slotAt = [&](int k) -> Slot& { return k < kBag ? a.bag[k] : a.hotbar[k - kBag]; };
+    auto slotRect = [&](int k) -> Rect {
+        if (k < kBag) return { gx + (k % kBagCols) * cell, 160 * S + (k / kBagCols) * cell, sz, sz };
+        return { gx + (k - kBag) * cell, 640 * S, sz, sz };
+    };
+    u.Text(gx, 590 * S, 30 * S, "HOTBAR", kGrey);
+    for (int k = 0; k < kBag + kHotbar; ++k) {
+        const Rect r = slotRect(k);
+        DrawSlot(r, slotAt(k), k == a.invSel);
+        if (k >= kBag) { char b[4]; std::snprintf(b, sizeof b, "%d", k - kBag + 1); u.Text(r.x + 8 * S, r.y + 4 * S, 20 * S, b, kDim); }
+        if (u.Tapped(r)) {
+            if (a.invSel < 0) { if (slotAt(k).id) a.invSel = k; }
+            else if (a.invSel == k) a.invSel = -1;
+            else {
+                Slot& s0 = slotAt(a.invSel); Slot& s1 = slotAt(k);
+                if (s0.id == s1.id && s1.id) {   // merge stacks
+                    const int mv = std::min(s0.n, kItems[s1.id].stack - s1.n);
+                    if (mv > 0) { s1.n += mv; s0.n -= mv; if (s0.n <= 0) s0 = Slot(); } else std::swap(s0, s1);
+                } else std::swap(s0, s1);
+                a.invSel = -1;
+            }
+        }
+    }
+    // selected item details
+    if (a.invSel >= 0 && slotAt(a.invSel).id) {
+        const Slot& s = slotAt(a.invSel);
+        const float dy = 760 * S;
+        u.Text(gx, dy, 36 * S, kItems[s.id].name, kAccent);
+        u.Text(gx, dy + 50 * S, 26 * S, kItems[s.id].desc, rgba(210, 210, 210));
+        if (Button({ gx, dy + 100 * S, 240 * S, 80 * S }, "USE", 34 * S, true)) { UseItem(slotAt(a.invSel)); if (!slotAt(a.invSel).id) a.invSel = -1; }
+    } else u.Text(gx, 760 * S, 26 * S, "TAP AN ITEM TO SELECT IT, TAP ANOTHER SLOT TO MOVE IT", kDim);
+    // close
+    const Rect cl{ u.W - 40 * S - 64 * S, 40 * S, 64 * S, 64 * S };
+    u.Icon(21, cl, u.Held(cl) ? kAccent : kWhite);
+    if (u.Tapped(cl)) { a.invSel = -1; a.screen = Screen::Game; }
+    if (a.toastT > 0) u.Text(u.W * 0.5f, 40 * S, 34 * S, a.toast, withA(kWhite, clampf(a.toastT / 0.4f, 0.f, 1.f)), 1);
 }
 
 // ============================================================================ input
@@ -1192,7 +1729,7 @@ static void PointerDown(int id, float x, float y)
     Pointer p{ id, x, y, x, y, x, y, ROLE_UI, Now(), 0.f };
     if (g.screen == Screen::Game) {
         LayoutHud();
-        const bool hud = g.hudPause.in(x, y) || g.hudCam.in(x, y) || g.hudChar.in(x, y);
+        const bool hud = HudHit(x, y);
         const bool joySide = g.set.leftHanded ? x > g.ui.W * 0.55f : x < g.ui.W * 0.45f;
         if (hud) p.role = ROLE_UI;
         else if (joySide && y > g.ui.H * 0.3f && g.joyId < 0) {
@@ -1240,6 +1777,7 @@ static void HandleBack()
     switch (g.screen) {
     case Screen::Game: g.screen = Screen::Pause; SaveGame(); break;
     case Screen::Pause: g.screen = Screen::Game; break;
+    case Screen::Inventory: g.invSel = -1; g.screen = Screen::Game; break;
     case Screen::Settings: g.edit = g.set; g.screen = g.settingsReturn; break;
     case Screen::CharSelect: g.screen = Screen::Menu; break;
     case Screen::Menu: ANativeActivity_finish(g.app->activity); break;
@@ -1320,7 +1858,7 @@ static void Frame()
     if (g.pendingLoad >= 0) {
         if (g.loadingFrames-- <= 0) {
             LoadCharacter(g.pendingLoad);
-            if (g.afterLoad == Screen::Game) { StreamTerrain(g.pos, -1.f); ComputeEnv(g.tod); }
+            if (g.afterLoad == Screen::Game) { StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z); ComputeEnv(g.tod); }
             g.pendingLoad = -1;
             g.screen = g.afterLoad;
             g.lastTime = Now();
@@ -1360,10 +1898,11 @@ static void Frame()
     }
     case Screen::Game:
     case Screen::Pause:
+    case Screen::Inventory:
     case Screen::Settings: {
         const bool inWorld = g.screen != Screen::Settings || g.settingsReturn == Screen::Pause;
         if (inWorld) {
-            if (g.screen == Screen::Game) {
+            if (g.screen == Screen::Game || g.screen == Screen::Inventory) {
                 UpdateGame(dt);
                 g.saveTimer += dt;
                 if (g.saveTimer > 10.0) { g.saveTimer = 0; SaveGame(); }
@@ -1380,6 +1919,7 @@ static void Frame()
             glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
         }
         if (g.screen == Screen::Game) DrawHud(g);
+        else if (g.screen == Screen::Inventory) DrawInventory(g, dt);
         else if (g.screen == Screen::Pause) DrawPause(g);
         else DrawSettings(g);
         break;
@@ -1411,6 +1951,7 @@ void android_main(android_app* app)
                 SaveGame();
                 FreeCharacter();
                 FreeTerrain();
+                FreeGrass();
                 g.ui.Destroy();
                 DestroySceneTargets();
                 if (g.dpy != EGL_NO_DISPLAY) {

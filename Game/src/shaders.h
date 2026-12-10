@@ -137,7 +137,7 @@ void main() {
         col += uSunCol * sp2 * fres * sh * 0.05 * (1.0 - pore * 0.6);
     }
     if ((uFlags & 8) != 0) col += uSunCol * pow(max(dot(N, H), 0.0), 900.0) * sh * 1.5;   // catch light
-    oCol = vec4(finish(col, vWPos), 1.0);
+    oCol = vec4(finish(col, vWPos), 0.0);
 }
 )";
 
@@ -192,7 +192,7 @@ void main() {
     vec3 V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float sp = pow(max(dot(N, H), 0.0), 40.0) * (tSnow * 0.5 + tRock * 0.1);
     vec3 col = alb * (uSunCol * nl * sh + amb) + uSunCol * sp * sh;
-    oCol = vec4(finish(col, vWPos), 1.0);
+    oCol = vec4(finish(col, vWPos), 0.0);
 }
 )";
 
@@ -257,6 +257,7 @@ static const char* kPostFS = R"(#version 300 es
 precision highp float;
 uniform sampler2D uScene; uniform vec2 uTexel; uniform int uFxaa;
 uniform float uBright; uniform float uContrast; uniform float uSat; uniform float uVignette;
+uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol;
 in vec2 vUV; out vec4 oCol;
 float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 vec3 fxaa(vec2 uv) {
@@ -276,12 +277,130 @@ vec3 fxaa(vec2 uv) {
 }
 void main() {
     vec3 c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
+    // sun rays (god rays): radial blur of the bright, open sky toward the sun; terrain, grass and the character
+    // block it (alpha 0), so light shafts stream past hills, grass blades and the body at sunrise / sunset
+    if (uRays > 0.001) {
+        vec2 dlt = (uSunUV - vUV) / float(uRaySteps) * 0.92;
+        vec2 uv = vUV;
+        float jit = fract(sin(dot(vUV, vec2(12.9898, 78.233))) * 43758.5453);
+        uv += dlt * jit;
+        float acc = 0.0, w = 1.0;
+        for (int i = 0; i < 48; ++i) {
+            if (i >= uRaySteps) break;
+            vec4 s = texture(uScene, uv);
+            acc += s.a * smoothstep(0.45, 0.95, lum(s.rgb)) * w;
+            w *= 0.965;
+            uv += dlt;
+        }
+        acc /= float(uRaySteps);
+        float r = length((vUV - uSunUV) * vec2(uTexel.y / uTexel.x, 1.0));
+        c += uRayCol * acc * uRays * (0.6 + 0.4 / (1.0 + r * 6.0));
+    }
     c = c * (0.6 + uBright * 0.8);
     c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
     c = mix(vec3(lum(c)), c, uSat * 2.0);
     vec2 q = vUV - 0.5;
     c *= mix(1.0, 1.0 - dot(q, q) * 0.9, uVignette);
     oCol = vec4(clamp(c, 0.0, 1.0), 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- grass (instanced clumps, see grass.h)
+static const char* kGrassVS = R"(#version 300 es
+layout(location=0) in vec4 aBlade;     // base x, base z, t (0 root .. 1 tip), side (-1 / 1, 0 tip)
+layout(location=1) in vec4 aShape;     // facing, lean, height mul, width mul
+layout(location=2) in vec4 aInst;      // world x, y, z, variant + rotation fraction (-1 = none)
+uniform mat4 uVP; uniform mat4 uLightVP; uniform vec3 uCamPos; uniform vec3 uPlayer;
+uniform float uTime; uniform float uFar; uniform float uWidthMul;
+out vec3 vWPos; out vec3 vN; out vec4 vLPos; out float vT; out float vVar; out float vRnd;
+const float kH[7] = float[7](0.12, 0.20, 0.30, 0.42, 0.58, 0.78, 1.05);
+void main() {
+    if (aInst.w < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vWPos = vec3(0.0); vN = vec3(0.0, 1.0, 0.0); vLPos = vec4(0.0); vT = 0.0; vVar = 0.0; vRnd = 0.0; return; }
+    int vi = int(floor(aInst.w));
+    float rot = fract(aInst.w) * 6.2831853;
+    float cr = cos(rot), sr = sin(rot);
+    float spread = 1.0 + float(vi) * 0.18;
+    vec2 b = vec2(aBlade.x * cr - aBlade.y * sr, aBlade.x * sr + aBlade.y * cr) * spread;
+    vec3 root = aInst.xyz + vec3(b.x, 0.0, b.y);
+    float dist = length(root - uCamPos);
+    float fade = 1.0 - smoothstep(uFar * 0.75, uFar, dist);
+    float h = kH[vi] * aShape.z * fade;
+    float t = aBlade.z;
+    float f = aShape.x + rot;
+    vec2 fd = vec2(cos(f), sin(f));
+    vec2 out2 = length(b) > 1e-4 ? normalize(b) : fd;
+    // bend: outward lean + wind gusts + pushed aside by the player
+    float t2 = t * t;
+    vec2 bend = out2 * aShape.y * 0.35;
+    float gust = sin(uTime * 1.3 + aInst.x * 0.07 + aInst.z * 0.05) * 0.5 + 0.5;
+    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + aShape.x) * (0.25 + 0.45 * gust);
+    bend += vec2(0.8, 0.45) * wv * 0.35 * (0.6 + 0.08 * float(vi));
+    vec2 pd = root.xz - uPlayer.xz;
+    float pl = length(pd);
+    float push = (1.0 - smoothstep(0.25, 0.9, pl)) * step(abs(root.y - uPlayer.y), 1.5);
+    bend += (pl > 1e-3 ? pd / pl : out2) * push * 1.4;
+    float bl = length(bend);
+    float sag = 1.0 / sqrt(1.0 + bl * bl * t2);         // keep the blade length while bending
+    vec3 p = root + vec3(bend.x * h * t2, h * t * sag, bend.y * h * t2);
+    float w = (0.010 + 0.0035 * float(vi)) * aShape.w * uWidthMul * pow(1.0 - t, 0.65);
+    vec2 sd = vec2(-fd.y, fd.x);
+    p.xz += sd * aBlade.w * w;
+    vWPos = p;
+    vN = normalize(vec3(fd.x, 0.0, fd.y) * 0.45 + vec3(bend.x, 0.0, bend.y) * 0.2 + vec3(0.0, 1.0, 0.0));
+    vLPos = uLightVP * vec4(p, 1.0);
+    vT = t; vVar = float(vi) / 6.0;
+    vRnd = fract(sin(dot(aInst.xz, vec2(12.9898, 78.233))) * 43758.5453);
+    gl_Position = uVP * vec4(p, 1.0);
+}
+)";
+static const char* kGrassFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+in vec3 vWPos; in vec3 vN; in vec4 vLPos; in float vT; in float vVar; in float vRnd;
+out vec4 oCol;
+void main() {
+    vec3 N = normalize(vN);
+    if (!gl_FrontFacing) N = normalize(N * vec3(-1.0, 1.0, -1.0));
+    vec3 base = mix(vec3(0.030, 0.055, 0.016), vec3(0.060, 0.080, 0.022), vRnd);
+    vec3 tip = mix(vec3(0.120, 0.150, 0.050), vec3(0.170, 0.170, 0.060), vRnd);
+    vec3 dry = vec3(0.42, 0.34, 0.15) * (0.8 + 0.4 * vRnd);           // seeded tips of the tall meadow grass
+    vec3 alb = mix(base, tip, smoothstep(0.0, 0.9, vT));
+    alb = mix(alb, dry, smoothstep(0.45, 1.0, vT) * smoothstep(0.45, 1.0, vVar) * (0.55 + 0.45 * vRnd));
+    float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
+    vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
+    float nl = dot(N, L);
+    float sh = shadowAt(vLPos, nl);
+    float wrap = max(nl * 0.6 + 0.4, 0.0);
+    float trans = pow(max(dot(V, -L), 0.0), 4.0) * 0.6 * vT;          // sun shining through the blades
+    vec3 amb = mix(uGndCol, uSkyCol, 0.75);
+    vec3 col = alb * (uSunCol * (wrap + trans * vec3(1.0, 1.1, 0.6)) * sh + amb) * ao;
+    oCol = vec4(finish(col, vWPos), 0.0);
+}
+)";
+
+// ---------------------------------------------------------------- radar (minimap): terrain texture in a circle
+static const char* kRadarVS = R"(#version 300 es
+uniform vec2 uScreen; uniform vec2 uCenter; uniform float uRadius;
+out vec2 vP;
+void main() {
+    vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1)) * 2.0 - 1.0;   // quad (triangle strip)
+    vP = p;
+    vec2 s = uCenter + p * uRadius;
+    gl_Position = vec4(s.x / uScreen.x * 2.0 - 1.0, 1.0 - s.y / uScreen.y * 2.0, 0.0, 1.0);
+}
+)";
+static const char* kRadarFS = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uMap; uniform vec2 uOfs; uniform vec4 uAxes; uniform float uZoom; uniform float uAlpha;
+in vec2 vP; out vec4 oCol;
+void main() {
+    float r = length(vP);
+    if (r > 1.0) discard;
+    vec2 q = vec2(uAxes.x * vP.x + uAxes.y * vP.y, uAxes.z * vP.x + uAxes.w * vP.y);   // screen -> world axes (up = camera forward)
+    vec2 uv = uOfs + q * uZoom + 0.5;
+    vec3 m = texture(uMap, uv).rgb;
+    float edge = smoothstep(1.0, 0.97, r);
+    float ring = smoothstep(0.93, 0.965, r) * (1.0 - smoothstep(0.975, 1.0, r));
+    vec3 col = mix(m, vec3(0.92), ring * 0.8);
+    oCol = vec4(col, uAlpha * edge * mix(0.85, 1.0, ring));
 }
 )";
 

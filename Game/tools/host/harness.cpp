@@ -62,6 +62,26 @@ int main(int argc, char** argv)
             Shot(k == 0 ? "/tmp/z_face.png" : "/tmp/z_face34.png");
         }
     }
+    if (want("hud")) {
+        int ci = argc > 3 ? std::atoi(argv[3]) : 0;
+        SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);
+        const double t0 = Now(); Frames(10, 0.033f); std::fprintf(stderr, "10 frames %.2fs, grass tiles %zu\n", Now() - t0, g.grassTiles.size());
+        g.stats.hydration = 0.33f; g.stats.food = 0.62f; g.stats.blood = 0.9f; g.stats.health = 0.15f; g.stats.energy = 0.8f;
+        g.hotSel = 1; Frames(2, 0.033f); Shot("/tmp/z_hud.png");
+        // grass close-up: low camera
+        g.camPitch = rad(-4.f); g.tod = 9.f; Frames(4, 0.033f); Shot("/tmp/z_grass.png");
+        // sunrise rays: look toward the rising sun (east = +X)
+        g.tod = 6.6f; ComputeEnv(g.tod); g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) + 0.25f; g.camPitch = rad(-6.f); Frames(4, 0.033f); Shot("/tmp/z_sunrise.png");
+        g.tod = 17.7f; ComputeEnv(g.tod); g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) - 0.2f; Frames(4, 0.033f); Shot("/tmp/z_sunset_rays.png");
+        g.tod = 10.f; g.camPitch = rad(10.f);
+        // inventory
+        LayoutHud(); g.ui.taps.push_back({ g.hudHot[kHotbar].x + 10, g.hudHot[kHotbar].y + 10, false }); Frames(2, 0.033f);
+        std::fprintf(stderr, "screen inventory %d\n", (int)(g.screen == Screen::Inventory));
+        g.invSel = 1; Frames(20, 0.033f); Shot("/tmp/z_inventory.png");
+        g.screen = Screen::Game; g.stats.health = 0; Frames(3, 0.033f); Shot("/tmp/z_dead.png");
+        g.screen = Screen::Settings; g.edit = g.set; g.settingsReturn = Screen::Pause; g.settingsTab = 0; Frames(1, 0.033f); Shot("/tmp/z_settings_gfx.png");
+        g.settingsTab = 3; Frames(1, 0.033f); Shot("/tmp/z_settings_gameplay.png");
+    }
     if (want("game")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);

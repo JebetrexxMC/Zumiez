@@ -19,15 +19,18 @@ struct UIVert { float x, y, u, v; Col c; };
 
 class UI {
 public:
-    bool Init(const std::vector<uint8_t>& ttf);
+    bool Init(const std::vector<uint8_t>& ttf, const uint8_t* icons = nullptr, int iw = 0, int ih = 0);
     void Begin(float w, float h);
-    void End();     // draws the batch
+    void End();     // draws the batch and drops unused taps
+    void Flush();   // draws what is batched so far (3D can be drawn on top, then more UI)
     void Destroy();
 
     void RectF(const Rect& r, Col c);
     void Frame(const Rect& r, float t, Col c);
     void Disc(float cx, float cy, float r, Col c);
     void Ring(float cx, float cy, float r, Col c);
+    void Icon(int id, const Rect& r, Col c);
+    void IconFill(int id, const Rect& r, float frac, Col c);   // bottom part of the icon, frac 0..1
     void Tri(float x0, float y0, float x1, float y1, float x2, float y2, Col c);
     float TextW(const std::string& s, float size) const;
     // align: 0 left, 1 centre, 2 right. y is the top of the text box.
