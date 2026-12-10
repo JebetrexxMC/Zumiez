@@ -246,7 +246,14 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     approach(s.exhaustW, (s.exhausted && v < 0.6f) ? 1.f : 0.f, s.exhausted ? 1.4f : 0.8f);
     approach(s.coldW, s.cold, 0.25f);
     approach(s.fearW, s.fear, 0.3f);
-    const float exW = smooth01(s.exhaustW), coldW = smooth01(s.coldW) * (1.f - exW), fearW = smooth01(s.fearW);
+    approach(s.climbW, clampf(s.climb, 0.f, 1.f), 2.2f);
+    approach(s.slopeS, clampf(s.slope, rad(-50.f), rad(70.f)), 1.6f);
+    approach(s.holdW, (s.holdItem > 0 && !s.exhausted) ? 1.f : 0.f, 2.8f);    // pick-up: about 0.35 s
+    const float exW = smooth01(s.exhaustW), fearW = smooth01(s.fearW);
+    const float climbW = smooth01(s.climbW) * (1.f - exW);
+    const float holdW = smooth01(s.holdW) * (1.f - exW) * (1.f - climbW);
+    const float coldW = smooth01(s.coldW) * (1.f - exW) * (1.f - climbW) * (1.f - holdW * 0.7f);
+    const float upS = std::max(0.f, s.slopeS);   // uphill angle
     // breathing: faster and deeper when tired / exhausted / scared
     const float breathHz = 0.23f + 0.35f * s.tiredW + 0.45f * exW + 0.22f * fearW + 0.15f * runW;
     s.breathPh += breathHz * dt; s.breathPh -= std::floor(s.breathPh);
@@ -313,8 +320,8 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     const float shiver = coldW * (std::sin(t * 2.f * PI * 8.7f) * 0.6f + std::sin(t * 2.f * PI * 13.3f) * 0.4f);
 
     // uneven ground: lower the pelvis so the lower foot reaches, the other leg bends
-    const float g0 = clampf(s.groundOfs[0], -0.6f, 0.6f), g1 = clampf(s.groundOfs[1], -0.6f, 0.6f);
-    const float wantDrop = clampf(-std::min(g0, g1), 0.f, 0.45f);
+    const float g0 = clampf(s.groundOfs[0], -0.8f, 0.8f), g1 = clampf(s.groundOfs[1], -0.8f, 0.8f);
+    const float wantDrop = clampf(-std::min(g0, g1), 0.f, 0.6f);
     s.drop += (wantDrop - s.drop) * clampf(dt * 12.f, 0.f, 1.f);
 
     V3 root(0, 0, 0);
@@ -333,7 +340,8 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                      qaxis(Z, rad(3.5f) * std::sin(2.f * PI * s.phase) * walkW + clampf(s.turn, -2.f, 2.f) * rad(4.f) * walkW + sway * rad(1.5f) - s.weight * rad(4.f)) *
                      qaxis(X, rad(12.f) * exW);
     // torso: forward lean with speed, breathing, look distribution, exhaustion bend, cold hunch
-    const float lean = rad(lerpf(2.f, 11.f, runW)) * walkW + rad(3.f) * s.tiredW * walkW;
+    // uphill: lean into the slope; climbing with the axe: bent well forward toward the face
+    const float lean = rad(lerpf(2.f, 11.f, runW)) * walkW + rad(3.f) * s.tiredW * walkW + upS * 0.35f * walkW + rad(30.f) * climbW;
     const float bendEx = rad(48.f) * exW, hunch = rad(9.f) * coldW;
     if (spine1 >= 0) qm[spine1] = qaxis(X, lean * 0.4f + bendEx * 0.35f + hunch * 0.3f) * qaxis(Y, rad(lerpf(3.f, 6.f, runW)) * std::cos(2.f * PI * s.phase) * walkW + s.lookYaw * 0.06f) *
                                   qaxis(Z, s.weight * rad(2.f));
@@ -356,10 +364,14 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         const float c = std::cos(2.f * PI * ph), sn = std::sin(2.f * PI * ph);
         // legs
         const float free = std::max(0.f, -s.weight * sg);          // this leg is the relaxed one
-        const float thighA = A * c + (lerpf(rad(4.f), rad(14.f), runW) * walkW) * (sn > 0 ? sn : 0) * 0.5f + sway * sg * rad(1.2f) + rad(5.f) * free + rad(34.f) * exW;
+        float thighA = A * c + (lerpf(rad(4.f), rad(14.f), runW) * walkW) * (sn > 0 ? sn : 0) * 0.5f + sway * sg * rad(1.2f) + rad(5.f) * free + rad(34.f) * exW;
         const float swing = std::pow(std::max(0.f, std::sin(2.f * PI * (ph - 0.5f))), 1.15f);   // 0..1 in the swing half
         const float load = std::max(0.f, std::sin(2.f * PI * ph * 2.f)) * (ph - std::floor(ph) < 0.25f ? 1.f : 0.f);
-        const float knee = (rad(lerpf(4.f, 12.f, runW)) + rad(lerpf(58.f, 100.f, runW)) * swing + rad(12.f) * load) * walkW + rad(2.f) * idleW;
+        float knee = (rad(lerpf(4.f, 12.f, runW)) + rad(lerpf(58.f, 100.f, runW)) * swing + rad(12.f) * load) * walkW + rad(2.f) * idleW;
+        // uphill / climbing: lift the swing leg higher (high steps), knees stay bent
+        const float lift = std::min(upS, rad(40.f)) * walkW + rad(18.f) * climbW;
+        thighA += lift * (0.9f * swing + 0.25f);
+        knee += lift * (1.4f * swing + 0.35f);
         if (thigh[side] >= 0) qm[thigh[side]] = hinge(boneDir(m.bones[thigh[side]]), Z, thighA) * qaxis(Y, sg * rad(5.f) * free);
         if (calf[side] >= 0) qm[calf[side]] = hinge(boneDir(m.bones[calf[side]]), -Z, knee);
         if (foot[side] >= 0) {
@@ -378,6 +390,9 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         }
         elbowA[side] = rad(lerpf(9.f, 14.f, walkW)) + rad(lerpf(8.f, 78.f, runW)) * walkW + std::max(0.f, -c) * rad(10.f) * walkW + rad(2.f) * std::max(0.f, breathe) * idleW;
         fingerCurl[side] = lerpf(1.f, 2.2f, runW * walkW) * (1.f - exW * 0.5f) + coldW * 0.8f;
+        const bool grips = (s.holdItem == 1 && side == 1) || s.holdItem == 2 || (s.holdItem == 3 && side == 1);
+        if (grips) fingerCurl[side] = lerpf(fingerCurl[side], 2.6f, std::max(holdW, s.holdItem == 3 ? smooth01(s.holdW) : 0.f));
+        fingerCurl[side] = lerpf(fingerCurl[side], 2.4f, climbW);
         if (clav[side] >= 0) {
             const float roll = s.fidgetKind == 0 ? fid : 0.f;
             qm[clav[side]] = qaxis(Z, sg * (rad(0.9f) * breathe * (1.f + exW) + rad(7.f) * coldW + rad(9.f) * s.startle + rad(6.f) * roll)) *
@@ -395,8 +410,9 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             Q local = clipParent[i] >= 0 ? qconj(d[clipParent[i]]) * d[i] : d[i];
             // keep the look-around and turn lean on top of the clip in the torso
             if (b == spine3 || b == spine2) local = qaxis(Y, s.lookYaw * 0.1f) * local;
-            // the source chest lurches like the zombie it was made for: legs + pelvis full, spine only partly
-            const float bw = (b == spine1 || b == spine2 || b == spine3) ? 0.4f : 1.f;
+            // human motion capture: legs, pelvis and spine full; the arm swing gives way to held items / climbing
+            const bool armB = b == clav[0] || b == clav[1] || b == upper[0] || b == upper[1];
+            const float bw = (b == spine1 || b == spine2 || b == spine3) ? 0.85f : armB ? 1.f - std::max(holdW, climbW) : 1.f;
             qm[b] = qnlerp(qm[b], local, clipW * bw);
         }
         V3 rr = croot * clipScale; rr.x *= 0.6f;   // less side-to-side than the source
@@ -416,6 +432,43 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     // torso frame after the spine intents
     Q torsoQ = spine3 >= 0 ? toQ(fk[spine3]) * qconj(m.bones[spine3].restRot) : Q();
     const V3 tFwd = qrot(torsoQ, Z), tLeft = qrot(torsoQ, X), tUp = qrot(torsoQ, Y);
+    // ---- arm IK targets (model space) for poses that put the hands somewhere
+    V3 armT[2], armP[2]; float armW[2] = { 0, 0 };
+    auto addArm = [&](int sd, float wt, V3 T, V3 P) {
+        if (wt <= 0.001f) return;
+        if (armW[sd] <= 0.f) { armT[sd] = T; armP[sd] = P; }
+        else { armT[sd] = lerp(armT[sd], T, wt); armP[sd] = lerp(armP[sd], P, wt); }
+        armW[sd] = 1.f - (1.f - armW[sd]) * (1.f - wt);
+    };
+    {
+        V3 sh[2];
+        for (int sd = 0; sd < 2; ++sd) sh[sd] = upper[sd] >= 0 ? T3(fk[upper[sd]]) : V3(0, 1.4f, 0);
+        const V3 chest = (sh[0] + sh[1]) * 0.5f;
+        const V3 mouth = head >= 0 ? T3(fk[head]) + Z * 0.13f - Y * 0.02f : chest + Y * 0.2f;
+        const float useW = s.useT >= 0.f ? smooth01(std::sin(PI * clampf(s.useT, 0.f, 1.f)) * 1.6f) * holdW : 0.f;
+        for (int sd = 0; sd < 2; ++sd) {
+            const float sg = sd == 0 ? 1.f : -1.f;
+            if (coldW > 0.01f && upper[1 - sd] >= 0)   // arms hugging the chest
+                addArm(sd, coldW, sh[1 - sd] + tFwd * (sd ? 0.13f : 0.08f) - tUp * (sd ? 0.16f : 0.09f) + tLeft * (sg * 0.05f), tFwd * 1.0f - tUp * 0.6f);
+            // holding an item in front of the belly: right hand, or both hands for the can
+            if (holdW > 0.01f && s.holdItem == 1 && sd == 1)
+                addArm(sd, holdW, sh[1] + Z * 0.33f - Y * 0.30f + X * 0.10f, -Y * 0.8f - X * 0.6f);
+            if (holdW > 0.01f && s.holdItem == 2)
+                addArm(sd, holdW, chest + Z * 0.34f - Y * 0.30f + X * (sg * 0.075f), -Y * 0.8f + X * (sg * 0.6f));
+            // eating / drinking: the item goes to the mouth
+            if (useW > 0.01f && (s.holdItem == 2 || (s.holdItem == 1 && sd == 1)))
+                addArm(sd, useW, mouth + X * (s.holdItem == 2 ? sg * 0.06f : -0.01f) + Z * 0.05f - Y * 0.10f, -Y * 0.7f + X * (sg * 0.7f));
+            // climbing with the ice axe: arms reach up the slope in turn (axe in the right hand swings in, left hand grabs)
+            if (climbW > 0.01f) {
+                const float ph = s.phase + (sd ? 0.5f : 0.f);
+                const float raise = 0.5f + 0.5f * std::cos(2.f * PI * ph);
+                addArm(sd, climbW, sh[sd] + Z * (0.36f + 0.10f * raise) + Y * lerpf(-0.18f, 0.22f, raise) + X * (sg * 0.02f), -Y * 0.6f + X * (sg * 0.8f));
+            }
+            // exhausted: palms on top of the thighs just above the knees (wrist above the leg, never inside it)
+            if (exW > 0.01f && calf[sd] >= 0)
+                addArm(sd, exW, T3(fk[calf[sd]]) + Y * 0.15f - Z * 0.02f + X * (sg * 0.035f), X * (sg * 0.8f) - Z * 0.25f + Y * 0.1f);
+        }
+    }
     // leg targets: planted at rest when idle, gait trajectory when moving; plus the ground under each foot
     V3 ankleT[2], palmN[2] = { V3(-1, 0, 0), V3(1, 0, 0) };
     for (int side = 0; side < 2; ++side) {
@@ -442,7 +495,8 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             const V3 K = T3(cw), Af = T3(cw * m.bones[fI].localRest);
             const float a = len(K - H), bl = len(Af - K);
             const V3 pole = (K - H) - norm(Af - H) * dot(K - H, norm(Af - H));
-            const V3 Kn = SolveKnee(H, a, bl, ankleT[side], len(pole) > 1e-3f ? pole + Z * 0.02f : Z);
+            // knees always bend forward: a straight leg has no pole of its own, so lean it on the facing direction
+            const V3 Kn = SolveKnee(H, a, bl, ankleT[side], (len(pole) > 1e-3f ? norm(pole) : Z) + Z * 0.6f);
             RotAbout(w[i], fromTo(K - H, Kn - H));
             break;
         }
@@ -457,7 +511,10 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             const Q restQ = m.bones[i].restRot, fkQ = toQ(fk[i]);
             Q cur = toQ(w[i]);
             const Q want = qslerpId(fkQ * qconj(restQ), walkW) * restQ;
-            const Q tilt = qslerpId(fromTo(Y, s.groundN[side]), 0.75f);
+            // follow the slope, but never more than ~24 deg (steeper ground: the ankle would twist)
+            const float slopeA = std::acos(clampf(s.groundN[side].y, -1.f, 1.f));
+            const float tk = slopeA > 1e-4f ? std::min(0.75f, rad(24.f) / slopeA) : 0.75f;
+            const Q tilt = qslerpId(fromTo(Y, s.groundN[side]), tk);
             const Q fix = tilt * want * qconj(cur);
             RotAbout(w[i], fix);
             break;
@@ -466,14 +523,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             // arm IK for poses that put the hands somewhere (hands on knees, arms hugging the chest when cold)
             const int lI = lower[side], hI = hand[side];
             if (lI < 0 || hI < 0) break;
-            float ikW = 0; V3 T, pole;
-            if (exW > 0.01f && calf[side] >= 0) {
-                ikW = exW; T = T3(fk[calf[side]]) + tUp * 0.10f + tFwd * 0.02f + tLeft * (sg * 0.03f);
-                pole = tLeft * (sg * 0.7f) - tFwd * 0.2f;
-            } else if (coldW > 0.01f && upper[1 - side] >= 0) {
-                ikW = coldW; T = T3(fk[upper[1 - side]]) + tFwd * (side ? 0.13f : 0.08f) - tUp * (side ? 0.16f : 0.09f) + tLeft * (sg * 0.05f);
-                pole = tFwd * 1.0f - tUp * 0.6f;
-            }
+            const float ikW = armW[side]; const V3 T = armT[side], pole = armP[side];
             if (ikW > 0) {
                 const V3 H = T3(w[i]);
                 const M4 lw = w[i] * m.bones[lI].localRest;
@@ -490,9 +540,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             // natural hang: bend the elbow forward by the elbow angle
             V3 bendTo = tFwd - u * dot(tFwd, u); bendTo = len(bendTo) > 1e-4f ? norm(bendTo) : tFwd;
             V3 want = norm(u * std::cos(elbowA[side]) + bendTo * std::sin(elbowA[side]));
-            float ikW = 0; V3 T;
-            if (exW > 0.01f && calf[side] >= 0) { ikW = exW; T = T3(fk[calf[side]]) + tUp * 0.10f + tFwd * 0.02f + tLeft * (sg * 0.03f); }
-            else if (coldW > 0.01f && upper[1 - side] >= 0) { ikW = coldW; T = T3(fk[upper[1 - side]]) + tFwd * (side ? 0.13f : 0.08f) - tUp * (side ? 0.16f : 0.09f) + tLeft * (sg * 0.05f); }
+            const float ikW = armW[side]; const V3 T = armT[side];
             if (ikW > 0) want = norm(lerp(want, norm(T - T3(w[i])), ikW));
             RotAbout(w[i], fromTo(Dir(w[i]), want));
             // half of the twist so the palm faces the thigh (thumb forward), the hand takes the rest
@@ -519,11 +567,16 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                 const float fl = rad(45.f) * coldW;
                 want = norm(want * std::cos(fl) + back * std::sin(fl));
             }
+            if (exW > 0.01f) {   // palm flat on the thigh, fingers over the kneecap
+                const V3 drape = norm(Z * 0.8f - Y * 0.55f - X * (sg * 0.12f));
+                want = norm(lerp(want, drape, exW));
+            }
             RotAbout(w[i], fromTo(Dir(w[i]), want));
             if (thumb[side] >= 0) {
                 const V3 d = Dir(w[i]);
                 V3 th = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]); th = th - d * dot(th, d);
                 V3 wantT = ThumbAim(d, tFwd, tUp, coldW);
+                if (exW > 0.01f) { V3 inT = -X * sg; inT = inT - d * dot(inT, d); if (len(inT) > 1e-4f) wantT = norm(lerp(wantT, norm(inT), exW)); }
                 if (len(th) > 1e-5f && len(wantT) > 1e-5f) {
                     th = norm(th);
                     // the forearm already took half: the wrist only finishes it, never more than 70 deg
@@ -532,7 +585,12 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                 }
                 V3 th2 = T3(w[i] * m.bones[thumb[side]].localRest) - T3(w[i]);
                 palmN[side] = norm(cross(d, th2)) * sg;
+                V3 tt = th2 - d * dot(th2, d);
+                out.gripThumb[side] = len(tt) > 1e-5f ? norm(tt) : tUp;
             }
+            out.gripDir[side] = Dir(w[i]);
+            out.gripN[side] = palmN[side];
+            out.grip[side] = T3(w[i]) + Dir(w[i]) * 0.075f;
             break;
         }
         case R_FINGER: {

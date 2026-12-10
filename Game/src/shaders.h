@@ -141,6 +141,38 @@ void main() {
 }
 )";
 
+// ---------------------------------------------------------------- items (vertex coloured, held in the hands / on the ground)
+static const char* kPropVS = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec4 aCol;
+uniform mat4 uModel; uniform mat4 uVP; uniform mat4 uLightVP;
+out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos;
+void main() {
+    vec4 wp = uModel * vec4(aPos, 1.0);
+    vWPos = wp.xyz; vN = mat3(uModel) * aNrm; vCol = aCol; vLPos = uLightVP * wp;
+    gl_Position = uVP * wp;
+}
+)";
+static const char* kPropFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+in vec3 vWPos; in vec3 vN; in vec4 vCol; in vec4 vLPos;
+out vec4 oCol;
+void main() {
+    vec3 N = normalize(vN);
+    if (!gl_FrontFacing) N = -N;
+    vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
+    float nl = dot(N, L);
+    float sh = shadowAt(vLPos, nl);
+    vec3 alb = pow(vCol.rgb, vec3(2.2));
+    float gloss = vCol.a;
+    float sp = pow(max(dot(N, H), 0.0), mix(8.0, 120.0, gloss)) * gloss;
+    float fres = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5);
+    vec3 col = alb * (uSunCol * max(nl, 0.0) * sh + amb) + uSunCol * sp * (0.25 + fres) * sh * 0.5;
+    oCol = vec4(finish(col, vWPos), 0.0);
+}
+)";
+
 // ---------------------------------------------------------------- terrain
 static const char* kTerrainVS = R"(#version 300 es
 layout(location=0) in vec3 aPos;
@@ -151,29 +183,51 @@ void main() { vWPos = aPos; vN = aNrm; vLPos = uLightVP * vec4(aPos, 1.0); gl_Po
 )";
 
 static const char* kTerrainFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+// Photo textures up close (grass / meadow / DayZ mud / rock, triplanar on cliffs), procedural colour far away,
+// wet ground and mud puddles after rain (same puddle noise as the CPU, so the steam rises from the puddles).
+uniform sampler2D uTexGrass; uniform sampler2D uTexMeadow; uniform sampler2D uTexDirt; uniform sampler2D uTexRock;
+uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime;
 in vec3 vWPos; in vec3 vN; in vec4 vLPos;
 out vec4 oCol;
 float h21(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
 float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 4; ++i) { s += a * vn(p); p *= 2.03; a *= 0.5; } return s; }
+vec3 lin(vec3 c) { return c * c; }
+// two scales, the second rotated, so the photo tiles do not repeat visibly
+vec3 tex2(sampler2D t, vec2 p, float s) {
+    vec2 q = p / s, r = mat2(0.8, -0.6, 0.6, 0.8) * p / (s * 3.7);
+    return lin(mix(texture(t, q).rgb, texture(t, r).rgb, 0.35));
+}
+vec3 triRock(vec3 wp, vec3 n) {
+    vec3 w = pow(abs(n), vec3(4.0)); w /= dot(w, vec3(1.0));
+    return lin(texture(uTexRock, wp.zy / 5.0).rgb) * w.x + lin(texture(uTexRock, wp.xz / 5.0).rgb) * w.y + lin(texture(uTexRock, wp.xy / 5.0).rgb) * w.z;
+}
 void main() {
     vec3 N = normalize(vN);
     vec2 p = vWPos.xz;
     float n1 = fbm(p * 0.08), n2 = fbm(p * 0.9), n3 = vn(p * 7.0);
     float slope = 1.0 - N.y;
     float dist = length(vWPos - uCamPos);
-    vec3 grass = mix(vec3(0.060, 0.095, 0.028), vec3(0.135, 0.150, 0.055), n1);
-    grass = mix(grass, vec3(0.15, 0.125, 0.065), smoothstep(0.5, 0.8, fbm(p * 0.02)) * 0.75);
-    grass *= 0.78 + 0.44 * n2;
-    // close-range detail: clumps and blade speckle, faded out with distance
-    float near = 1.0 - smoothstep(6.0, 40.0, dist);
-    float clump = vn(p * 2.3) * 0.6 + vn(p * 6.1) * 0.4;
-    float blade = h21(floor(p * 38.0)) * 0.55 + h21(floor(p * 17.0 + 3.1)) * 0.45;
-    grass *= mix(1.0, 0.72 + 0.5 * clump * (0.6 + 0.7 * blade), near);
-    grass = mix(grass, vec3(0.17, 0.15, 0.08), near * smoothstep(0.82, 0.98, blade) * 0.5);
-    vec3 dirt = mix(vec3(0.20, 0.15, 0.10), vec3(0.30, 0.24, 0.17), n2) * mix(1.0, 0.75 + 0.5 * n3, near);
-    vec3 rock = mix(vec3(0.23, 0.22, 0.21), vec3(0.38, 0.36, 0.33), n1) * (0.75 + 0.5 * n3);
+    // ---- far: procedural colour
+    vec3 grassF = mix(vec3(0.060, 0.095, 0.028), vec3(0.135, 0.150, 0.055), n1);
+    float dryPatch = smoothstep(0.5, 0.8, fbm(p * 0.02));
+    grassF = mix(grassF, vec3(0.15, 0.125, 0.065), dryPatch * 0.75);
+    grassF *= 0.78 + 0.44 * n2;
+    vec3 dirtF = mix(vec3(0.20, 0.15, 0.10), vec3(0.30, 0.24, 0.17), n2);
+    vec3 rockF = mix(vec3(0.23, 0.22, 0.21), vec3(0.38, 0.36, 0.33), n1) * (0.75 + 0.5 * n3);
+    // ---- near: photo textures, tinted toward the far colour so the two meet without a seam
+    float nearT = 1.0 - smoothstep(25.0, 140.0, dist);
+    vec3 grass = grassF, dirt = dirtF, rock = rockF;
+    if (nearT > 0.0) {
+        vec3 g1 = tex2(uTexGrass, p, 2.6) * vec3(0.95, 0.92, 0.95);
+        vec3 g2 = tex2(uTexMeadow, p, 3.4) * 0.55;
+        vec3 gN = mix(g1, g2, smoothstep(0.35, 0.75, n1 * 0.7 + dryPatch * 0.6));
+        gN *= grassF / max(vec3(0.02), mix(vec3(0.085, 0.12, 0.035), vec3(0.13, 0.13, 0.06), dryPatch)) * 0.6 + 0.4;
+        vec3 dN = tex2(uTexDirt, p, 2.2) * 1.6 * (0.8 + 0.4 * n2);
+        vec3 rN = triRock(vWPos, N) * 1.35;
+        grass = mix(grassF, gN, nearT); dirt = mix(dirtF, dN, nearT); rock = mix(rockF, rN, nearT);
+    }
     vec3 snow = vec3(0.82, 0.85, 0.9) * (0.92 + 0.08 * n2);
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
@@ -181,17 +235,42 @@ void main() {
     vec3 alb = mix(grass, dirt, tDirt);
     alb = mix(alb, rock, tRock);
     alb = mix(alb, snow, tSnow);
+    // ---- rain: darker wet ground, mud puddles in the flat spots (they fill up to their hollows, never flood)
+    float wet = uWet * (1.0 - tSnow);
+    float pn = vn(p * 0.16) * 0.65 + vn(p * 0.55 + vec2(7.1, -3.3)) * 0.35;
+    float th = 1.0 - 0.30 * uPuddle;                         // puddle level: only the top of the noise floods
+    float flat1 = 1.0 - smoothstep(0.02, 0.06, slope);
+    float farF = 1.0 - smoothstep(70.0, 150.0, length(uCamPos - vWPos));   // far puddles would only shimmer as specks
+    float pud = smoothstep(th, th + 0.025, pn) * flat1 * (1.0 - tSnow) * step(0.01, uPuddle) * farF;
+    float mud = smoothstep(th - 0.10, th, pn) * flat1 * (1.0 - tSnow) * smoothstep(0.0, 0.25, uPuddle + uWet * 0.3);
+    vec3 mudCol = lin(texture(uTexDirt, p / 1.8).rgb) * 0.9;
+    alb = mix(alb, mudCol, mud * 0.85);
+    alb *= mix(1.0, 0.55, max(wet, mud * 0.6));
     // micro normal variation
     vec2 e = vec2(0.15, 0.0);
-    float g = (1.0 - tSnow) * 0.6;
-    N = normalize(N + vec3(vn(p * 3.0 + e.xy) - vn(p * 3.0 - e.xy), 0.0, vn(p * 3.0 + e.yx) - vn(p * 3.0 - e.yx)) * g);
+    float gN2 = (1.0 - tSnow) * 0.6 * (1.0 - pud);
+    N = normalize(N + vec3(vn(p * 3.0 + e.xy) - vn(p * 3.0 - e.xy), 0.0, vn(p * 3.0 + e.yx) - vn(p * 3.0 - e.yx)) * gN2);
+    if (pud > 0.0) {   // still water: flat, with rain ripples
+        vec2 rp = p * 6.0; vec2 ci = floor(rp); vec2 cf = fract(rp) - 0.5;
+        float ph = fract(uTime * 0.9 + h21(ci));
+        float rr = length(cf - (vec2(h21(ci + 3.1), h21(ci + 7.7)) - 0.5) * 0.4);
+        float ring = sin((rr - ph * 0.5) * 60.0) * exp(-rr * 9.0) * (1.0 - ph) * uRain;
+        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), pud) + vec3(cf.x, 0.0, cf.y) * ring * 0.4 * pud);
+    }
     vec3 L = normalize(uSunDir);
     float nl = max(dot(N, L), 0.0);
     float sh = shadowAt(vLPos, nl);
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * (0.85 + 0.15 * n2);
     vec3 V = normalize(uCamPos - vWPos), H = normalize(L + V);
-    float sp = pow(max(dot(N, H), 0.0), 40.0) * (tSnow * 0.5 + tRock * 0.1);
+    float gloss = max(wet * 0.35, pud);
+    float sp = pow(max(dot(N, H), 0.0), mix(40.0, 900.0, gloss)) * (tSnow * 0.5 + tRock * 0.1 + wet * 0.15 + pud * 1.2);
     vec3 col = alb * (uSunCol * nl * sh + amb) + uSunCol * sp * sh;
+    if (pud > 0.0) {   // reflect the sky (Fresnel), brown water underneath
+        float fr = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+        fr = min(fr, 0.6) * pud;                               // thin puddle edges stay dark wet mud                                     // muddy, ruffled water never turns into a full mirror
+        vec3 refl = mix(uFogCol, uSkyCol, 0.5) * 0.75;
+        col = mix(col, mix(mudCol * 0.35 * (uSunCol * nl + amb), refl, fr), pud * 0.92);
+    }
     oCol = vec4(finish(col, vWPos), 0.0);
 }
 )";
@@ -202,92 +281,136 @@ out vec2 vNdc;
 void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0; vNdc = p; gl_Position = vec4(p, 0.9999, 1.0); }
 )";
 
-// Volumetric clouds, rendered at reduced resolution into an RGBA8 target: rgb = in-scattered light / 4, a = transmittance.
-// Cumulus layer 1400..2900 m: a weather map sets coverage, a Perlin-Worley 3D texture the shape, Worley octaves erode
-// the edges (wispy bottoms, billowy tops). Each sample marches toward the sun / moon for self-shadowing (Beer + a
-// multiple-scattering term), with a two-lobe Henyey-Greenstein phase for the silver lining.
+// Clouds on a round planet, rendered at reduced resolution into an RGBA8 target: rgb = in-scattered light / 4,
+// a = transmittance. Every layer is a spherical shell around the Earth (R = 6371 km, centre below the camera), so the
+// layers bend down toward the horizon and meet it far away (~100+ km) instead of stretching flat to infinity:
+//   1. low stratocumulus 240..560 m    - small, fast-drifting puffs that sit on the mountain tops (volumetric)
+//   2. cumulus          1400..2900 m   - the main billowy layer (volumetric, self-shadowed)
+//   3. altocumulus       ~4.6 km       - thin dappled sheet (2D shell)
+//   4. cirrus            ~9 km         - wispy ice streaks; fast jet-stream wind but they look slow from so far away
+// Each volumetric sample marches toward the sun / moon for self-shadowing (Beer + a multiple-scattering term), with a
+// two-lobe Henyey-Greenstein phase for the silver lining.
 static const char* kCloudFS = R"(#version 300 es
 precision highp float;
 precision highp sampler3D;
 uniform mat4 uInvVP; uniform vec3 uCamPos; uniform vec3 uLightDir; uniform vec3 uLightCol;
 uniform vec3 uZenith; uniform vec3 uFogCol; uniform float uNight; uniform float uTime;
-uniform int uSteps; uniform int uLightSteps; uniform float uCoverage;
+uniform int uSteps; uniform int uLightSteps; uniform float uCoverage; uniform float uDark;
 uniform sampler3D uNoise;
 in vec2 vNdc; out vec4 oCol;
-const float kBot = 1400.0, kTop = 2900.0;
+const float R = 6371000.0;
 float remap(float v, float l0, float h0, float l1, float h1) { return l1 + (v - l0) * (h1 - l1) / (h0 - l0); }
-vec3 wind() { return vec3(uTime * 9.0, 0.0, uTime * 3.5); }
-float weather(vec3 p) {
-    vec3 q = vec3((p.xz + wind().xz * 0.5) * 0.000045, 0.31).xzy;
-    float w = texture(uNoise, q).r;
-    float w2 = texture(uNoise, vec3((p.xz - wind().xz * 0.2) * 0.00011, 0.73).xzy).g;
-    return clamp(smoothstep(0.5 - uCoverage * 0.45, 0.95 - uCoverage * 0.3, w) * 0.85 + w2 * 0.25 - 0.1, 0.0, 1.0);
+vec3 C;   // planet centre
+float alt(vec3 p) { return length(p - C) - R; }
+// distance along the ray to the shell of radius R + h (camera inside it)
+float shell(vec3 ro, vec3 d, float h) {
+    vec3 oc = ro - C; float b = dot(oc, d), c = dot(oc, oc) - (R + h) * (R + h);
+    float disc = b * b - c;
+    return disc < 0.0 ? -1.0 : -b + sqrt(disc);
 }
-float density(vec3 p, bool detail) {
-    float hf = (p.y - kBot) / (kTop - kBot);
+// layer parameters: x bottom, y top, z noise scale, w wind speed
+vec3 windOf(float speed) { return vec3(uTime * speed, 0.0, uTime * speed * 0.39); }
+float weather(vec3 p, vec3 w, float scale, float cov) {
+    vec3 q = vec3((p.xz + w.xz * 0.5) * 0.000045 * scale, 0.31).xzy;
+    float a = texture(uNoise, q).r;
+    float b = texture(uNoise, vec3((p.xz - w.xz * 0.2) * 0.00011 * scale, 0.73).xzy).g;
+    return clamp(smoothstep(0.5 - cov * 0.45, 0.95 - cov * 0.3, a) * 0.85 + b * 0.25 - 0.1, 0.0, 1.0);
+}
+float density(vec3 p, vec4 L, float cov0, bool detail) {
+    float h = alt(p);
+    float hf = (h - L.x) / (L.y - L.x);
     if (hf < 0.0 || hf > 1.0) return 0.0;
-    float cov = weather(p);
+    vec3 w = windOf(L.w);
+    float cov = weather(p, w, L.z, cov0);
     if (cov < 0.01) return 0.0;
-    // cumulus profile: flat-ish base, rounded top; denser clouds reach higher
     float prof = smoothstep(0.0, 0.07, hf) * smoothstep(1.0, 0.2 + 0.6 * cov, hf);
-    vec3 q = (p + wind()) * 0.00024;
+    vec3 q = (p + w) * 0.00024 * L.z;
     vec4 n = texture(uNoise, q);
     float wf = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
     float base = remap(n.r, wf - 1.0, 1.0, 0.0, 1.0) * prof;
     float d = clamp(remap(base, 1.0 - cov, 1.0, 0.0, 1.0), 0.0, 1.0) * cov;
     if (!detail || d <= 0.0) return d;
-    vec3 dn = texture(uNoise, (p + wind() * 1.6) * 0.0019).gba;
+    vec3 dn = texture(uNoise, (p + w * 1.6) * 0.0019 * L.z).gba;
     float df = dn.x * 0.625 + dn.y * 0.25 + dn.z * 0.125;
     df = mix(df, 1.0 - df, clamp(hf * 3.0, 0.0, 1.0));
     return clamp(remap(d, df * 0.32, 1.0, 0.0, 1.0), 0.0, 1.0);
 }
 float hg(float mu, float g) { float g2 = g * g; return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * mu, 1.5); }   // x 4 pi
-void main() {
-    vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
-    vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
-    if (d.y < 0.012) { oCol = vec4(0.0, 0.0, 0.0, 1.0); return; }
-    vec3 ro = uCamPos;
-    float t0 = (kBot - ro.y) / d.y, t1 = (kTop - ro.y) / d.y;
-    if (t0 > 60000.0) { oCol = vec4(0.0, 0.0, 0.0, 1.0); return; }
-    t1 = min(t1, t0 + 9000.0);
-    float steps = float(uSteps);
-    float dt = (t1 - t0) / steps;
-    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+// march one volumetric layer, front to back, adding into acc / T
+void march(vec3 ro, vec3 d, vec4 L, float cov, int steps, float jit, float ph, inout vec3 acc, inout float T, out float tHit) {
+    float t0 = max(shell(ro, d, L.x), 0.0), t1 = shell(ro, d, L.y);
+    tHit = t0;
+    if (t1 <= 0.0 || t0 > 160000.0) return;
+    t1 = min(t1, t0 + (L.y - L.x) * 6.0 + 2000.0);
+    float dt = (t1 - t0) / float(steps);
     float t = t0 + dt * jit;
-    vec3 L = normalize(uLightDir);
-    float mu = dot(d, L);
-    float ph = mix(hg(mu, 0.7), hg(mu, -0.2), 0.35);
-    float T = 1.0; vec3 acc = vec3(0.0);
+    vec3 Ld = normalize(uLightDir);
     const float sigma = 0.032;
-    for (int i = 0; i < 64; ++i) {
-        if (i >= uSteps || T < 0.02) break;
+    float fade = exp(-max(t0 - 3000.0, 0.0) / 30000.0);       // aerial perspective
+    for (int i = 0; i < 48; ++i) {
+        if (i >= steps || T < 0.02) break;
         vec3 p = ro + d * t;
-        float den = density(p, true);
+        float den = density(p, L, cov, true);
         if (den > 0.002) {
-            // light march toward the sun / moon
-            float od = 0.0, ls = 70.0; vec3 lp = p;
+            float od = 0.0, ls = 40.0 + (L.y - L.x) * 0.02; vec3 lp = p;
             for (int j = 0; j < 6; ++j) {
                 if (j >= uLightSteps) break;
-                lp += L * ls;
-                od += density(lp, false) * ls;
+                lp += Ld * ls;
+                od += density(lp, L, cov, false) * ls;
                 ls *= 1.9;
             }
             float beer = exp(-od * sigma);
-            float ms = exp(-od * sigma * 0.22) * 0.45;              // multiple scattering keeps thick clouds from going black
-            float powder = 1.0 - exp(-den * 18.0);                   // dark edges facing the light
-            float hf = (p.y - kBot) / (kTop - kBot);
+            float ms = exp(-od * sigma * 0.22) * 0.45;
+            float powder = 1.0 - exp(-den * 18.0);
+            float hf = clamp((alt(p) - L.x) / (L.y - L.x), 0.0, 1.0);
             vec3 amb = mix(uFogCol * 0.45, uZenith * 1.25 + uFogCol * 0.35, hf) * (0.7 + 0.3 * hf);
-            vec3 Ls = uLightCol * (beer * ph + ms) * mix(0.55, 1.0, powder) * 0.75 + amb;
-            float s = den * sigma;
-            float tr = exp(-s * dt);
-            acc += T * Ls * (1.0 - tr);
-            T *= tr;
+            vec3 Ls = (uLightCol * (beer * ph + ms) * mix(0.55, 1.0, powder) * 0.75 + amb) * (1.0 - 0.55 * uDark);
+            float tr = exp(-den * sigma * dt);
+            acc += T * Ls * (1.0 - tr) * fade;
+            T *= mix(1.0, tr, fade);
         }
         t += dt;
     }
-    // aerial perspective: far clouds melt into the horizon haze
-    float fade = exp(-max(t0 - 3000.0, 0.0) / 22000.0) * smoothstep(0.012, 0.06, d.y);
-    acc *= fade; T = mix(1.0, T, fade);
+}
+// thin 2D layer on a shell: returns (light, alpha)
+vec4 sheet(vec3 ro, vec3 d, float h, float scale, float speed, float cov, float stretch, float ph) {
+    float t = shell(ro, d, h);
+    if (t <= 0.0) return vec4(0.0);
+    vec3 p = ro + d * t;
+    vec3 w = windOf(speed);
+    vec2 q = (p.xz + w.xz) * scale;
+    q.x *= stretch;                                            // cirrus: long streaks along the jet stream
+    float n = texture(uNoise, vec3(q * 0.21, 0.13)).r * 0.6 + texture(uNoise, vec3(q * 0.63, 0.57)).g * 0.3 + texture(uNoise, vec3(q * 1.9, 0.91)).b * 0.1;
+    float a = smoothstep(0.62 - cov * 0.25, 0.86 - cov * 0.15, n);
+    a *= exp(-t / 140000.0);                                   // thinner toward the horizon haze
+    vec3 Ls = uLightCol * (0.35 + 0.65 * ph * 0.25) * 0.9 + uZenith * 1.1 + uFogCol * 0.3;
+    return vec4(Ls * (1.0 - 0.5 * uDark), a);
+}
+void main() {
+    vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
+    vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+    vec3 ro = uCamPos;
+    C = vec3(ro.x, -R, ro.z);
+    // below the horizon dip (a little under eye level on a round planet) the ground is in the way
+    float dip = -sqrt(2.0 * max(ro.y, 1.0) / R);
+    if (d.y < dip - 0.004) { oCol = vec4(0.0, 0.0, 0.0, 1.0); return; }
+    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    vec3 Ld = normalize(uLightDir);
+    float mu = dot(d, Ld);
+    float ph = mix(hg(mu, 0.7), hg(mu, -0.2), 0.35);
+    vec3 acc = vec3(0.0); float T = 1.0, tl, tc;
+    int lowSteps = max(8, uSteps / 2);
+    march(ro, d, vec4(240.0, 560.0, 2.2, 14.0), max(uCoverage * 0.9 - 0.18, 0.0), lowSteps, jit, ph, acc, T, tl);
+    march(ro, d, vec4(1400.0, 2900.0, 1.0, 9.0), uCoverage, uSteps, jit, ph, acc, T, tc);
+    // high thin sheets behind the volumetric layers
+    vec4 ac = sheet(ro, d, 4600.0, 0.00009, 18.0, uCoverage * 0.8, 1.0, ph);
+    vec4 ci = sheet(ro, d, 9000.0, 0.00004, 45.0, 0.45 + uCoverage * 0.4, 3.0, ph);
+    ac.a *= 0.45; ci.a *= 0.4;
+    acc += T * ac.rgb * ac.a; T *= 1.0 - ac.a;
+    acc += T * ci.rgb * ci.a; T *= 1.0 - ci.a;
+    // melt into the horizon haze
+    float hz = smoothstep(dip - 0.004, dip + 0.05, d.y);
+    acc *= hz; T = mix(1.0, T, hz);
     oCol = vec4(sqrt(acc * 0.25), T);   // sqrt encode: no banding in dim night clouds
 }
 )";
@@ -321,30 +444,77 @@ vec3 starLayer(vec3 dir, float scale, float prob, float bright, float fw) {
     return col * I * tw;
 }
 vec3 rotAxis(vec3 v, vec3 k, float a) { float c = cos(a), s = sin(a); return v * c + cross(k, v) * s + k * dot(k, v) * (1.0 - c); }
+// ---- the atmosphere as layered spherical shells around a round Earth (single scattering):
+//   troposphere: air molecules (Rayleigh, scale height 8 km) + haze / dust (Mie, 1.2 km), where all the weather is
+//   stratosphere: the ozone layer (~10-40 km, peak ~25 km) absorbs orange light, which keeps twilight skies blue
+//   mesosphere and above: almost nothing left; the shell ends at 100 km (Karman line), then space and the stars
+const float Rg = 6371000.0, Ra = 6471000.0;
+const vec3 kBetaR = vec3(5.8e-6, 13.5e-6, 33.1e-6);
+const float kBetaM = 21e-6;
+const vec3 kBetaO = vec3(0.650e-6, 1.881e-6, 0.085e-6);
+vec2 sph(vec3 ro, vec3 d, float r) { float b = dot(ro, d), c = dot(ro, ro) - r * r, k = b * b - c; if (k < 0.0) return vec2(1e9, -1e9); k = sqrt(k); return vec2(-b - k, -b + k); }
+vec3 dens(float h) { return vec3(exp(-h / 8000.0), exp(-h / 1200.0), max(0.0, 1.0 - abs(h - 25000.0) / 15000.0)); }
+vec3 tauOf(vec3 od) { return kBetaR * od.x + kBetaM * 1.1 * od.y + kBetaO * od.z; }
+// returns in-scattered light; trans = transmittance along the view ray (for the sun disc)
+vec3 atmosphere(vec3 d, vec3 S, float camH, out vec3 trans) {
+    vec3 ro = vec3(0.0, Rg + camH, 0.0);
+    vec2 ta = sph(ro, d, Ra), tg = sph(ro, d, Rg);
+    float tmax = ta.y; if (tg.x > 0.0) tmax = min(tmax, tg.x);
+    const int N = 12; float ds = tmax / float(N);
+    vec3 od = vec3(0.0), sR = vec3(0.0), sM = vec3(0.0);
+    for (int i = 0; i < N; ++i) {
+        vec3 p = ro + d * (ds * (float(i) + 0.5));
+        float h = length(p) - Rg;
+        vec3 dd = dens(h) * ds; od += dd;
+        // toward the sun: blocked by the planet (Earth's shadow at dusk) or through the shells
+        if (sph(p, S, Rg).x > 0.0) continue;
+        float tl = sph(p, S, Ra).y, dl = tl / 4.0; vec3 lod = vec3(0.0);
+        for (int j = 0; j < 4; ++j) lod += dens(length(p + S * (dl * (float(j) + 0.5))) - Rg) * dl;
+        vec3 at = exp(-tauOf(od + lod));
+        sR += dd.x * at; sM += dd.y * at;
+    }
+    trans = exp(-tauOf(od));
+    float mu = dot(d, S);
+    float pR = 3.0 / (16.0 * 3.14159) * (1.0 + mu * mu);
+    float g = 0.76, g2 = g * g;
+    float pM = 3.0 / (8.0 * 3.14159) * ((1.0 - g2) * (1.0 + mu * mu)) / ((2.0 + g2) * pow(1.0 + g2 - 2.0 * g * mu, 1.5));
+    return 11.0 * (sR * kBetaR * pR + sM * kBetaM * pM);
+}
+uniform float uDark;
 void main() {
     vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
     vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
     float fw = length(fwidth(d));                 // pixel footprint (radians), taken in uniform control flow
-    float h = max(d.y, 0.0);
-    vec3 col = mix(uFogCol, uZenith, pow(h, 0.45));
     vec3 S = normalize(uSunDir);
+    float camH = max(uCamPos.y, 0.0) + 2.0;
+    float dip = -sqrt(2.0 * camH / Rg);           // the horizon of a round planet lies a little below eye level
+    vec3 dv = d; if (dv.y < dip + 0.002) dv = normalize(vec3(d.x, dip + 0.002, d.z));
+    vec3 trans;
+    vec3 col = atmosphere(dv, S, camH, trans) * 0.9;
+    // twilight / night: the moon-lit and airglow sky (the physical sky is black once the sun is down)
+    float h = max(d.y - dip, 0.0);
+    col += mix(uFogCol, uZenith, pow(h, 0.45)) * uNight * 0.9;
+    // meet the terrain haze at the horizon so distant hills melt into the sky
+    col = mix(col, uFogCol, (1.0 - smoothstep(dip, dip + 0.10, d.y)) * 0.55 * uDay);
+    col = mix(col, uFogCol * 0.9, uDark * 0.85);                  // overcast rain sky
     float s = max(dot(d, S), 0.0);
     float sunUp = smoothstep(-0.05, 0.02, S.y);
-    col += vec3(1.0, 0.7, 0.45) * (pow(s, 8.0) * 0.25 + pow(s, 64.0) * 0.6) * sunUp;
-    vec3 sunDisc = vec3(18.0, 16.0, 13.0) * smoothstep(0.9994, 0.9997, s) * sunUp;
+    col += vec3(1.0, 0.7, 0.45) * pow(s, 64.0) * 0.25 * sunUp * (1.0 - uDark);
+    vec3 sunDisc = vec3(30.0, 27.0, 23.0) * trans * smoothstep(0.9994, 0.9997, s) * sunUp * (1.0 - uDark);
     // night sky: stars turning around the celestial pole (north, ~40 deg up), the Milky Way, the moon
     vec3 night = vec3(0.0);
-    if (uNight > 0.01 && d.y > -0.02) {
+    if (uNight > 0.01 && d.y > dip - 0.02) {
         vec3 pole = normalize(vec3(0.0, 0.64, -0.77));
         vec3 sd = rotAxis(d, pole, uStarRot);
-        float vis = uNight * smoothstep(-0.02, 0.18, d.y);
+        float vis = uNight * smoothstep(dip - 0.01, dip + 0.12, d.y);
         vec3 mwN = normalize(vec3(0.35, 0.45, 0.82));
         float band = exp(-pow(dot(sd, mwN) / 0.16, 2.0));
         float dust = texture(uNoise, sd * 0.9 + 0.3).r;
         float glow = texture(uNoise, sd * 2.3).g;
         vec3 mw = vec3(0.55, 0.60, 0.80) * band * (0.35 + 0.65 * glow) * smoothstep(0.25, 0.75, dust) * 0.05;
         vec3 st = starLayer(sd, 160.0, 0.05, 1.2, fw) + starLayer(sd, 330.0, 0.07 + band * 0.12, 0.55, fw) + starLayer(sd.zxy, 620.0, 0.05 + band * 0.25, 0.3, fw);
-        float ext = mix(0.35, 1.0, smoothstep(0.0, 0.35, d.y));     // fainter through the thick air near the horizon
+        float airmass = 1.0 / max(d.y - dip + 0.025, 0.025);            // thicker air toward the horizon of the round sky
+        float ext = exp(-0.28 * (airmass - 1.0)) * (1.0 - uDark);
         night = (st * ext + mw) * vis;
         vec3 M = normalize(uMoonDir);
         float m = dot(d, M);
@@ -364,8 +534,63 @@ void main() {
         vec4 c = texture(uCloudTex, vNdc * 0.5 + 0.5);
         col = col * c.a + c.rgb * c.rgb * 4.0;
     }
-    if (d.y < 0.0) col = mix(uFogCol, uFogCol * 0.8, min(-d.y * 4.0, 1.0));
+    if (d.y < dip) col = mix(uFogCol, uFogCol * 0.8, min((dip - d.y) * 4.0, 1.0));
     oCol = vec4(pow(aces(col * 0.85), vec3(1.0 / 2.2)), 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- rain streaks (no vertex buffers: gl_VertexID -> drop)
+// Drops live in a box around the camera that wraps, so the shower follows the player; each is a short line along its
+// fall velocity (with a little wind), fading with distance and toward the box edges.
+static const char* kRainVS = R"(#version 300 es
+uniform mat4 uVP; uniform vec3 uCamPos; uniform float uTime; uniform vec2 uWind;
+out float vA; out float vEnd;
+float h(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
+void main() {
+    int id = gl_VertexID / 2; float e = float(gl_VertexID & 1);
+    float f = float(id);
+    const float B = 26.0, Hh = 18.0;
+    vec3 base = vec3(h(f) * B, h(f + 0.37) * Hh, h(f + 0.71) * B);
+    float spd = 8.0 + h(f + 0.13) * 2.5;
+    vec3 vel = vec3(uWind.x, -spd, uWind.y);
+    vec3 p = base + vel * uTime;
+    // wrap into the box centred on the camera
+    vec3 lo = uCamPos - vec3(B * 0.5, Hh * 0.45, B * 0.5);
+    p = lo + mod(p - lo, vec3(B, Hh, B));
+    p += vel * (e * -0.055);             // streak: ~0.45 m long (motion blur of one frame at 1/60 s * 1.5)
+    float d = length(p - uCamPos);
+    vA = (1.0 - smoothstep(4.0, 13.0, d)) * smoothstep(0.3, 1.2, d);
+    vEnd = e;
+    gl_Position = uVP * vec4(p, 1.0);
+}
+)";
+static const char* kRainFS = R"(#version 300 es
+precision mediump float;
+uniform vec3 uCol; uniform float uAmt;
+in float vA; in float vEnd; out vec4 oCol;
+void main() { oCol = vec4(uCol, vA * uAmt * (0.35 + 0.65 * vEnd)); }
+)";
+
+// ---------------------------------------------------------------- steam wisps from drying mud puddles (soft points)
+static const char* kSteamVS = R"(#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec2 aAge;   // age 0..1, size (m)
+uniform mat4 uVP; uniform vec3 uCamPos; uniform float uPxPerM;
+out float vA;
+void main() {
+    gl_Position = uVP * vec4(aPos, 1.0);
+    float d = max(length(aPos - uCamPos), 0.5);
+    gl_PointSize = clamp(aAge.y * uPxPerM / d, 1.0, 160.0);
+    vA = smoothstep(0.0, 0.25, aAge.x) * (1.0 - smoothstep(0.55, 1.0, aAge.x)) * (1.0 - smoothstep(25.0, 40.0, d));
+}
+)";
+static const char* kSteamFS = R"(#version 300 es
+precision mediump float;
+uniform vec3 uCol; in float vA; out vec4 oCol;
+void main() {
+    vec2 q = gl_PointCoord * 2.0 - 1.0;
+    float r = dot(q, q);
+    if (r > 1.0) discard;
+    oCol = vec4(uCol, vA * (1.0 - r) * (1.0 - r) * 0.16);
 }
 )";
 
@@ -374,13 +599,67 @@ static const char* kPostVS = R"(#version 300 es
 out vec2 vUV;
 void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); vUV = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }
 )";
+// loading screen background: cover-fit, a slow push-in, darkened toward the edges
+static const char* kBlitFS = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uTex; uniform vec2 uScale; uniform float uZoom; uniform float uAlpha;
+in vec2 vUV; out vec4 oCol;
+void main() {
+    vec2 uv = (vUV - 0.5) * uScale / uZoom + 0.5;
+    vec3 c = texture(uTex, vec2(uv.x, 1.0 - uv.y)).rgb;
+    vec2 q = vUV - 0.5;
+    c *= 1.0 - dot(q, q) * 1.1;
+    oCol = vec4(c * uAlpha, 1.0);
+}
+)";
+
 static const char* kPostFS = R"(#version 300 es
 precision highp float;
 uniform sampler2D uScene; uniform vec2 uTexel; uniform int uFxaa;
 uniform float uBright; uniform float uContrast; uniform float uSat; uniform float uVignette;
-uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol;
+uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol; uniform float uFlare;
 in vec2 vUV; out vec4 oCol;
 float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+// camera lens flare: how much of the sun is visible (open, bright sky around the sun's screen position; hills, the
+// character and thick clouds hide it), then ghosts mirrored through the screen centre, a halo ring and a starburst
+vec3 lensFlare(vec2 uv, vec2 sp, float asp) {
+    float vis = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        float a = float(i) * 2.39996, r = 0.004 + 0.012 * fract(float(i) * 0.618);
+        vec4 s = texture(uScene, sp + vec2(cos(a) / asp, sin(a)) * r);
+        vis += s.a * smoothstep(0.75, 0.98, lum(s.rgb));
+    }
+    vis /= 12.0;
+    if (vis < 0.003) return vec3(0.0);
+    vec2 c = vec2(0.5);
+    vec2 axis = c - sp;                                 // ghosts lie on the line from the sun through the centre
+    vec3 f = vec3(0.0);
+    vec2 pa = vec2(asp, 1.0);
+    // starburst / glare on the sun itself
+    vec2 d = (uv - sp) * pa; float r = length(d), ang = atan(d.y, d.x);
+    float rays = pow(abs(cos(ang * 6.0 + 0.4)), 30.0) * 0.6 + pow(abs(cos(ang * 9.0 - 0.9)), 60.0) * 0.4;
+    f += vec3(1.0, 0.92, 0.8) * (rays * exp(-r * 12.0) * 0.22 + exp(-r * 30.0) * 0.3);
+    // ghosts: soft discs of different size / colour (lens element reflections)
+    const int NG = 6;
+    float gp[6] = float[6](0.35, 0.62, 0.9, 1.25, 1.55, 1.85);
+    float gs[6] = float[6](0.030, 0.060, 0.022, 0.090, 0.040, 0.14);
+    vec3 gc[6] = vec3[6](vec3(0.9, 0.6, 0.3), vec3(0.3, 0.7, 0.5), vec3(0.8, 0.8, 1.0), vec3(0.4, 0.5, 0.9), vec3(0.9, 0.5, 0.7), vec3(0.5, 0.8, 0.9));
+    for (int i = 0; i < NG; ++i) {
+        vec2 gpos = sp + axis * gp[i];
+        float gd = length((uv - gpos) * pa);
+        float disc = smoothstep(gs[i], gs[i] * 0.7, gd) * (0.6 + 0.4 * smoothstep(gs[i] * 0.4, gs[i], gd));
+        f += gc[i] * disc * 0.06;
+    }
+    // halo ring around the centre, opposite the sun, with a little chromatic split
+    vec2 hv = (uv - c) * pa; float hr = length(hv);
+    float hrad = 0.42;
+    float side = smoothstep(0.0, 0.7, dot(normalize(hv + 1e-5), normalize(-axis * pa + 1e-5)));
+    vec3 halo = vec3(exp(-pow((hr - hrad * 1.00) / 0.012, 2.0)), exp(-pow((hr - hrad * 0.985) / 0.012, 2.0)), exp(-pow((hr - hrad * 0.97) / 0.012, 2.0)));
+    f += halo * side * 0.05;
+    // streak across the lens
+    f += vec3(0.6, 0.7, 1.0) * exp(-abs(d.y) * 220.0) * exp(-abs(d.x) * 3.0) * 0.12;
+    return f * vis;
+}
 vec3 fxaa(vec2 uv) {
     vec3 rgbNW = texture(uScene, uv + vec2(-1, -1) * uTexel).rgb, rgbNE = texture(uScene, uv + vec2(1, -1) * uTexel).rgb;
     vec3 rgbSW = texture(uScene, uv + vec2(-1, 1) * uTexel).rgb, rgbSE = texture(uScene, uv + vec2(1, 1) * uTexel).rgb;
@@ -417,6 +696,7 @@ void main() {
         float r = length((vUV - uSunUV) * vec2(uTexel.y / uTexel.x, 1.0));
         c += uRayCol * acc * uRays * (0.6 + 0.4 / (1.0 + r * 6.0));
     }
+    if (uFlare > 0.001) c += lensFlare(vUV, uSunUV, uTexel.y / uTexel.x) * uRayCol * uFlare;
     c = c * (0.6 + uBright * 0.8);
     c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
     c = mix(vec3(lum(c)), c, uSat * 2.0);

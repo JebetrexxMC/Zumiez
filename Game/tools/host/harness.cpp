@@ -39,6 +39,7 @@ int main(int argc, char** argv)
     const std::string only = argc > 2 ? argv[2] : "all";
     auto want = [&](const char* s) { return only == "all" || only.find(s) != std::string::npos; };
 
+    g.fastLoad = only.find("loading") == std::string::npos;   // the 25 s world loading screen only in its own test
     Frames(1, 0.016f);
     if (want("menu")) { PointerDown(1, 300, 3500 * 0 + 590 * 720 / 1080.f + 20); Frames(1, 0.016f); Shot("/tmp/z_menu.png"); PointerUp(1, true); }
     if (want("settings")) {
@@ -62,12 +63,43 @@ int main(int argc, char** argv)
             Shot(k == 0 ? "/tmp/z_face.png" : "/tmp/z_face34.png");
         }
     }
+    if (want("anim")) {   // studio strips: side + front views over one cycle, per pose kind (fast, no world)
+        int ci = argc > 3 ? std::atoi(argv[3]) : 0;
+        const std::string kind = argc > 4 ? argv[4] : "run";
+        g.selectIndex = ci; RequestCharacter(ci, Screen::CharSelect); Frames(3, 0.016f);
+        AnimState& as = g.animState; as = AnimState(); as.seed = (float)ci;
+        float sp = kind == "walk" ? 1.4f : kind == "run" ? 3.9f : kind == "climb" ? 0.6f : 0.f;
+        if (kind == "tired") { as.exhausted = true; as.stamina = 0.05f; }
+        if (kind == "climb") { as.climb = 1.f; as.slope = rad(50.f); as.holdItem = 3; g.heldPreview = IT_ICEAXE; }
+        if (kind == "axe") { as.holdItem = 3; g.heldPreview = IT_ICEAXE; sp = 1.4f; }
+        if (kind.rfind("hold", 0) == 0) { as.holdItem = kind == "hold2" ? 2 : 1; as.holdW = 1; g.heldPreview = kind == "hold2" ? IT_BEANS : IT_WATER; }
+        if (kind == "eat") { as.holdItem = 1; as.holdW = 1; as.useT = 0.5f; g.heldPreview = IT_APPLE; }
+        if (kind == "slope") { as.groundOfs[0] = 0.35f; as.groundOfs[1] = -0.30f; as.groundN[0] = as.groundN[1] = norm(V3(0, 1, -0.7f)); }
+        for (int i = 0; i < 90; ++i) { as.speed = sp; g.character->anim.Update(g.character->model, as, 0.033f, g.pose); }
+        for (int view = 0; view < 3; ++view)
+            for (int k = 0; k < 6; ++k) {
+                for (int i = 0; i < 4; ++i) { as.speed = sp; g.character->anim.Update(g.character->model, as, 0.0333f * (sp > 0 ? 1.f : 3.f) / 1.f, g.pose); }
+                View v; v.world = false; v.farZ = 50.f;
+                v.proj = perspective(rad(30.f), 1600.f / 720.f, 0.1f, 50.f);
+                v.eye = view == 0 ? V3(4.4f, 1.0f, 0.f) : view == 1 ? V3(0.6f, 1.2f, 4.4f) : V3(-1.2f, 1.4f, 1.6f);
+                v.view = lookAt(v.eye, V3(0, 0.9f, 0), V3(0, 1, 0)); v.vp = v.proj * v.view;
+                g.ui.Begin(1600, 720);
+                RenderScene(v, M4(), V3(0, 0.9f, 0), true);
+                g.ui.End(); glFinish();
+                char nm[64]; std::snprintf(nm, sizeof nm, "/tmp/za_%s_%d_%d.png", kind.c_str(), view, k); Shot(nm);
+            }
+    }
     if (want("hud")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);
         const double t0 = Now(); Frames(10, 0.033f); std::fprintf(stderr, "10 frames %.2fs, grass tiles %zu\n", Now() - t0, g.grassTiles.size());
         g.stats.hydration = 0.33f; g.stats.food = 0.62f; g.stats.blood = 0.9f; g.stats.health = 0.15f; g.stats.energy = 0.8f;
         g.hotSel = 1; Frames(2, 0.033f); Shot("/tmp/z_hud.png");
+        LayoutHud(); g.ui.taps.push_back({ g.hudHot[1].x + 10, g.hudHot[1].y + 10, false }); Frames(20, 0.033f);
+        std::fprintf(stderr, "held %d\n", g.held); Shot("/tmp/z_hud_hold.png");
+        g.fpp = true; Frames(10, 0.033f); Shot("/tmp/z_hud_hold_fpp.png"); g.fpp = false;
+        LayoutHud(); g.ui.taps.push_back({ g.hudHot[1].x + 10, g.hudHot[1].y + 10, false }); Frames(4, 0.033f);
+        std::fprintf(stderr, "held after 2nd tap %d\n", g.held);
         // grass close-up: low camera
         g.camPitch = rad(-4.f); g.tod = 9.f; Frames(4, 0.033f); Shot("/tmp/z_grass.png");
         // sunrise rays: look toward the rising sun (east = +X)
@@ -94,6 +126,38 @@ int main(int argc, char** argv)
             g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z) + s.yawOff; g.camPitch = rad(s.pitch);
             const double t0 = Now(); Frames(3, 0.033f); std::fprintf(stderr, "%s %.2fs/3f\n", s.f, Now() - t0); Shot(s.f);
         }
+    }
+    if (want("bgshot")) {   // background for the loading screen
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.fpp = true; g.set.clouds = 2; g.screen = Screen::Game; g.loading = false;
+        float best = -1e9f; V3 bp;
+        for (int z = -1200; z <= 1200; z += 40) for (int x = -1200; x <= 1200; x += 40) { float h = terrain::groundAt((float)x, (float)z); if (h > best) { best = h; bp = V3((float)x, h, (float)z); } }
+        const float ts[] = { 6.4f, 17.9f, 19.0f };
+        for (int k = 0; k < 3; ++k) {
+            g.tod = ts[k]; ComputeEnv(g.tod);
+            const V3 dlt = bp - g.pos; g.camYaw = std::atan2(dlt.x, dlt.z); g.camPitch = rad(-4.f);
+            Frames(8, 0.033f); char f[64]; std::snprintf(f, sizeof f, "/tmp/z_bg%d.png", k); Shot(f);
+        }
+        g.hideHud = false; g.fpp = false;
+    }
+    if (want("loading")) {
+        SpawnNew(0); RequestCharacter(0, Screen::Game, true);
+        Frames(30, 0.1f); Shot("/tmp/z_loading_a.png");
+        Frames(80, 0.1f); Shot("/tmp/z_loading_b.png");      // 11 s: second tip
+        Frames(100, 0.1f); std::fprintf(stderr, "loading t=%.1f screen game %d\n", g.loadT, (int)(g.screen == Screen::Game));
+        Frames(50, 0.1f); std::fprintf(stderr, "after 26 s: loading %d screen game %d\n", (int)g.loading, (int)(g.screen == Screen::Game));
+    }
+    if (want("weather")) {
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.set.dayLen = 3;
+        g.tod = 10.f; g.wx.hours = 24.0 + 10.0; g.wx.rolledDay = 1; g.wx.rainStart = g.wx.hours - 2; g.wx.rainEnd = g.wx.hours + 3;
+        g.wx.rain = 1; g.wx.wet = 1; g.wx.puddle = 1;
+        g.camPitch = rad(22.f); Frames(20, 0.033f); Shot("/tmp/z_rain.png");
+        g.camPitch = rad(-8.f); Frames(5, 0.033f); Shot("/tmp/z_rain_sky.png");
+        g.wx.rainEnd = g.wx.hours - 0.8; g.wx.rain = 0; g.wx.puddle = 0.75f; g.wx.wet = 0.6f; g.wx.sinceRain = 0.8f;
+        g.tod = 11.f; g.wx.hours = 24.0 + 11.0; g.camPitch = rad(20.f); Frames(90, 0.033f); Shot("/tmp/z_drying.png");
+        g.tod = 15.5f; g.wx.hours = 24.0 + 15.5; g.wx.puddle = 0.f; g.wx.wet = 0; g.wx.sinceRain = 9.f; g.wx.rainEnd = g.wx.hours - 5;
+        g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z); g.camPitch = rad(-12.f); Frames(10, 0.033f); Shot("/tmp/z_flare.png");
     }
     if (want("game")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;

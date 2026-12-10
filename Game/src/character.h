@@ -48,6 +48,11 @@ struct AnimState {
     float fear = 0;          // 0..1 (darkness)
     bool aimOn = false;      // first person: the head follows the camera
     float aimYaw = 0, aimPitch = 0;   // relative to the body, radians (pitch + = down)
+    float climb = 0;         // 0..1 climbing a steep slope with the ice axe (target, smoothed by the animator)
+    float slope = 0;         // uphill angle along the facing direction, radians (+ up, - down)
+    int holdItem = 0;        // 0 nothing, 1 small item in the right hand, 2 item in both hands, 3 ice axe (hangs / climbs)
+    float holdW = 0;         // 0..1 item raised in the hand (pick-up animation, set by the animator from holdItem)
+    float useT = -1;         // 0..1 eating / drinking / bandaging (hand to the mouth), < 0 none
     // ---- behaviour state (owned by the animator)
     uint32_t rng = 0;
     float breathPh = 0;
@@ -57,6 +62,7 @@ struct AnimState {
     float startle = 0;
     float tiredW = 0, exhaustW = 0, coldW = 0, fearW = 0;
     float drop = 0;          // pelvis lowered for uneven ground
+    float climbW = 0, slopeS = 0;
     int mood = MOOD_CALM;
 };
 
@@ -64,6 +70,8 @@ struct Pose {
     std::vector<M4> world;   // per bone, model space
     std::vector<M4> skin;    // world * invRest
     V3 rootOffset;           // pelvis bob, applied by the skeleton
+    // grip of each hand (model space): palm centre, finger direction, palm normal (out of the palm), thumb direction
+    V3 grip[2], gripDir[2], gripN[2], gripThumb[2];
 };
 
 // Retargeted loop converted from a DayZ Mod RTM (Tools/dayz/rtm2zanim.py): per bone a model-space rotation track

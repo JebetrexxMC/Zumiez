@@ -50,6 +50,17 @@ def can_mask():
     dr.ellipse([x0 + BIG * 0.04, y0 + BIG * 0.012, x1 - BIG * 0.04, y0 + e - BIG * 0.012], fill=255)
     return ImageChops.subtract(ImageChops.subtract(im, lab.point(lambda v: v // 2)), rim.point(lambda v: v // 3))
 
+def iceaxe_mask():             # mountaineering ice axe: diagonal shaft, pick + adze head, spike
+    im = Image.new("L", (BIG, BIG), 0); d = ImageDraw.Draw(im)
+    w = BIG * 0.075
+    d.line([(BIG * 0.30, BIG * 0.24), (BIG * 0.80, BIG * 0.88)], fill=255, width=int(w))          # shaft
+    d.polygon([(BIG * 0.80, BIG * 0.88), (BIG * 0.86, BIG * 0.96), (BIG * 0.75, BIG * 0.92)], fill=255)   # spike
+    # head across the top of the shaft: long curved pick to the left, flat adze to the right
+    d.polygon([(BIG * 0.30, BIG * 0.16), (BIG * 0.36, BIG * 0.30), (BIG * 0.10, BIG * 0.52), (BIG * 0.06, BIG * 0.50)], fill=255)
+    d.polygon([(BIG * 0.27, BIG * 0.19), (BIG * 0.36, BIG * 0.13), (BIG * 0.56, BIG * 0.07), (BIG * 0.60, BIG * 0.17), (BIG * 0.38, BIG * 0.27)], fill=255)
+    d.ellipse([BIG * 0.23, BIG * 0.13, BIG * 0.39, BIG * 0.29], fill=255)
+    return im
+
 def solid_of(mask):            # fill the holes: everything the outside cannot reach
     b = mask.point(lambda v: 255 if v > 100 else 0)
     big = Image.new("L", (BIG + 2, BIG + 2), 0); big.paste(b, (1, 1))
@@ -81,6 +92,9 @@ cells.append(can_mask())                              # 24 canned beans
 cells.append(glyph(0xe3f3, fill=1, weight=500))      # 25 bandage
 cells.append(glyph(0xe316, fill=0, weight=700))      # 26 chevron up
 cells.append(glyph(0xe313, fill=0, weight=700))      # 27 chevron down
+cells.append(iceaxe_mask())                           # 28 ice axe item
+cells.append(glyph(0xe925, fill=1, weight=500))      # 29 hand (take)
+cells.append(glyph(0xf176, fill=0, weight=500))      # 30 rain
 
 atlas = Image.new("L", (CELL * COLS, CELL * COLS), 0)
 for i, c in enumerate(cells):

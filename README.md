@@ -4,7 +4,10 @@ A native Android 3D game. It has realistic characters (about 300,000 vertices ea
 
 One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and **arm64-v8a** (newer 64-bit phones). Android picks the right library when it installs the app. Requirements: Android 5.0 (API 21) or newer and OpenGL ES 3.0.
 
+![Loading screen](Docs/screenshots/loading.jpg)
 ![Volumetric clouds](Docs/screenshots/clouds_noon.jpg)
+![Rain and mud puddles](Docs/screenshots/rain.jpg)
+![Held item and action buttons](Docs/screenshots/hold.jpg)
 ![Sunset clouds](Docs/screenshots/clouds_sunset.jpg)
 ![Night stars](Docs/screenshots/night_stars.jpg)
 ![HUD, grass and radar](Docs/screenshots/hud.jpg)
@@ -14,6 +17,21 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![First person](Docs/screenshots/game_fpp.jpg)
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
+
+## What's new in 0.4.0
+
+- **Round-planet sky**: the sky is now a physically based atmosphere of spherical shells around a 6371 km Earth (air molecules, haze, and the ozone layer around 10 to 40 km, fading out at the 100 km Karman line). The horizon sits slightly below eye level (horizon dip) and stars fade through the thicker air near it.
+- **Layered clouds on curved shells**: fast low puffs at 240 to 560 m that sit on the mountain tops, the volumetric cumulus layer at 1.4 to 2.9 km, a thin altocumulus sheet at about 4.6 km and slow-looking cirrus streaks at about 9 km. All layers bend down to meet the far horizon.
+- **Weather**: random rain on some days (35% chance a day, 1 to 3 hours), grey overcast sky, rain streaks, darker wet ground and mud puddles with ripples and sky reflections in flat spots and hollows. The map never floods. Puddles dry over about 3 game hours, with thin steam rising while they dry.
+- **Lens flare** from the sun: starburst, ghosts, halo and streak, hidden by hills, the character and thick clouds.
+- **Realistic ground**: photo textures for grass, meadow, dirt (DayZ community assets) and rock with anti-tiling and triplanar rock. The long criss-cross shadow lines on the ground at dusk and night are gone.
+- **Climbing**: slopes steeper than 38 degrees cannot be walked. Your survivor slides along them with a "TOO STEEP" message. The new **ice axe** (hotbar slot 5) allows climbing up to 72 degrees with a reaching climb pose.
+- **Animation fixes**: real motion-capture running (CMU mocap), no more legs sinking into or stretching over steep mountains, no twisted legs, and the exhausted pose now rests the hands on the thighs instead of passing through them.
+- **Held items**: tap a hotbar slot to take the item into one or both hands (apple, bottle, can, bandage, ice axe models). EAT / DRINK / USE and DROP buttons appear next to the crosshair. Tap the slot again to put it away. Dropped items lie on the ground and can be picked up with TAKE.
+- **Loading screen**: entering the world shows a 25 s loading screen (24 s + 20 ticks) with a spinning circle, NOW LOADING and a percentage, plus 174 two-sentence tips that change every 10 s (9 s + 20 ticks).
+- **Frame rate** dropdown in Settings > Graphics: 30, 60 or 120 FPS (120 needs a 120 Hz screen).
+- The character switch button was removed from the in-game HUD. Choose your survivor on the character screen.
+- Inventory: "DRAG TO ROTATE" no longer overlaps the character's feet. The third-person camera no longer clips into slopes.
 
 ## What's new in 0.3.1
 
@@ -68,13 +86,13 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 - **Controls**:
   - Left joystick: moves relative to the camera (in first person: forward, back and strafe). Push the stick fully to run.
   - Drag on the right side to look around.
-  - Top-right icons: switch character, TPP / FPP camera, pause (Resume / Settings / Main Menu). The Android back button also works (it closes the inventory).
-  - Hotbar: tap to select, tap again to use. **=** opens the inventory.
+  - Top-right icons: TPP / FPP camera, pause (Resume / Settings / Main Menu). The Android back button also works (it closes the inventory).
+  - Hotbar: tap a slot to hold the item, use the buttons next to the crosshair, tap the slot again to put it away. **=** opens the inventory.
 - **HUD**: clock, icon buttons, radar, hotbar, survival stats and stamina bar (see 0.3.0 above).
 - **Settings**:
-  - Graphics: resolution scale, level of detail (Low / High / Ultra), shadows, anti-aliasing (FXAA / MSAA 2x / 4x), FPS limit, V-sync, world streaming (450 m / 1 km / 2 km / 4.5 km), grass quality, grass distance, sun rays, brightness, contrast, saturation.
+  - Graphics: resolution scale, level of detail (Low / High / Ultra), shadows, anti-aliasing (FXAA / MSAA 2x / 4x), frame rate dropdown (30 / 60 / 120 FPS), V-sync, world streaming (450 m / 1 km / 2 km / 4.5 km), grass quality, grass distance, sun rays and lens flare, volumetric clouds, brightness, contrast, saturation.
   - Controls: look sensitivity, invert Y, joystick size, left-handed layout.
-  - Gameplay: default view (TPP / FPP), TPP shoulder, head bob, field of view, FPS counter, day length, new game start time (morning / noon / evening / night), clouds, run animation (procedural / DayZ RTM).
+  - Gameplay: default view (TPP / FPP), TPP shoulder, head bob, field of view, FPS counter, day length, new game start time (morning / noon / evening / night), clouds, run animation (procedural / motion capture).
   - Audio: coming soon.
   - Buttons: SAVE CHANGES, RESET TO DEFAULT, DISCARD CHANGES.
 
@@ -139,4 +157,5 @@ The DayZ Mod animation data belongs to Bohemia Interactive. Its assets are usual
 - [stb_image, stb_truetype, stb_image_write](https://github.com/nothings/stb), public domain / MIT.
 - Android `native_app_glue`, from the Android NDK (Apache 2.0).
 - HUD icons: [Material Symbols](https://github.com/google/material-design-icons), Apache 2.0.
-- Run animation: DayZ Mod `zmbErcSprint9.rtm` (Bohemia Interactive), from [JebetrexxMC/DayZ-Source](https://github.com/JebetrexxMC/DayZ-Source).
+- Run animation: [CMU Graphics Lab Motion Capture Database](http://mocap.cs.cmu.edu/), subject 35 trial 22 (BVH via [una-dinosauria/cmu-mocap](https://github.com/una-dinosauria/cmu-mocap)), retargeted with `Tools/mocap`.
+- Ground textures: grass, meadow and rock from [ambientCG](https://ambientcg.com/) (CC0); dirt from the DayZ community assets in [JebetrexxMC/DayZ-Source](https://github.com/JebetrexxMC/DayZ-Source).

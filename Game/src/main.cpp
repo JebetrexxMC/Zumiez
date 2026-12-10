@@ -1,7 +1,7 @@
 // Zumiez - native Android game (NativeActivity, OpenGL ES 3.0).
 // Main menu (Play / New Game / Settings / Quit) on an empty black background, character select, settings,
 // a terrain-only open world with streamed grass and sun rays, realistic MakeHuman-based characters (>100k vertices each)
-// with procedural + DayZ RTM animation, survival stats, a hotbar + inventory, a radar and touch controls.
+// with procedural + motion-capture animation, survival stats, a hotbar + inventory, a radar and touch controls.
 #include <android_native_app_glue.h>
 #include <android/asset_manager.h>
 #include <android/window.h>
@@ -10,6 +10,7 @@
 #include <GLES2/gl2ext.h>
 #include <time.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,8 @@
 #include "ui.h"
 #include "grass.h"
 #include "clouds.h"
+#include "props.h"
+#include "tips.h"
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
@@ -42,7 +45,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.3.1";
+static const char* kVersion = "v0.4.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -60,7 +63,7 @@ struct Settings {
     int lod = 2;           // 0 low (_lod1 mesh), 1 high (_high), 2 ultra (full mesh)
     int shadows = 2;       // 0 off, 1 low, 2 high, 3 ultra
     int aa = 1;            // 0 off, 1 FXAA, 2 MSAA 2x, 3 MSAA 4x
-    int fps = 1;           // 0: 30, 1: 60, 2: unlimited
+    int fps = 1;           // frame rate: 0: 30, 1: 60, 2: 120 fps
     int vsync = 1;
     int view = 0;          // world streaming distance: 0: 450 m, 1: 1 km, 2: 2 km, 3: 4.5 km
     float bright = 0.5f, contrast = 0.5f, sat = 0.5f;
@@ -72,7 +75,7 @@ struct Settings {
     int startTime = 0;     // new game: 0 morning, 1 noon, 2 evening, 3 night
     int clouds = 2;                   // 0 off, 1 low (16 steps, 1/3 res), 2 high (32 steps, 1/2 res)
     float fov = 0.5f; int showFps = 0;
-    int anim = 1;          // run animation: 0 procedural, 1 DayZ RTM (retargeted)
+    int anim = 1;          // run animation: 0 procedural, 1 motion capture (retargeted)
     int grassQ = 2;        // grass quality: 0 off, 1 low, 2 medium, 3 high, 4 ultra
     int grassDist = 1;     // grass streaming distance: 30 / 60 / 100 / 150 m
     int rays = 2;          // sun rays: 0 off, 1 low, 2 high
@@ -94,7 +97,7 @@ struct GpuModel {
 };
 
 // ---- survival items
-enum { IT_NONE = 0, IT_WATER, IT_APPLE, IT_BEANS, IT_BANDAGE, IT_COUNT };
+enum { IT_NONE = 0, IT_WATER, IT_APPLE, IT_BEANS, IT_BANDAGE, IT_ICEAXE, IT_COUNT };
 struct ItemInfo { const char* name; const char* desc; int icon; int stack; };
 static const ItemInfo kItems[IT_COUNT] = {
     { "", "", -1, 0 },
@@ -102,13 +105,18 @@ static const ItemInfo kItems[IT_COUNT] = {
     { "APPLE", "Fresh and juicy. +15% food, +5% hydration.", 23, 5 },
     { "CANNED BEANS", "Filling meal. +35% food.", 24, 3 },
     { "BANDAGE", "Stops bleeding. Restores blood and health.", 25, 4 },
+    { "ICE AXE", "Hold it to climb slopes that are too steep to walk up.", 28, 1 },
 };
+// how the item is held: 1 right hand, 2 both hands, 3 ice axe
+static int HoldKind(int id) { return id == IT_BEANS ? 2 : id == IT_ICEAXE ? 3 : id > IT_NONE && id < IT_COUNT ? 1 : 0; }
+static const char* UseVerb(int id) { return id == IT_WATER ? "DRINK" : id == IT_APPLE || id == IT_BEANS ? "EAT" : id == IT_BANDAGE ? "USE" : nullptr; }
+struct WorldItem { int id, n; V3 p; float yaw; };
 struct Slot { int id = 0, n = 0; };
 constexpr int kHotbar = 7, kBagCols = 8, kBagRows = 4, kBag = kBagCols * kBagRows;
 struct Stats { float hydration = 1, food = 1, energy = 1, blood = 1, health = 1, temp = 36.8f; };
 
 struct App {
-    ZClip runClip;                 // DayZ run (assets/anim/dayz_run.zanim)
+    ZClip runClip;                 // motion-capture run (assets/anim/run.zanim, CMU mocap 35_22)
     android_app* app = nullptr;
     EGLDisplay dpy = EGL_NO_DISPLAY; EGLSurface surf = EGL_NO_SURFACE; EGLContext ctx = EGL_NO_CONTEXT; EGLConfig cfg = nullptr;
     int W = 0, H = 0;
@@ -132,10 +140,14 @@ struct App {
     // game
     Settings set, edit;
     Screen screen = Screen::Menu, settingsReturn = Screen::Menu;
-    int settingsTab = 0;
+    bool hideHud = false;             // clean shots (tools)
+    int settingsTab = 0; int dropOpen = -1;   // open settings dropdown (row index) or -1
     std::unique_ptr<GpuModel> character;
     int charIndex = 0, selectIndex = 0;
     int pendingLoad = -1; int loadingFrames = 0; Screen afterLoad = Screen::Game;
+    // loading screen: entering the world shows it for 24 s + 20 ticks (20 ticks = 1 s); tips change every 9 s + 20 ticks
+    bool loading = false; float loadT = 0, loadDur = 0; int tipIdx = 0, tipStep = 1; bool fastLoad = false;
+    GLuint loadTex = 0, progBlit = 0; int loadTexW = 1, loadTexH = 1;
     V3 pos; float yaw = 0, speed = 0, turnRate = 0;
     AnimState animState; Pose pose;
     float camYaw = PI, camPitch = rad(14.f), camDist = 3.2f;
@@ -155,7 +167,8 @@ struct App {
     std::vector<Pointer> ptrs;
     float lookDX = 0, lookDY = 0, dragDX = 0;
     int joyId = -1; float joyBaseX = 0, joyBaseY = 0, joyX = 0, joyY = 0;
-    Rect hudPause, hudCam, hudChar, hudHot[kHotbar + 1], hudRespawn;
+    Rect hudPause, hudCam, hudHot[kHotbar + 1], hudRespawn;
+    std::vector<Rect> hudAct;         // action buttons next to the crosshair (last frame)
     float radarCx = 0, radarCy = 0, radarR = 0;
 
     // survival
@@ -166,8 +179,99 @@ struct App {
     int invSel = -1;                 // inventory selection: 0..31 bag, 32..38 hotbar
     float invYaw = 0;
     std::string toast; float toastT = 0;
+    // items in the hands / on the ground
+    GLuint progProp = 0;
+    struct PropGpu { GLuint vao = 0, vbo = 0, ibo = 0; GLsizei n = 0; } props[IT_COUNT];
+    int held = -1;                    // hotbar slot in the hands (-1 none)
+    int heldPreview = 0;              // item shown in the hands outside the game (harness / previews)
+    float useT = -1;                  // eating / drinking progress 0..1
+    std::vector<WorldItem> drops; int nearDrop = -1;
+    float steepToastT = 0;
+    // weather: rain on some days, wet ground, mud puddles that dry over ~3 game hours (with a little steam)
+    struct Weather {
+        double hours = 8.0;                 // game hours since the world began (day * 24 + time of day)
+        double rainStart = -1, rainEnd = -1; int rolledDay = -1;
+        float rain = 0;                     // current intensity 0..1 (smoothed)
+        float wet = 0, puddle = 0;          // ground wetness, puddle fill 0..1
+        float sinceRain = 99.f;             // game hours since the rain stopped
+    } wx;
+    struct Steam { V3 p; float t, life, size; };
+    std::vector<Steam> steam; float steamAcc = 0;
+    GLuint progRain = 0, progSteam = 0, steamVbo = 0, steamVao = 0;
+    GLuint terrTex[4] = { 0, 0, 0, 0 };   // grass, meadow, dirt (DayZ), rock
 };
 static App g;
+
+// ---- weather (rain is rolled once per game day: ~35% of days, starting at a random hour, lasting 1-3 hours)
+static uint32_t WxHash(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
+static float WxRand(uint32_t a, uint32_t b) { return (WxHash(a * 0x9E3779B9U + WxHash(b + 0x632BE5ABU)) & 0xFFFFFF) / 16777216.f; }
+static void RollRain(int day)
+{
+    App::Weather& w = g.wx;
+    w.rolledDay = day;
+    if (WxRand((uint32_t)day, 1u) < 0.35f) {
+        const double start = day * 24.0 + 1.0 + WxRand((uint32_t)day, 2u) * 20.0;
+        w.rainStart = start; w.rainEnd = start + 1.0 + WxRand((uint32_t)day, 3u) * 2.0;
+    }
+}
+static void ResetWeather()
+{
+    App::Weather& w = g.wx; w = App::Weather();
+    w.hours = 24.0 + g.tod;            // day 1; the first day of a world is always dry, so the first look around is sunny
+    w.rolledDay = 1;
+    g.steam.clear();
+}
+static void SaveWeather(FILE* f)
+{
+    const App::Weather& w = g.wx;
+    std::fprintf(f, " %f %f %f %d %f %f %f %f", w.hours, w.rainStart, w.rainEnd, w.rolledDay, w.rain, w.wet, w.puddle, w.sinceRain);
+}
+static bool LoadWeather(FILE* f)
+{
+    App::Weather w;
+    if (std::fscanf(f, "%lf %lf %lf %d %f %f %f %f", &w.hours, &w.rainStart, &w.rainEnd, &w.rolledDay, &w.rain, &w.wet, &w.puddle, &w.sinceRain) != 8) return false;
+    w.rain = clampf(w.rain, 0, 1); w.wet = clampf(w.wet, 0, 1); w.puddle = clampf(w.puddle, 0, 1);
+    g.wx = w;
+    return true;
+}
+// advance by dt real seconds (dh game hours)
+static void UpdateWeather(float dh)
+{
+    App::Weather& w = g.wx;
+    w.hours += dh;
+    // keep the clock and the weather day in step (the clock may have been set from a save or a setting)
+    const int day = (int)std::floor(w.hours / 24.0);
+    if (std::fabs(std::fmod(w.hours, 24.0) - g.tod) > 0.01) w.hours = day * 24.0 + g.tod;
+    if (day > w.rolledDay && w.hours > w.rainEnd) RollRain(day);
+    const bool raining = w.hours >= w.rainStart && w.hours < w.rainEnd;
+    // the shower builds up and fades over ~10 game minutes
+    const float want = raining ? lerpf(0.55f, 1.f, WxRand((uint32_t)w.rolledDay, 4u)) : 0.f;
+    w.rain += clampf(want - w.rain, -dh * 6.f, dh * 6.f);
+    if (w.rain > 0.05f) {
+        w.wet = std::min(1.f, w.wet + dh * 4.f * w.rain);          // soaked in ~15 game minutes
+        w.puddle = std::min(1.f, w.puddle + dh * 1.1f * w.rain);   // puddles fill in about an hour (they never grow past their hollows)
+        w.sinceRain = 0;
+    } else {
+        w.sinceRain += dh;
+        w.puddle = std::max(0.f, w.puddle - dh / 3.f);             // dry in ~3 game hours
+        w.wet = std::max(0.f, w.wet - dh / 2.5f);
+    }
+}
+// same puddle mask as the terrain shader (hash noise in world metres): > 0 inside a puddle
+static float PuddleNoise(float x, float z)
+{
+    auto h21 = [](float px, float py) {
+        px = px * 123.34f - std::floor(px * 123.34f); py = py * 456.21f - std::floor(py * 456.21f);
+        const float d = px * (px + 45.32f) + py * (py + 45.32f);
+        px += d; py += d; const float r = px * py; return r - std::floor(r);
+    };
+    auto vn = [&](float px, float py) {
+        const float ix = std::floor(px), iy = std::floor(py); float fx = px - ix, fy = py - iy;
+        fx = fx * fx * (3.f - 2.f * fx); fy = fy * fy * (3.f - 2.f * fy);
+        return lerpf(lerpf(h21(ix, iy), h21(ix + 1, iy), fx), lerpf(h21(ix, iy + 1), h21(ix + 1, iy + 1), fx), fy);
+    };
+    return vn(x * 0.16f, z * 0.16f) * 0.65f + vn(x * 0.55f + 7.1f, z * 0.55f - 3.3f) * 0.35f;
+}
 
 static double Now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
@@ -221,10 +325,10 @@ static void LoadSettings()
 }
 static void ResetSurvival()
 {
-    g.stats = Stats(); g.dead = false; g.hotSel = 0; g.invSel = -1;
+    g.stats = Stats(); g.dead = false; g.hotSel = 0; g.invSel = -1; g.held = -1; g.useT = -1; g.drops.clear();
     for (Slot& s : g.hotbar) s = Slot();
     for (Slot& s : g.bag) s = Slot();
-    g.hotbar[0] = { IT_WATER, 2 }; g.hotbar[1] = { IT_APPLE, 3 }; g.hotbar[2] = { IT_BEANS, 1 }; g.hotbar[3] = { IT_BANDAGE, 2 };
+    g.hotbar[0] = { IT_WATER, 2 }; g.hotbar[1] = { IT_APPLE, 3 }; g.hotbar[2] = { IT_BEANS, 1 }; g.hotbar[3] = { IT_BANDAGE, 2 }; g.hotbar[4] = { IT_ICEAXE, 1 };
     g.bag[0] = { IT_WATER, 1 }; g.bag[1] = { IT_APPLE, 2 }; g.bag[2] = { IT_BANDAGE, 1 };
 }
 static void SaveGame()
@@ -236,6 +340,11 @@ static void SaveGame()
     std::fprintf(f, " %f %f %f %f %f %f %d", s.hydration, s.food, s.energy, s.blood, s.health, s.temp, g.hotSel);
     for (const Slot& sl : g.hotbar) std::fprintf(f, " %d %d", sl.id, sl.n);
     for (const Slot& sl : g.bag) std::fprintf(f, " %d %d", sl.id, sl.n);
+    // 0.4.0: held slot, weather, items on the ground
+    std::fprintf(f, " Z4 %d", g.held);
+    SaveWeather(f);
+    std::fprintf(f, " %d", (int)std::min<size_t>(g.drops.size(), 64));
+    for (size_t i = 0; i < g.drops.size() && i < 64; ++i) { const WorldItem& d = g.drops[i]; std::fprintf(f, " %d %d %f %f %f", d.id, d.n, d.p.x, d.p.z, d.yaw); }
     std::fprintf(f, "\n");
     std::fclose(f);
     g.hasSave = true;
@@ -254,6 +363,16 @@ static bool LoadGame()
         if (std::fscanf(f, "%d %d", &sl.id, &sl.n) != 2) hasItems = false;
         if (sl.id <= 0 || sl.id >= IT_COUNT || sl.n <= 0) sl = Slot();
     }
+    char tok[8] = { 0 }; int held = -1; bool v4 = false; std::vector<WorldItem> drops;
+    if (hasItems && std::fscanf(f, "%7s %d", tok, &held) == 2 && !std::strcmp(tok, "Z4")) {
+        v4 = LoadWeather(f);
+        int nd = 0;
+        if (v4 && std::fscanf(f, "%d", &nd) == 1)
+            for (int i = 0; i < std::min(nd, 64); ++i) {
+                WorldItem d{}; if (std::fscanf(f, "%d %d %f %f %f", &d.id, &d.n, &d.p.x, &d.p.z, &d.yaw) != 5) break;
+                if (d.id > IT_NONE && d.id < IT_COUNT && d.n > 0) { d.p.y = terrain::groundAt(d.p.x, d.p.z); drops.push_back(d); }
+            }
+    }
     std::fclose(f);
     if (nread < 6 || c < 0 || c >= kRosterN) return false;
     ResetSurvival();
@@ -263,6 +382,20 @@ static bool LoadGame()
         g.stats = s; g.hotSel = std::clamp(hs, 0, kHotbar - 1);
     }
     if (hasItems) { std::copy(hb, hb + kHotbar, g.hotbar); std::copy(bg, bg + kBag, g.bag); }
+    if (!v4) {   // saves from before 0.4.0: hand out the new ice axe once
+        bool has = false;
+        for (const Slot& sl : g.hotbar) has |= sl.id == IT_ICEAXE;
+        for (const Slot& sl : g.bag) has |= sl.id == IT_ICEAXE;
+        if (!has) {
+            Slot* dst = nullptr;
+            for (Slot& sl : g.hotbar) if (!sl.id) { dst = &sl; break; }
+            if (!dst) for (Slot& sl : g.bag) if (!sl.id) { dst = &sl; break; }
+            if (dst) *dst = { IT_ICEAXE, 1 };
+        }
+        ResetWeather();
+    }
+    g.drops = drops;
+    g.held = (held >= 0 && held < kHotbar && g.hotbar[held].id) ? held : -1;
     g.charIndex = c; g.pos = V3(x, 0, z); g.yaw = y; g.camYaw = cy; g.camPitch = cp;
     g.tod = nread >= 7 ? std::fmod(std::fabs(tod), 24.f) : 8.f;
     g.fpp = nread >= 8 ? fp != 0 : g.set.fppDefault == 1;
@@ -271,14 +404,15 @@ static bool LoadGame()
 }
 
 // ============================================================================ textures + characters
-static GLuint LoadTexture(const std::string& name)
+static GLuint LoadTextureAsset(const std::string& path, int* outW = nullptr, int* outH = nullptr)
 {
-    if (name.empty()) return 0;
-    std::vector<uint8_t> d = LoadAsset("characters/textures/" + name);
+    std::vector<uint8_t> d = LoadAsset(path);
     if (d.empty()) return 0;
     int w, h, n;
     uint8_t* px = stbi_load_from_memory(d.data(), (int)d.size(), &w, &h, &n, 4);
     if (!px) return 0;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
     GLuint t; glGenTextures(1, &t);
     glBindTexture(GL_TEXTURE_2D, t);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
@@ -291,6 +425,7 @@ static GLuint LoadTexture(const std::string& name)
     if (g.maxAniso > 1) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.f, g.maxAniso));
     return t;
 }
+static GLuint LoadTexture(const std::string& name) { return name.empty() ? 0 : LoadTextureAsset("characters/textures/" + name); }
 
 static void FreeCharacter()
 {
@@ -345,8 +480,8 @@ static bool LoadCharacter(int index)
         p.idx.clear(); p.idx.shrink_to_fit();
     }
     if (g.set.anim == 1 && g.runClip.tracks.empty()) {
-        std::vector<uint8_t> cd = LoadAsset("anim/dayz_run.zanim");
-        if (cd.empty() || !ZLoadClip(g.runClip, cd.data(), cd.size())) ZERR("dayz_run.zanim: load failed (procedural run)");
+        std::vector<uint8_t> cd = LoadAsset("anim/run.zanim");
+        if (cd.empty() || !ZLoadClip(g.runClip, cd.data(), cd.size())) ZERR("run.zanim: load failed (procedural run)");
     }
     m->anim.Bind(m->model, g.set.anim == 1 && !g.runClip.tracks.empty() ? &g.runClip : nullptr);
     m->ok = true;
@@ -657,10 +792,35 @@ static bool InitGL()
     g.progTerrain = LinkProgram(kTerrainVS, kTerrainFS);
     g.progSky = LinkProgram(kSkyVS, kSkyFS);
     g.progPost = LinkProgram(kPostVS, kPostFS);
+    g.progBlit = LinkProgram(kPostVS, kBlitFS);
     g.progGrass = LinkProgram(kGrassVS, kGrassFS);
     g.progRadar = LinkProgram(kRadarVS, kRadarFS);
     g.progCloud = LinkProgram(kSkyVS, kCloudFS);
+    g.progProp = LinkProgram(kPropVS, kPropFS);
+    g.progRain = LinkProgram(kRainVS, kRainFS);
+    g.progSteam = LinkProgram(kSteamVS, kSteamFS);
     glGenVertexArrays(1, &g.emptyVao);
+    for (int id = 1; id < IT_COUNT; ++id) {   // item models
+        const props::Mesh m = id == IT_WATER ? props::Bottle() : id == IT_APPLE ? props::Apple() : id == IT_BEANS ? props::Can()
+                            : id == IT_BANDAGE ? props::Bandage() : props::IceAxe();
+        App::PropGpu& pg = g.props[id];
+        glGenVertexArrays(1, &pg.vao); glBindVertexArray(pg.vao);
+        glGenBuffers(1, &pg.vbo); glBindBuffer(GL_ARRAY_BUFFER, pg.vbo);
+        glBufferData(GL_ARRAY_BUFFER, m.v.size() * sizeof(props::Vtx), m.v.data(), GL_STATIC_DRAW);
+        glGenBuffers(1, &pg.ibo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, pg.ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * 2, m.i.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(props::Vtx), (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(props::Vtx), (void*)12);
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(props::Vtx), (void*)24);
+        glBindVertexArray(0);
+        pg.n = (GLsizei)m.i.size();
+    }
+    glGenVertexArrays(1, &g.steamVao); glBindVertexArray(g.steamVao);
+    glGenBuffers(1, &g.steamVbo); glBindBuffer(GL_ARRAY_BUFFER, g.steamVbo);
+    glBufferData(GL_ARRAY_BUFFER, 128 * 5 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 20, (void*)12);
+    glBindVertexArray(0); glBindBuffer(GL_ARRAY_BUFFER, 0);
     {   // tileable 3D cloud noise (Perlin-Worley + Worley octaves), built once on the CPU
         std::vector<uint8_t> vox; clouds::Build(vox);
         glGenTextures(1, &g.noiseTex);
@@ -684,6 +844,13 @@ static bool InitGL()
         if (!g.ui.Init(LoadAsset("fonts/Oswald.ttf"), ip, iw, ih)) ZERR("font init failed");
         if (ip) stbi_image_free(ip);
     }
+    {
+        static const char* tn[4] = { "terrain/grass.jpg", "terrain/meadow.jpg", "terrain/dirt.jpg", "terrain/rock.jpg" };
+        for (int i = 0; i < 4; ++i) if (!(g.terrTex[i] = LoadTextureAsset(tn[i]))) ZERR("%s: load failed", tn[i]);
+        if (!(g.loadTex = LoadTextureAsset("ui/loading.jpg", &g.loadTexW, &g.loadTexH))) ZERR("loading.jpg: load failed");
+        else { glBindTexture(GL_TEXTURE_2D, g.loadTex);
+               glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
+    }
     InitTerrain();
     InitGrass();
     CreateShadowMap();
@@ -691,11 +858,20 @@ static bool InitGL()
 }
 
 // ============================================================================ EGL
+static float TargetFps() { static const float f[3] = { 30.f, 60.f, 120.f }; return f[std::clamp(g.set.fps, 0, 2)]; }
+// frame rate: ask the display for the chosen refresh rate (Android 11+, ANativeWindow_setFrameRate, looked up at run
+// time because the app also runs on older phones), sync to it, and cap in software so a 120 Hz panel stays at 30 / 60
 static void ApplySwapInterval()
 {
     if (g.dpy == EGL_NO_DISPLAY) return;
-    int iv = g.set.vsync ? (g.set.fps == 0 ? 2 : 1) : 0;
-    eglSwapInterval(g.dpy, iv);
+#ifdef __ANDROID__
+    if (g.app && g.app->window) {
+        using SetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
+        static SetFrameRate fn = (SetFrameRate)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
+        if (fn) fn(g.app->window, g.set.fps == 0 ? 60.f : TargetFps(), 0);
+    }
+#endif
+    eglSwapInterval(g.dpy, g.set.vsync ? 1 : 0);
 }
 
 static bool InitDisplay()
@@ -775,12 +951,25 @@ static void ComputeEnv(float tod)
         e.lightCol = moonC * up;
         e.shadowW = up * 0.8f;
     }
-    if (e.light.y < 0.08f) e.light = norm(V3(e.light.x, 0.08f, e.light.z));   // keep shadows sane near the horizon
+    // very low sun / moon: the character's shadow turns into long thin streaks across the ground (the "lines" on the
+    // ground at night); real shadows that long are too faint to see, so fade them out instead
+    e.shadowW *= el > -0.02f ? smooth01((e.light.y - 0.06f) / 0.10f) : smooth01((e.light.y - 0.14f) / 0.16f);
+    if (e.light.y < 0.08f) e.light = norm(V3(e.light.x, 0.08f, e.light.z));   // keep the lighting sane near the horizon
     e.sky = mixc(mixc(V3(0.020f, 0.028f, 0.050f), V3(0.30f, 0.26f, 0.30f), smooth01((el + 0.15f) / 0.15f)), V3(0.36f, 0.46f, 0.62f), smooth01(el / 0.3f));
     e.gnd = mixc(V3(0.010f, 0.010f, 0.012f), V3(0.16f, 0.15f, 0.11f), e.day);
     e.fog = mixc(mixc(V3(0.020f, 0.028f, 0.050f), V3(0.80f, 0.50f, 0.36f), smooth01((el + 0.15f) / 0.15f)), V3(0.60f, 0.68f, 0.80f), smooth01((el - 0.02f) / 0.22f));
     e.fog = mixc(e.fog, V3(0.80f, 0.50f, 0.36f), dusk * 0.35f * e.day);
     e.zenith = mixc(mixc(V3(0.004f, 0.007f, 0.018f), V3(0.16f, 0.20f, 0.42f), smooth01((el + 0.15f) / 0.15f)), V3(0.16f, 0.30f, 0.62f), smooth01(el / 0.3f));
+    // overcast while it rains: the sun is hidden behind the rain clouds, the sky and the haze go grey
+    const float r = smooth01(g.wx.rain);
+    if (r > 0.f) {
+        const V3 grey = V3(0.30f, 0.32f, 0.35f) * (0.12f + 0.88f * e.day);
+        e.lightCol = e.lightCol * (1.f - 0.82f * r);
+        e.shadowW *= 1.f - r;
+        e.sky = mixc(e.sky, grey * 1.1f, r * 0.8f);
+        e.fog = mixc(e.fog, grey * 1.2f, r * 0.85f);
+        e.zenith = mixc(e.zenith, grey * 0.8f, r * 0.85f);
+    }
 }
 
 static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool studio)
@@ -883,6 +1072,66 @@ static M4 InverseGeneral(const M4& a)
     return r;
 }
 
+// matrix of an item in the hand(s), from the grip the animator computed (model space -> world through charModel)
+static M4 FrameM(V3 o, V3 x, V3 y, V3 z) { M4 m; m(0, 0) = x.x; m(1, 0) = x.y; m(2, 0) = x.z; m(0, 1) = y.x; m(1, 1) = y.y; m(2, 1) = y.z;
+    m(0, 2) = z.x; m(1, 2) = z.y; m(2, 2) = z.z; m(0, 3) = o.x; m(1, 3) = o.y; m(2, 3) = o.z; return m; }
+static bool HeldMatrix(const M4& charModel, int id, M4& out)
+{
+    const Pose& p = g.pose; const AnimState& as = g.animState;
+    if (p.world.empty() || as.holdW < 0.05f) return false;
+    const int kind = HoldKind(id);
+    const V3 Z(0, 0, 1);
+    if (kind == 3) {   // ice axe: carried by the head (shaft down) when walking; gripped low and swung when climbing
+        const float cw = smooth01(as.climbW);
+        V3 y = norm(lerp(-p.gripDir[1], p.gripThumb[1], cw));
+        V3 z = Z - y * dot(Z, y); z = len(z) > 1e-3f ? norm(z) : p.gripN[1];
+        const V3 x = norm(cross(y, z));
+        const V3 o = p.grip[1] - y * lerpf(0.37f, -0.02f, cw) - V3(1, 0, 0) * (0.03f * (1.f - cw));   // a little away from the leg
+        out = charModel * FrameM(o, x, y, z);
+        return true;
+    }
+    if (kind == 2) {   // both hands around the can
+        const V3 o = (p.grip[0] + p.grip[1]) * 0.5f;
+        V3 y = norm(p.gripThumb[0] + p.gripThumb[1]);
+        V3 z = norm(Z - y * dot(Z, y)); const V3 x = norm(cross(y, z));
+        out = charModel * FrameM(o - z * 0.04f, x, y, z);
+        return true;
+    }
+    // one hand: the item sits in the palm, its long axis along the thumb
+    const V3 y = p.gripThumb[1];
+    V3 z = p.gripN[1]; z = norm(z - y * dot(z, y));
+    const V3 x = norm(cross(y, z));
+    out = charModel * FrameM(p.grip[1] - z * 0.02f, x, y, z);
+    return true;
+}
+static void DrawProp(int id, const M4& m)
+{
+    if (id <= IT_NONE || id >= IT_COUNT || !g.props[id].n) return;
+    glUniformMatrix4fv(glGetUniformLocation(g.progProp, "uModel"), 1, GL_FALSE, m.m);
+    glBindVertexArray(g.props[id].vao);
+    glDrawElements(GL_TRIANGLES, g.props[id].n, GL_UNSIGNED_SHORT, nullptr);
+}
+static void DrawProps(const View& v, const M4& lightVP, const M4& charModel, bool studio, int heldId)
+{
+    glUseProgram(g.progProp);
+    SetLightUniforms(g.progProp, v, lightVP, studio);
+    glDisable(GL_CULL_FACE);
+    M4 hm;
+    if (heldId > 0 && HeldMatrix(charModel, heldId, hm)) DrawProp(heldId, hm);
+    if (v.world)
+        for (const WorldItem& d : g.drops) {
+            if (len(d.p - v.eye) > 120.f) continue;
+            // lying on the ground: the long axis flat, the "palm" side down (the axe on its side)
+            M4 m = translate(d.p) * rotY(d.yaw);
+            if (d.id == IT_ICEAXE) m = m * FrameM(V3(0, 0.02f, 0), V3(0, 1, 0), V3(1, 0, 0), V3(0, 0, -1));
+            else if (d.id != IT_APPLE) m = m * FrameM(V3(0, 0, 0), V3(0, 0, 1), V3(1, 0, 0), V3(0, 1, 0));
+            else m = m * FrameM(V3(0, 0, 0), V3(1, 0, 0), V3(0, 0, -1), V3(0, 1, 0));
+            DrawProp(d.id, m);
+        }
+    glBindVertexArray(0);
+    glEnable(GL_CULL_FACE);
+}
+
 static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, bool studio, bool hideHead = false)
 {
     EnsureSceneTargets();
@@ -894,7 +1143,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         float ext = 2.2f;
         if (!studio) {
             const float tanEl = sun.y / std::max(0.05f, std::sqrt(sun.x * sun.x + sun.z * sun.z));
-            const float shadowLen = std::min(14.f, 1.9f / std::max(0.14f, tanEl));
+            const float shadowLen = std::min(9.f, 1.9f / std::max(0.2f, tanEl));
             ext = clampf(1.3f + shadowLen * 0.5f, 2.4f, 8.5f);
             const V3 hz = norm(V3(-sun.x, 0, -sun.z));
             shadowCenter = shadowCenter + hz * (shadowLen * 0.45f);
@@ -935,7 +1184,8 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform3f(glGetUniformLocation(g.progCloud, "uFogCol"), e.fog.x, e.fog.y, e.fog.z);
         glUniform1f(glGetUniformLocation(g.progCloud, "uNight"), e.night);
         glUniform1f(glGetUniformLocation(g.progCloud, "uTime"), (float)std::fmod(g.skyTime, 20000.0));
-        glUniform1f(glGetUniformLocation(g.progCloud, "uCoverage"), 0.38f);
+        glUniform1f(glGetUniformLocation(g.progCloud, "uCoverage"), 0.38f + 0.5f * smooth01(g.wx.rain));
+        glUniform1f(glGetUniformLocation(g.progCloud, "uDark"), smooth01(g.wx.rain));
         glUniform1i(glGetUniformLocation(g.progCloud, "uSteps"), g.set.clouds >= 2 ? 32 : 16);
         glUniform1i(glGetUniformLocation(g.progCloud, "uLightSteps"), g.set.clouds >= 2 ? 4 : 3);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
@@ -957,6 +1207,18 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     if (v.world) {
         glUseProgram(g.progTerrain);
         SetLightUniforms(g.progTerrain, v, lightVP, false);
+        {
+            static const char* un[4] = { "uTexGrass", "uTexMeadow", "uTexDirt", "uTexRock" };
+            for (int i = 0; i < 4; ++i) {
+                glActiveTexture(GL_TEXTURE7 + i); glBindTexture(GL_TEXTURE_2D, g.terrTex[i]);
+                glUniform1i(glGetUniformLocation(g.progTerrain, un[i]), 7 + i);
+            }
+            glActiveTexture(GL_TEXTURE0);
+            glUniform1f(glGetUniformLocation(g.progTerrain, "uWet"), g.wx.wet);
+            glUniform1f(glGetUniformLocation(g.progTerrain, "uPuddle"), g.wx.puddle);
+            glUniform1f(glGetUniformLocation(g.progTerrain, "uRain"), g.wx.rain);
+            glUniform1f(glGetUniformLocation(g.progTerrain, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
+        }
         glBindVertexArray(g.terrainVao);
         const float vd = ViewDistance() + terrain::kChunkSize * 0.5f;
         for (const auto& kv : g.chunks) {
@@ -1001,6 +1263,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     glUseProgram(g.progSkin);
     SetLightUniforms(g.progSkin, v, lightVP, studio);
     DrawCharacter(g.progSkin, charModel, false, hideHead);
+    DrawProps(v, lightVP, charModel, studio, g.held >= 0 ? g.hotbar[g.held].id : g.heldPreview);
 
     if (v.world) {   // sky last, only where nothing was drawn (depth 0.9999 with LEQUAL)
         glDisable(GL_CULL_FACE);
@@ -1017,6 +1280,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniform1f(glGetUniformLocation(g.progSky, "uDay"), e.day);
         glUniform1f(glGetUniformLocation(g.progSky, "uTime"), (float)std::fmod(g.skyTime, 100000.0));
         glUniform1f(glGetUniformLocation(g.progSky, "uClouds"), cloudsOn ? 1.f : 0.f);
+        glUniform1f(glGetUniformLocation(g.progSky, "uDark"), smooth01(g.wx.rain));
         glUniform1f(glGetUniformLocation(g.progSky, "uStarRot"), g.tod / 24.f * 2.f * PI);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.progSky, "uNoise"), 5);
@@ -1027,6 +1291,40 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glBindVertexArray(g.emptyVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);
+        // rain streaks + steam from drying puddles (blended, depth tested, alpha channel kept for the lens flare)
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+        if (g.wx.rain > 0.02f) {
+            glUseProgram(g.progRain);
+            glUniformMatrix4fv(glGetUniformLocation(g.progRain, "uVP"), 1, GL_FALSE, v.vp.m);
+            glUniform3f(glGetUniformLocation(g.progRain, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
+            glUniform1f(glGetUniformLocation(g.progRain, "uTime"), (float)std::fmod(g.skyTime, 600.0));
+            glUniform2f(glGetUniformLocation(g.progRain, "uWind"), 1.2f, 0.5f);
+            const V3 rc = mixc(V3(0.10f, 0.11f, 0.13f), V3(0.62f, 0.66f, 0.72f), g.env.day);
+            glUniform3f(glGetUniformLocation(g.progRain, "uCol"), rc.x, rc.y, rc.z);
+            glUniform1f(glGetUniformLocation(g.progRain, "uAmt"), 0.45f * g.wx.rain);
+            glBindVertexArray(g.emptyVao);
+            glDrawArrays(GL_LINES, 0, 2 * (int)(2600 * g.wx.rain + 400));
+            glBindVertexArray(0);
+        }
+        if (!g.steam.empty()) {
+            std::vector<float> buf; buf.reserve(g.steam.size() * 5);
+            for (const App::Steam& st : g.steam) { buf.insert(buf.end(), { st.p.x, st.p.y, st.p.z, st.t / st.life, st.size }); if (buf.size() >= 128 * 5) break; }
+            glBindBuffer(GL_ARRAY_BUFFER, g.steamVbo);
+            glBufferSubData(GL_ARRAY_BUFFER, 0, buf.size() * sizeof(float), buf.data());
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glUseProgram(g.progSteam);
+            glUniformMatrix4fv(glGetUniformLocation(g.progSteam, "uVP"), 1, GL_FALSE, v.vp.m);
+            glUniform3f(glGetUniformLocation(g.progSteam, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
+            glUniform1f(glGetUniformLocation(g.progSteam, "uPxPerM"), v.proj(1, 1) * g.sceneH * 0.5f);
+            const V3 sc = mixc(V3(0.25f, 0.26f, 0.28f), V3(0.85f, 0.86f, 0.88f), g.env.day);
+            glUniform3f(glGetUniformLocation(g.progSteam, "uCol"), sc.x, sc.y, sc.z);
+            glBindVertexArray(g.steamVao);
+            glDrawArrays(GL_POINTS, 0, (GLsizei)(buf.size() / 5));
+            glBindVertexArray(0);
+        }
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE); glDisable(GL_BLEND);
     }
 
     if (g.sceneSamples) {
@@ -1050,7 +1348,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     glUniform1f(glGetUniformLocation(g.progPost, "uVignette"), studio ? 0.6f : 0.35f);
     {
         // sun rays: project the sun, fade at the screen edges, behind the camera and at night; strongest at dusk / dawn
-        float amt = 0, su = 0.5f, sv = 0.5f;
+        float amt = 0, su = 0.5f, sv = 0.5f, flare = 0;
         const V3 sun = g.env.sun;
         if (v.world && !studio && g.set.rays > 0 && sun.y > -0.06f) {
             const V3 p = v.eye + sun * 1000.f;
@@ -1065,12 +1363,16 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
                 const float up = smooth01((sun.y + 0.06f) / 0.10f);
                 const float dusk = std::exp(-(sun.y * sun.y) / (0.22f * 0.22f));
                 amt = edge * up * (0.45f + 0.75f * dusk) * (g.set.rays == 1 ? 0.6f : 1.f);
+                // lens flare only while the sun itself is on screen, fading out in rain / overcast
+                const float on = 1.f - smooth01((ex - 0.47f) / 0.08f);
+                flare = on * up * (1.f - smooth01(g.wx.rain)) * (0.7f + 0.3f * (1.f - dusk));
             }
         }
         const float el = clampf(sun.y, 0.f, 1.f);
         const V3 rc = mixc(V3(1.0f, 0.62f, 0.32f), V3(1.0f, 0.93f, 0.80f), smooth01(el / 0.45f));
         glUniform2f(glGetUniformLocation(g.progPost, "uSunUV"), su, sv);
         glUniform1f(glGetUniformLocation(g.progPost, "uRays"), amt);
+        glUniform1f(glGetUniformLocation(g.progPost, "uFlare"), flare);
         glUniform1i(glGetUniformLocation(g.progPost, "uRaySteps"), g.set.rays == 1 ? 16 : 40);
         glUniform3f(glGetUniformLocation(g.progPost, "uRayCol"), rc.x, rc.y, rc.z);
     }
@@ -1092,6 +1394,7 @@ static void SpawnNew(int index)
     g.tod = starts[std::clamp(g.set.startTime, 0, 3)];
     g.fpp = g.set.fppDefault == 1;
     ResetSurvival();
+    ResetWeather();
 }
 
 static void ShowToast(const std::string& s) { g.toast = s; g.toastT = 2.2f; }
@@ -1099,6 +1402,7 @@ static void ShowToast(const std::string& s) { g.toast = s; g.toastT = 2.2f; }
 static void UseItem(Slot& s)
 {
     if (s.id <= IT_NONE || s.id >= IT_COUNT || s.n <= 0 || g.dead) return;
+    if (s.id == IT_ICEAXE) { ShowToast("PUT IT IN THE HOTBAR AND TAP THE SLOT TO HOLD IT"); return; }
     Stats& st = g.stats;
     switch (s.id) {
     case IT_WATER: st.hydration = std::min(1.f, st.hydration + 0.35f); ShowToast("DRANK WATER"); break;
@@ -1107,6 +1411,39 @@ static void UseItem(Slot& s)
     case IT_BANDAGE: st.blood = std::min(1.f, st.blood + 0.2f); st.health = std::min(1.f, st.health + 0.12f); ShowToast("APPLIED A BANDAGE"); break;
     }
     if (--s.n <= 0) s = Slot();
+}
+
+// put an item into the hotbar / backpack (stacks first); returns how many did not fit
+static int GiveItem(int id, int n)
+{
+    for (int pass = 0; pass < 2 && n > 0; ++pass)
+        for (int i = 0; i < kHotbar + kBag && n > 0; ++i) {
+            Slot& sl = i < kHotbar ? g.hotbar[i] : g.bag[i - kHotbar];
+            if (pass == 0 && sl.id == id && sl.n < kItems[id].stack) { const int mv = std::min(n, kItems[id].stack - sl.n); sl.n += mv; n -= mv; }
+            if (pass == 1 && !sl.id) { const int mv = std::min(n, kItems[id].stack); sl = { id, mv }; n -= mv; }
+        }
+    return n;
+}
+static void DropHeld()
+{
+    if (g.held < 0 || !g.hotbar[g.held].id) return;
+    Slot& sl = g.hotbar[g.held];
+    const V3 fwd(std::sin(g.yaw), 0, std::cos(g.yaw)), rt(-fwd.z, 0, fwd.x);
+    WorldItem d{ sl.id, sl.n, g.pos + fwd * 0.55f - rt * 0.15f, g.yaw + 0.7f };
+    d.p.y = terrain::groundAt(d.p.x, d.p.z);
+    g.drops.push_back(d);
+    ShowToast(std::string("DROPPED ") + kItems[sl.id].name);
+    sl = Slot(); g.held = -1; g.useT = -1;
+}
+static void TakeNear()
+{
+    if (g.nearDrop < 0 || g.nearDrop >= (int)g.drops.size()) return;
+    WorldItem d = g.drops[g.nearDrop];
+    const int left = GiveItem(d.id, d.n);
+    if (left == d.n) { ShowToast("INVENTORY FULL"); return; }
+    ShowToast(std::string("TOOK ") + kItems[d.id].name);
+    if (left > 0) g.drops[g.nearDrop].n = left; else g.drops.erase(g.drops.begin() + g.nearDrop);
+    g.nearDrop = -1;
 }
 
 // Survival: hydration and food drain over time (faster when running), energy follows effort, body temperature moves
@@ -1138,20 +1475,62 @@ static void UpdateStats(float dt)
     if (s.health <= 0.f && !g.dead) { g.dead = true; g.speed = 0; }
 }
 
-static void RequestCharacter(int index, Screen after)
+static constexpr float kTick = 1.f / 20.f;
+static constexpr float kWorldLoadSec = 24.f + 20 * kTick;    // 24 s + 20 delay ticks
+static constexpr float kTipSec = 9.f + 20 * kTick;           // 9 s + 20 delay ticks per tip
+static void RequestCharacter(int index, Screen after, bool world = false)
 {
     g.pendingLoad = index; g.loadingFrames = 2; g.afterLoad = after;
+    g.loading = true; g.loadT = 0;
+    g.loadDur = (world && !g.fastLoad) ? kWorldLoadSec : 0.f;
+    // a random tip to start with, then walk through all 174 in a shuffled order (step coprime with 174)
+    static const int steps[] = { 5, 7, 11, 13, 17, 19, 23, 25, 31, 35, 37, 41 };
+    const uint32_t r = (uint32_t)(Now() * 1000.0) * 2654435761u;
+    g.tipIdx = (int)(r % kTipN); g.tipStep = steps[(r >> 16) % 12];
 }
 
 static float DayMinutes() { static const float m[4] = { 12.f, 24.f, 48.f, 96.f }; return m[std::clamp(g.set.dayLen, 0, 3)]; }
+
+// thin steam from drying mud puddles (and hollows in the ground) during the ~3 game hours after a rain, in daylight
+static void UpdateSteam(float dt)
+{
+    for (size_t i = 0; i < g.steam.size();) {
+        App::Steam& st = g.steam[i];
+        st.t += dt; st.p = st.p + V3(0.10f, 0.22f, 0.05f) * dt; st.size += dt * 0.25f;
+        if (st.t >= st.life) { st = g.steam.back(); g.steam.pop_back(); } else ++i;
+    }
+    const App::Weather& w = g.wx;
+    const float drying = (w.rain < 0.05f && w.sinceRain < 3.f) ? (1.f - w.sinceRain / 3.f) * smooth01(w.puddle * 4.f + 0.3f) : 0.f;
+    const float rate = drying * (0.3f + 0.7f * g.env.day) * 14.f;   // wisps per second
+    g.steamAcc += rate * dt;
+    static uint32_t seed = 12345;
+    auto rnd = [&]() { seed = WxHash(seed + 0x9E3779B9U); return (seed & 0xFFFFFF) / 16777216.f; };
+    const float th = 1.f - 0.30f * std::max(w.puddle, 0.15f);
+    for (int tries = 0; g.steamAcc >= 1.f && tries < 24; ++tries) {
+        const float a = rnd() * 2.f * PI, r = 3.f + rnd() * 24.f;
+        const float x = g.pos.x + std::cos(a) * r, z = g.pos.z + std::sin(a) * r;
+        const V3 n = terrain::normalAt(x, z);
+        if (n.y < 0.95f) continue;
+        const float h = terrain::groundAt(x, z);
+        const float avg = (terrain::groundAt(x + 3, z) + terrain::groundAt(x - 3, z) + terrain::groundAt(x, z + 3) + terrain::groundAt(x, z - 3)) * 0.25f;
+        const bool hollow = avg - h > 0.04f;
+        if (PuddleNoise(x, z) < th - 0.05f && !hollow) continue;
+        if (g.steam.size() >= 120) break;
+        g.steam.push_back({ V3(x, h + 0.05f, z), 0.f, 3.5f + rnd() * 3.f, 0.35f + rnd() * 0.3f });
+        g.steamAcc -= 1.f;
+    }
+    g.steamAcc = std::min(g.steamAcc, 2.f);
+}
 
 static void UpdateGame(float dt)
 {
     const float sens = (0.0025f + 0.009f * g.set.sens) / std::max(0.5f, g.ui.S);
     const float invY = g.set.invertY ? -1.f : 1.f;
     // time of day
-    g.tod += dt * 24.f / (DayMinutes() * 60.f);
+    const float dh = dt * 24.f / (DayMinutes() * 60.f);
+    g.tod += dh;
     g.tod = std::fmod(g.tod, 24.f);
+    UpdateWeather(dh);
     g.skyTime += dt;
     ComputeEnv(g.tod);
     // joystick value (screen up = forward)
@@ -1179,13 +1558,38 @@ static void UpdateGame(float dt)
     if (as.stamina <= 0.01f) as.exhausted = true;
     if (as.exhausted && as.stamina > 0.45f) as.exhausted = false;
 
+    // ---- slopes: the uphill grade along the way we move decides if we can walk it, slows us down, or needs the ice axe
+    const bool axe = g.held >= 0 && g.hotbar[g.held].id == IT_ICEAXE && !as.exhausted;
+    const V3 Ng = terrain::normalAt(g.pos.x, g.pos.z);
+    const V3 upHill = len(V3(Ng.x, 0, Ng.z)) > 1e-4f ? norm(V3(-Ng.x, 0, -Ng.z)) : V3(0, 0, 1);
+    const float tanSlope = std::sqrt(Ng.x * Ng.x + Ng.z * Ng.z) / std::max(0.05f, Ng.y);
+    auto gradeAlong = [&](V3 d) { return std::atan(tanSlope * dot(upHill, d)); };   // + uphill, - downhill
+    const float maxGrade = axe ? rad(72.f) : rad(38.f);
+    auto limitMove = [&](V3 d, float& spd) -> V3 {
+        const float gr = gradeAlong(d);
+        if (gr > maxGrade) {
+            // too steep: only move along the contour (no going up), slowly
+            V3 c = d - upHill * dot(d, upHill);
+            spd = std::min(spd, 0.6f);
+            if (g.steepToastT <= 0 && g.screen == Screen::Game) {
+                ShowToast(axe ? "TOO STEEP EVEN WITH THE ICE AXE" : "TOO STEEP - YOU NEED AN ICE AXE TO CLIMB HERE");
+                g.steepToastT = 4.f;
+            }
+            return len(c) > 1e-3f ? norm(c) * std::min(1.f, len(c)) : V3();
+        }
+        if (gr > rad(18.f)) spd *= lerpf(1.f, axe ? 0.35f : 0.5f, smooth01((gr - rad(18.f)) / rad(20.f)));
+        if (axe && gr > rad(31.f)) spd = std::min(spd, 0.75f);
+        return d;
+    };
+    if (g.steepToastT > 0) g.steepToastT -= dt;
+    float moveSpd = g.speed;
     if (g.fpp) {
         // first person: the body faces where the camera looks, the stick moves in that frame (strafe / back)
         const float diff = std::remainder(g.camYaw - g.yaw, 2.f * PI);
         const float step = clampf(diff, -14.f * dt, 14.f * dt);
         g.yaw += step;
         g.turnRate = lerpf(g.turnRate, dt > 0 ? step / dt : 0.f, 0.2f);
-        if (mag > 0.01f) g.pos = g.pos + norm(dir) * (g.speed * dt);
+        if (mag > 0.01f) { const V3 d = limitMove(norm(dir), moveSpd); g.pos = g.pos + d * (moveSpd * dt); }
         as.aimOn = true; as.aimYaw = std::remainder(g.camYaw - g.yaw, 2.f * PI); as.aimPitch = g.camPitch;
     } else {
         if (mag > 0.01f) {
@@ -1196,10 +1600,40 @@ static void UpdateGame(float dt)
             g.turnRate = lerpf(g.turnRate, dt > 0 ? step / dt : 0.f, 0.2f);
         } else g.turnRate = lerpf(g.turnRate, 0.f, 0.2f);
         const V3 fwd(std::sin(g.yaw), 0, std::cos(g.yaw));
-        g.pos = g.pos + fwd * (g.speed * dt);
+        const V3 d = g.speed > 0.01f ? limitMove(fwd, moveSpd) : fwd;
+        g.pos = g.pos + d * (moveSpd * dt);
         as.aimOn = false;
     }
+    // the speed we really make on the slope feeds back so the animation matches (no running in place up a cliff)
+    g.speed = std::min(g.speed, moveSpd + 0.25f);
     g.pos.y = terrain::groundAt(g.pos.x, g.pos.z);
+    {
+        const V3 fwd(std::sin(g.yaw), 0, std::cos(g.yaw));
+        const float gr = gradeAlong(fwd);
+        as.slope = gr;
+        as.climb = (axe && gr > rad(31.f) && g.speed > 0.1f) ? 1.f : 0.f;
+    }
+    // ---- item in the hands: pick-up animation, eating / drinking, items on the ground nearby
+    if (g.held >= 0 && (!g.hotbar[g.held].id || g.dead)) { g.held = -1; g.useT = -1; }
+    as.holdItem = g.held >= 0 ? HoldKind(g.hotbar[g.held].id) : 0;
+    if (as.climb > 0 && as.holdItem != 3) as.holdItem = 0;
+    if (g.useT >= 0) {
+        g.useT += dt / 1.9f;
+        if (g.useT >= 1.f) {
+            if (g.held >= 0) UseItem(g.hotbar[g.held]);
+            g.useT = -1;
+            if (g.held >= 0 && !g.hotbar[g.held].id) g.held = -1;
+        }
+    }
+    as.useT = g.useT;
+    g.nearDrop = -1;
+    {
+        float best = 1.7f;
+        for (size_t i = 0; i < g.drops.size(); ++i) {
+            const float d = len(V3(g.drops[i].p.x - g.pos.x, 0, g.drops[i].p.z - g.pos.z));
+            if (d < best) { best = d; g.nearDrop = (int)i; }
+        }
+    }
     // environment feelings: cold up in the snow and at night, nervous in the dark
     const float alt = smooth01((g.pos.y - 105.f) / 45.f);
     UpdateStats(dt);
@@ -1228,6 +1662,7 @@ static void UpdateGame(float dt)
     StreamGrass(g.pos, 2.0f);
     if (std::fabs(g.pos.x - g.radarX) > 50.f || std::fabs(g.pos.z - g.radarZ) > 50.f) BuildRadar(g.pos.x, g.pos.z);
     if (g.toastT > 0) g.toastT -= dt;
+    UpdateSteam(dt);
 }
 
 static void GameView(View& v)
@@ -1265,6 +1700,16 @@ static void GameView(View& v)
         float bobY = 0;
         if (g.set.headBob) bobY = lerpf(0.006f, 0.014f, runW) * walkW * std::sin(4.f * PI * g.bobPh);
         eye.y += bobY;
+        // keep the camera out of the mountain: walk from the head toward the camera and stop before the slope
+        {
+            const V3 from = target + sh * 0.3f;
+            const V3 seg = eye - from; float keep = 1.f;
+            for (int k = 1; k <= 14; ++k) {
+                const float t = k / 14.f; const V3 q = from + seg * t;
+                if (terrain::groundAt(q.x, q.z) + 0.32f > q.y) { keep = std::max(0.12f, (k - 1) / 14.f); break; }
+            }
+            eye = from + seg * keep;
+        }
         const float gy = terrain::groundAt(eye.x, eye.z) + 0.35f;
         if (eye.y < gy) eye.y = gy;
         v.eye = eye;
@@ -1298,6 +1743,63 @@ static bool Button(const Rect& r, const char* label, float size, bool primary = 
     return u.Tapped(r);
 }
 
+// word-wrap s to lines no wider than w
+static std::vector<std::string> WrapText(const UI& u, const std::string& s, float size, float w)
+{
+    std::vector<std::string> lines; std::string line, word;
+    auto flush = [&]() { if (!word.empty()) { std::string t = line.empty() ? word : line + " " + word; if (!line.empty() && u.TextW(t, size) > w) { lines.push_back(line); line = word; } else line = t; word.clear(); } };
+    for (char c : s) { if (c == ' ') flush(); else word += c; }
+    flush(); if (!line.empty()) lines.push_back(line);
+    return lines;
+}
+
+// Loading screen (layout after classic survival-horror loaders): a dark, slowly pushing-in shot of the world, a tip
+// (title + two sentences) at the upper left that cross-fades to the next one every 9 s + 20 ticks, and a spinning
+// loading circle with NOW LOADING and the percentage at the lower left.
+static void DrawLoading(App& a, float dt)
+{
+    UI& u = a.ui; const float S = u.S;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, a.W, a.H);
+    glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+    const bool full = a.loadDur > 0.f;
+    if (a.loadTex && a.progBlit && full) {
+        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
+        glUseProgram(a.progBlit);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, a.loadTex);
+        glUniform1i(glGetUniformLocation(a.progBlit, "uTex"), 0);
+        const float sa = (float)a.W / a.H, ia = (float)a.loadTexW / a.loadTexH;
+        glUniform2f(glGetUniformLocation(a.progBlit, "uScale"), sa < ia ? sa / ia : 1.f, sa < ia ? 1.f : ia / sa);
+        glUniform1f(glGetUniformLocation(a.progBlit, "uZoom"), 1.f + 0.06f * clampf(a.loadT / std::max(a.loadDur, 1.f), 0.f, 1.f));
+        glUniform1f(glGetUniformLocation(a.progBlit, "uAlpha"), smooth01(a.loadT / 0.8f) * (1.f - smooth01((a.loadT - a.loadDur + 0.6f) / 0.6f)));
+        glBindVertexArray(a.emptyVao); glDrawArrays(GL_TRIANGLES, 0, 3); glBindVertexArray(0);
+    }
+    // spinner: 12 dots around a ring, the bright head chasing round (one turn per 1.2 s)
+    const float cx = 150 * S, cy = u.H - 150 * S, R = 30 * S;
+    const float spin = a.loadT / 1.2f;
+    for (int i = 0; i < 12; ++i) {
+        const float ang = (i / 12.f) * 2.f * PI;
+        float k = std::fmod(spin * 12.f - i + 1200.f, 12.f) / 12.f;    // 0 = head
+        const float al = 0.15f + 0.85f * (1.f - k);
+        u.Disc(cx + std::sin(ang) * R, cy - std::cos(ang) * R, (3.0f + 2.5f * (1.f - k)) * S, withA(kWhite, al));
+    }
+    u.Text(cx + 60 * S, cy - 36 * S, 30 * S, "NOW LOADING", kWhite);
+    u.RectF({ cx + 60 * S, cy + 2 * S, 300 * S, 2 * S }, withA(kWhite, 0.6f));
+    const int pct = full ? (int)(100.f * clampf(a.loadT / a.loadDur, 0.f, 1.f)) : (a.pendingLoad >= 0 ? 10 : 100);
+    u.Text(cx + 60 * S, cy + 10 * S, 24 * S, std::to_string(pct) + "%", kGrey);
+    if (!full) return;
+    // tip, cross-faded over the 20 delay ticks at the end of each cycle
+    const int cyc = (int)(a.loadT / kTipSec);
+    const float ph = a.loadT - cyc * kTipSec;
+    const float al = smooth01(ph / (20 * kTick * 0.5f)) * (1.f - smooth01((ph - (kTipSec - 20 * kTick * 0.5f)) / (20 * kTick * 0.5f)));
+    const LoadTip& t = kTips[(a.tipIdx + cyc * a.tipStep) % kTipN];
+    const float tx = 200 * S, ty = u.H * 0.25f, ts = 32 * S, tw = std::min(u.W * 0.30f, 640 * S);
+    u.Text(tx, ty, 36 * S, t.title, withA(kWhite, al));
+    float y = ty + 60 * S;
+    for (const std::string& line : WrapText(u, t.text, ts, tw)) { u.Text(tx, y, ts, line, withA(rgba(215, 215, 215), al)); y += ts * 1.45f; }
+    (void)dt;
+}
+
 static void DrawMenu(App& a)
 {
     UI& u = a.ui; const float S = u.S;
@@ -1307,7 +1809,7 @@ static void DrawMenu(App& a)
     u.Text(x, 350 * S, 34 * S, "OPEN WORLD  -  PRE-ALPHA", kGrey);
     float y = 470 * S; const float step = 112 * S, size = 74 * S;
     if (MenuItem(x, y, size, a.hasSave ? "PLAY" : "PLAY")) {
-        if (LoadGame()) RequestCharacter(a.charIndex, Screen::Game);
+        if (LoadGame()) RequestCharacter(a.charIndex, Screen::Game, true);
         else { a.selectIndex = a.charIndex; RequestCharacter(a.selectIndex, Screen::CharSelect); }
     }
     y += step;
@@ -1348,14 +1850,14 @@ static void DrawCharSelect(App& a)
     if (Button({ 140 * S, u.H - 140 * S, 260 * S, 90 * S }, "BACK", 40 * S)) a.screen = Screen::Menu;
     if (Button({ u.W - 140 * S - 340 * S, u.H - 140 * S, 340 * S, 90 * S }, "START", 44 * S, true)) {
         SpawnNew(a.selectIndex);
-        a.screen = Screen::Game;
         SaveGame();
+        RequestCharacter(a.selectIndex, Screen::Game, true);
     }
     u.Text(ccx, u.H - 110 * S, 24 * S, "DRAG TO ROTATE", kDim, 1);
 }
 
 // ---- settings
-enum RowType { R_CHOICE, R_TOGGLE, R_SLIDER };
+enum RowType { R_CHOICE, R_TOGGLE, R_SLIDER, R_DROP };
 struct Row { const char* label; RowType type; int* iv; float* fv; std::vector<const char*> opts; };
 
 static std::vector<Row> SettingsRows(Settings& s, int tab)
@@ -1366,7 +1868,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "LEVEL OF DETAIL", R_CHOICE, &s.lod, nullptr, { "LOW", "HIGH", "ULTRA" } });
         r.push_back({ "SHADOWS", R_CHOICE, &s.shadows, nullptr, { "OFF", "LOW", "HIGH", "ULTRA" } });
         r.push_back({ "ANTI-ALIASING", R_CHOICE, &s.aa, nullptr, { "OFF", "FXAA", "MSAA 2X", "MSAA 4X" } });
-        r.push_back({ "FPS LIMIT", R_CHOICE, &s.fps, nullptr, { "30", "60", "UNLIMITED" } });
+        r.push_back({ "FRAME RATE", R_DROP, &s.fps, nullptr, { "30 FPS", "60 FPS", "120 FPS" } });
         r.push_back({ "V-SYNC", R_TOGGLE, &s.vsync, nullptr, {} });
         r.push_back({ "WORLD STREAMING", R_CHOICE, &s.view, nullptr, { "450 M", "1 KM", "2 KM", "4.5 KM" } });
         r.push_back({ "GRASS QUALITY", R_CHOICE, &s.grassQ, nullptr, { "OFF", "LOW", "MEDIUM", "HIGH", "ULTRA" } });
@@ -1389,7 +1891,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "SHOW FPS", R_TOGGLE, &s.showFps, nullptr, {} });
         r.push_back({ "DAY LENGTH", R_CHOICE, &s.dayLen, nullptr, { "12 MIN", "24 MIN", "48 MIN", "96 MIN" } });
         r.push_back({ "NEW GAME STARTS AT", R_CHOICE, &s.startTime, nullptr, { "MORNING", "NOON", "EVENING", "NIGHT" } });
-        r.push_back({ "RUN ANIMATION", R_CHOICE, &s.anim, nullptr, { "PROCEDURAL", "DAYZ RTM" } });
+        r.push_back({ "RUN ANIMATION", R_CHOICE, &s.anim, nullptr, { "PROCEDURAL", "MOCAP" } });
     }
     return r;
 }
@@ -1405,8 +1907,8 @@ static void ApplySettings(const Settings& old)
     }
     if (old.anim != g.set.anim && g.character && g.character->ok && old.lod == g.set.lod) {
         if (g.set.anim == 1 && g.runClip.tracks.empty()) {
-            std::vector<uint8_t> cd = LoadAsset("anim/dayz_run.zanim");
-            if (cd.empty() || !ZLoadClip(g.runClip, cd.data(), cd.size())) ZERR("dayz_run.zanim: load failed");
+            std::vector<uint8_t> cd = LoadAsset("anim/run.zanim");
+            if (cd.empty() || !ZLoadClip(g.runClip, cd.data(), cd.size())) ZERR("run.zanim: load failed");
         }
         g.character->anim.Bind(g.character->model, g.set.anim == 1 && !g.runClip.tracks.empty() ? &g.runClip : nullptr);
         g.pose.world.clear();
@@ -1432,7 +1934,7 @@ static void DrawSettings(App& a)
         const bool sel = a.settingsTab == i;
         u.Text(tx, 160 * S, 38 * S, tabs[i], sel ? kAccent : (u.Held(r) ? kWhite : kGrey));
         if (sel) u.RectF({ tx, 212 * S, tw, 4 * S }, kAccent);
-        if (u.Tapped(r)) a.settingsTab = i;
+        if (u.Tapped(r)) { a.settingsTab = i; a.dropOpen = -1; }
         tx += tw + 70 * S;
     }
     u.RectF({ 120 * S, 222 * S, u.W - 240 * S, 1.5f * S }, kDim);
@@ -1444,6 +1946,19 @@ static void DrawSettings(App& a)
         std::vector<Row> rows = SettingsRows(a.edit, a.settingsTab);
         const int perCol = std::max(5, (int)(rows.size() + 1) / 2);
         const float colW = (u.W - 240 * S - 80 * S) * 0.5f, rowH = 88 * S, y0 = 260 * S;
+        // an open dropdown takes every tap first: pick an option, or tap anywhere else to close it
+        auto dropRect = [&](int i, int k) {
+            const int col = i / perCol, ri = i % perCol;
+            const float x = 120 * S + col * (colW + 80 * S), y = y0 + ri * rowH;
+            return Rect{ x + colW * 0.52f, y + (rowH - 12 * S) + k * 72 * S, colW * 0.45f, 72 * S };
+        };
+        if (a.dropOpen >= (int)rows.size() || (a.dropOpen >= 0 && rows[a.dropOpen].type != R_DROP)) a.dropOpen = -1;
+        if (a.dropOpen >= 0) {
+            Row& row = rows[a.dropOpen];
+            for (int k = 0; k < (int)row.opts.size(); ++k) if (u.Tapped(dropRect(a.dropOpen, k))) { *row.iv = k; a.dropOpen = -2; break; }
+            if (a.dropOpen == -2 || !u.taps.empty()) { u.taps.clear(); if (a.dropOpen >= 0) a.dropOpen = -3; }
+        }
+        const bool dropJustClosed = a.dropOpen < -1; if (dropJustClosed) a.dropOpen = -1;
         for (size_t i = 0; i < rows.size(); ++i) {
             const int col = (int)i / perCol, ri = (int)i % perCol;
             const float x = 120 * S + col * (colW + 80 * S), y = y0 + ri * rowH;
@@ -1459,6 +1974,18 @@ static void DrawSettings(App& a)
                 u.Text(cx + cw * 0.5f, cy - 19 * S, 30 * S, row.opts[*row.iv % n], kAccent, 1);
                 if (u.Tapped(l)) *row.iv = (*row.iv + n - 1) % n;
                 if (u.Tapped(r)) *row.iv = (*row.iv + 1) % n;
+            } else if (row.type == R_DROP) {
+                const int n = (int)row.opts.size();
+                Rect box{ cx, y + 8 * S, cw, rowH - 28 * S };
+                const bool open = a.dropOpen == (int)i;
+                u.RectF(box, rgba(34, 34, 40, 240));
+                u.Frame(box, 2 * S, open || u.Held(box) ? kAccent : rgba(90, 90, 96));
+                u.Text(box.x + 24 * S, cy - 19 * S, 30 * S, row.opts[*row.iv % n], kAccent);
+                // caret: down when closed, up when open
+                const float kx = box.x + box.w - 40 * S;
+                if (open) u.Tri(kx - 12 * S, cy + 7 * S, kx + 12 * S, cy + 7 * S, kx, cy - 8 * S, kGrey);
+                else u.Tri(kx - 12 * S, cy - 7 * S, kx, cy + 8 * S, kx + 12 * S, cy - 7 * S, kGrey);
+                if (!dropJustClosed && u.Tapped(box)) a.dropOpen = open ? -1 : (int)i;
             } else if (row.type == R_TOGGLE) {
                 Rect box{ cx + cw - 54 * S, cy - 22 * S, 44 * S, 44 * S };
                 Rect hit{ cx, y, cw, rowH - 12 * S };
@@ -1476,6 +2003,16 @@ static void DrawSettings(App& a)
                 char b[16]; std::snprintf(b, sizeof b, "%d", (int)std::lround(*row.fv * 100));
                 u.Text(cx + cw, cy - 19 * S, 30 * S, b, kWhite, 2);
                 u.taps.erase(std::remove_if(u.taps.begin(), u.taps.end(), [&](const UI::Tap& t) { return hit.in(t.x, t.y); }), u.taps.end());
+            }
+        }
+        if (a.dropOpen >= 0) {
+            const Row& row = rows[a.dropOpen];
+            for (int k = 0; k < (int)row.opts.size(); ++k) {
+                const Rect r = dropRect(a.dropOpen, k);
+                const bool sel = *row.iv == k;
+                u.RectF(r, sel ? rgba(52, 46, 24, 250) : rgba(28, 28, 32, 250));
+                u.Frame(r, 1.5f * S, rgba(90, 90, 96));
+                u.Text(r.x + 24 * S, r.y + r.h * 0.5f - 19 * S, 30 * S, row.opts[k], sel ? kAccent : kWhite);
             }
         }
     }
@@ -1517,10 +2054,9 @@ static float MX(float x, float w) { return g.set.leftHanded ? g.ui.W - x - w : x
 static void LayoutHud()
 {
     const float S = g.ui.S, W = g.ui.W, H = g.ui.H, b = 64 * S, gap = 36 * S, m = 40 * S;
-    // top-right, horizontal icon buttons: [switch character] [TPP / FPP] [pause]
+    // top-right, horizontal icon buttons: [TPP / FPP] [pause] (the survivor is chosen on the character screen only)
     g.hudPause = { MX(W - m - b, b), m, b, b };
     g.hudCam = { MX(W - m - 2 * b - gap, b), m, b, b };
-    g.hudChar = { MX(W - m - 3 * b - 2 * gap, b), m, b, b };
     // radar under them
     g.radarR = 130 * S;
     g.radarCx = MX(W - m - g.radarR, 0); g.radarCy = m + b + 34 * S + g.radarR;
@@ -1532,8 +2068,9 @@ static void LayoutHud()
 static bool HudHit(float x, float y)
 {
     if (g.dead) return true;
-    if (g.hudPause.in(x, y) || g.hudCam.in(x, y) || g.hudChar.in(x, y)) return true;
+    if (g.hudPause.in(x, y) || g.hudCam.in(x, y)) return true;
     for (const Rect& r : g.hudHot) if (r.in(x, y)) return true;
+    for (const Rect& r : g.hudAct) if (r.in(x, y)) return true;
     return false;
 }
 
@@ -1614,7 +2151,6 @@ static void DrawHud(App& a)
         if (a.fpp) a.camPitch = clampf(a.camPitch - rad(8.f), rad(-70.f), rad(75.f));
         else { a.camPitch = clampf(a.camPitch + rad(8.f), rad(-30.f), rad(65.f)); }
     }
-    if (iconBtn(a.hudChar, 18)) { a.charIndex = (a.charIndex + 1) % kRosterN; a.animState.seed = (float)a.charIndex; RequestCharacter(a.charIndex, Screen::Game); }
     DrawRadar(a);
 
     // ---- joystick: white ring + white knob only
@@ -1664,8 +2200,11 @@ static void DrawHud(App& a)
         char b[4]; std::snprintf(b, sizeof b, "%d", i + 1);
         u.Text(r.x + r.w * 0.5f, r.y + r.h + 2 * S, 22 * S, b, i == a.hotSel ? kAccent : rgba(255, 255, 255, 150), 1);
         if (!a.dead && u.Tapped(r)) {
-            if (i == a.hotSel) UseItem(a.hotbar[i]);
-            else a.hotSel = i;
+            // tap: take the item into the hands (pick-up animation); tap the same slot again: put it away
+            a.hotSel = i;
+            if (a.held == i) { a.held = -1; a.useT = -1; }
+            else if (a.hotbar[i].id) { a.held = i; a.useT = -1; }
+            else a.held = -1;
         }
     }
     {
@@ -1680,6 +2219,46 @@ static void DrawHud(App& a)
         u.Text(r.x + r.w * 0.5f, r.y - 40 * S, 26 * S, kItems[a.hotbar[a.hotSel].id].name, rgba(255, 255, 255, 210), 1);
     }
     if (a.toastT > 0) u.Text(u.W * 0.5f, 120 * S, 34 * S, a.toast, withA(kWhite, clampf(a.toastT / 0.4f, 0.f, 1.f)), 1);
+
+    a.hudAct.clear();
+    // ---- crosshair + actions next to it (like a PC prompt: a key box and the action, right of and a bit below the dot)
+    if (!a.dead) {
+        const float cx = u.W * 0.5f, cy = u.H * 0.5f;
+        u.Disc(cx, cy, 3.5f * S, rgba(0, 0, 0, 120));
+        u.Disc(cx, cy, 2.5f * S, rgba(255, 255, 255, 220));
+        float py = cy + 34 * S;
+        const float px = cx + 64 * S, bh = 54 * S;
+        auto action = [&](int icon, const char* key, const char* label) {
+            const float tw = u.TextW(label, 28 * S);
+            const Rect r{ px, py, bh + 16 * S + tw + 22 * S, bh };
+            const bool held = u.Held(r);
+            u.RectF(r, rgba(0, 0, 0, held ? 170 : 115));
+            const Rect kb{ r.x + 6 * S, r.y + 6 * S, bh - 12 * S, bh - 12 * S };
+            u.RectF(kb, held ? kAccent : rgba(255, 255, 255, 225));
+            if (icon >= 0) u.Icon(icon, { kb.x + 5 * S, kb.y + 5 * S, kb.w - 10 * S, kb.h - 10 * S }, rgba(10, 10, 12));
+            else u.Text(kb.x + kb.w * 0.5f, kb.y + kb.h * 0.5f - 15 * S, 26 * S, key, rgba(10, 10, 12), 1);
+            u.Text(r.x + bh + 10 * S, r.y + bh * 0.5f - 17 * S, 28 * S, label, held ? kAccent : kWhite, 0);
+            py += bh + 10 * S;
+            a.hudAct.push_back(r);
+            return u.Tapped(r);
+        };
+        if (a.held >= 0 && a.hotbar[a.held].id && a.animState.holdW > 0.6f) {
+            const int id = a.hotbar[a.held].id;
+            if (const char* verb = UseVerb(id)) {
+                if (a.useT < 0) { if (action(kItems[id].icon, "", verb)) a.useT = 0; }
+                else {   // progress while eating / drinking
+                    const Rect pr{ px, py, 220 * S, 8 * S };
+                    u.RectF(pr, rgba(0, 0, 0, 120)); u.RectF({ pr.x, pr.y, pr.w * clampf(a.useT, 0, 1), pr.h }, kAccent);
+                    py += 24 * S;
+                }
+            }
+            if (a.useT < 0 && action(-1, "X", "DROP")) DropHeld();
+        }
+        if (a.nearDrop >= 0 && a.nearDrop < (int)a.drops.size()) {
+            std::string l = std::string("TAKE ") + kItems[a.drops[a.nearDrop].id].name;
+            if (action(29, "", l.c_str())) TakeNear();
+        }
+    }
 
     // ---- death
     if (a.dead) {
@@ -1743,7 +2322,7 @@ static void DrawInventory(App& a, float dt)
     a.invYaw += dt * 0.25f;
     for (auto& d : u.downs) if (cr.in(d.x, d.y)) { a.invYaw += a.dragDX * 0.01f / std::max(0.5f, S); break; }
     DrawInventoryCharacter(a, cr);
-    u.Text(cr.x + cr.w * 0.5f, cr.y + cr.h - 4 * S, 20 * S, "DRAG TO ROTATE", kDim, 1);
+    u.Text(pp.x + pp.w - 30 * S, pp.y + 40 * S, 20 * S, "DRAG TO ROTATE", kDim, 2);   // in the header, clear of the feet
     {
         const Stats& st = a.stats;
         const char* names[6] = { "TEMPERATURE", "ENERGY", "FOOD", "BLOOD", "HYDRATION", "HEALTH" };
@@ -1930,20 +2509,22 @@ static void Frame()
     u.downs.clear();
     for (auto& p : g.ptrs) if (p.role == ROLE_UI) u.downs.push_back({ p.x, p.y, p.id });
 
-    // deferred character loading: show a loading frame first
-    if (g.pendingLoad >= 0) {
-        if (g.loadingFrames-- <= 0) {
+    // deferred loading: the loading screen is drawn first, then the character / world load behind it
+    if (g.loading) {
+        if (g.pendingLoad >= 0 && g.loadingFrames-- <= 0) {
             LoadCharacter(g.pendingLoad);
             if (g.afterLoad == Screen::Game) { StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); BuildRadar(g.pos.x, g.pos.z); ComputeEnv(g.tod); }
             g.pendingLoad = -1;
+            g.pose.world.clear();
+            dt = 0;                                   // the load itself counts as one frame
+        }
+        g.loadT += dt;
+        if (g.pendingLoad < 0 && g.loadT >= g.loadDur) {
+            g.loading = false;
             g.screen = g.afterLoad;
             g.lastTime = Now();
-            g.pose.world.clear();
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, g.W, g.H);
-        glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
-        u.Text(u.W - 140 * u.S, u.H - 140 * u.S, 44 * u.S, "LOADING...", kGrey, 2);
+        DrawLoading(g, dt);
         u.taps.clear();
         u.End();
         g.lookDX = g.lookDY = g.dragDX = 0;
@@ -1994,7 +2575,7 @@ static void Frame()
             glViewport(0, 0, g.W, g.H);
             glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
         }
-        if (g.screen == Screen::Game) DrawHud(g);
+        if (g.screen == Screen::Game) { if (!g.hideHud) DrawHud(g); }
         else if (g.screen == Screen::Inventory) DrawInventory(g, dt);
         else if (g.screen == Screen::Pause) DrawPause(g);
         else DrawSettings(g);
@@ -2046,9 +2627,9 @@ void android_main(android_app* app)
         if (!eglSwapBuffers(g.dpy, g.surf)) {
             if (eglGetError() == EGL_CONTEXT_LOST) ZERR("EGL context lost");
         }
-        // software frame cap when v-sync is off
-        if (!g.set.vsync && g.set.fps != 2) {
-            const double target = g.set.fps == 0 ? 1.0 / 30.0 : 1.0 / 60.0;
+        // frame cap at the chosen 30 / 60 / 120 fps (with v-sync a little early, so the swap lands on the next vblank)
+        {
+            const double target = 1.0 / TargetFps() - (g.set.vsync ? 0.002 : 0.0);
             const double spent = Now() - t0;
             if (spent < target) usleep((useconds_t)((target - spent) * 1e6));
         }
