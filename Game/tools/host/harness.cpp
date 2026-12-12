@@ -235,6 +235,59 @@ int main(int argc, char** argv)
         }
         g_seasonOverride = -1; g_covOverride = -1.f;
     }
+    if (want("grass127")) {   // 0.12.7: photo grass cards in a meadow: close, medium and wide views, summer / autumn / spring / winter
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.set.grassQ = argc > 5 ? std::atoi(argv[5]) : 3;
+        const V3 sp = g.pos; V3 best = sp; float bs = 1e9f;
+        for (int j = -10; j <= 10; ++j) for (int i = -10; i <= 10; ++i) {
+            const float x = sp.x + i * 20.f, z = sp.z + j * 20.f, h0 = terrain::heightAt(x, z);
+            if (h0 < 6.f || h0 > 40.f) continue;
+            float h; const float sl = scatter::SlopeAt(x, z, h0, h);
+            if (sl > 0.08f || scatter::ForestAt(x, z, h, sl) > 0.15f) continue;
+            const float sc = std::fabs(x - sp.x) + std::fabs(z - sp.z);
+            if (sc < bs) { bs = sc; best = V3(x, 0, z); }
+        }
+        if (argc > 4) best = V3((float)std::atof(argv[3]), 0, (float)std::atof(argv[4]));
+        g.pos = V3(best.x, terrain::groundAt(best.x, best.z), best.z);
+        std::fprintf(stderr, "grass127 at %.0f %.0f\n", best.x, best.z);
+        g.tod = 10.f; g.yaw = 0.8f;
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        std::fprintf(stderr, "grass tiles %zu\n", g.grassTiles.size());
+        char nm[64];
+        for (int se : { 1, 2, 0, 3 }) {
+            g_seasonOverride = se; g_covOverride = 0.3f; UpdateWeather(1.f);
+            for (int v = 0; v < (se == 1 ? 3 : 1); ++v) {
+                g.camYaw = g.yaw + v * 1.9f; g.camPitch = rad(v == 0 ? -3.f : v == 1 ? -12.f : -25.f); g.camDist = v == 0 ? 2.6f : 3.6f;
+                Frames(8, 0.033f);
+                std::snprintf(nm, sizeof nm, "/tmp/z_grass_%d_%d.png", se, v); Shot(nm);
+            }
+        }
+        g_seasonOverride = -1; g_covOverride = -1.f;
+    }
+    if (want("flower127")) {   // 0.12.7: close look at each photo flower kind, summer
+        scatter::keepFlowerCpu = true;
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.tod = 10.5f; g_seasonOverride = 1; g_covOverride = 0.3f; UpdateWeather(1.f);
+        StreamTerrain(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+        char nm[64];
+        for (int k = scatter::FL_POPPY; k <= scatter::FL_HAREBELL; ++k) {
+            V3 found; bool ok = false; float bd = 1e18f;
+            for (auto& kv : scatter::layers[scatter::L_FLOWER].tiles) {
+                const scatter::Tile& t = kv.second;
+                for (int j = t.first[k]; j < t.first[k] + t.count[k] && j < (int)t.cpu.size(); ++j) {
+                    const scatter::Inst& i = t.cpu[j];
+                    const float d = (i.a[0] - g.pos.x) * (i.a[0] - g.pos.x) + (i.a[2] - g.pos.z) * (i.a[2] - g.pos.z);
+                    if (d < bd) { bd = d; found = V3(i.a[0], 0, i.a[2]); ok = true; }
+                }
+            }
+            if (!ok) { std::fprintf(stderr, "flower %d: none\n", k); continue; }
+            g.pos = V3(found.x - 1.3f, terrain::groundAt(found.x - 1.3f, found.z), found.z); g.yaw = PI * 0.5f;
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+            g.fpp = true; g.camYaw = PI * 0.5f; g.camPitch = rad(32.f); Frames(5, 0.033f);
+            std::snprintf(nm, sizeof nm, "/tmp/z_flower_%d.png", k - scatter::FL_POPPY); Shot(nm);
+        }
+        g_seasonOverride = -1; g_covOverride = -1.f;
+    }
     if (want("bush126")) {   // 0.12.6: close look at the nearest bushes and tree variants, summer and autumn
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         g.tod = 10.5f; StreamTerrain(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());

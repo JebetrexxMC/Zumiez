@@ -509,8 +509,9 @@ void main() {
         if (t.a < 0.42) discard;
         vec3 N = normalize(vN);
         vec3 alb = pow(t.rgb, vec3(2.2)) * vTint;
-        bool drop;
-        alb = seasonLeaf(alb, vM.x - 10.0, vSeed, step(0.1, vM.w) * step(vM.w, 0.5), vUV, drop);
+        bool drop = false;
+        if (vM.w > 1.5) alb *= 0.9;   // 0.12.7 photo flower cards: their own photo colours all season
+        else alb = seasonLeaf(alb, vM.x - 10.0, vSeed, step(0.1, vM.w) * step(vM.w, 0.5), vUV, drop);
         if (drop) discard;
         alb = mix(alb, vec3(0.78, 0.81, 0.87), clamp(uSnow * smoothstep(uSnowY - 6.4, uSnowY + 6.4, vWPos.y) * (0.5 + 0.8 * N.y) * (0.4 + 0.6 * ao), 0.0, 0.85));   // snow on the boughs
         float nl = dot(N, L);
@@ -1892,68 +1893,96 @@ void main() {
 
 // ---------------------------------------------------------------- grass (instanced clumps, see grass.h)
 static const char* kGrassVS = R"(#version 300 es
-layout(location=0) in vec4 aBlade;     // base x, base z, t (0 root .. 1 tip), side (-1 / 1, 0 tip)
-layout(location=1) in vec4 aShape;     // facing, lean, height mul, width mul
+layout(location=0) in vec4 aCard;      // 0.12.7 photo grass cards: card x (-0.5 .. 0.5), t (0 root .. 1 top), card index, 0
+layout(location=1) in vec4 aCardP;     // card angle, offset x, offset z (fraction of the width), u flip
 layout(location=2) in vec4 aInst;      // world x, y, z, variant + rotation fraction (-1 = none)
 layout(location=3) in vec2 aGrad;      // ground slope dy/dx, dy/dz under the clump
 uniform mat4 uVP; uniform mat4 uLightVP; uniform vec3 uCamPos; uniform vec3 uPlayer;
 uniform float uTime; uniform float uFar; uniform float uWidthMul;
-out vec3 vWPos; out vec3 vN; out vec4 vLPos; out float vT; out float vVar; out float vRnd;
+out vec3 vWPos; out vec3 vN; out vec4 vLPos; out float vT; out float vVar; out float vRnd; out vec2 vUV;
 uniform float uSnowFlat;   // fresh snow presses the grass down
 const float kH[7] = float[7](0.12, 0.20, 0.30, 0.42, 0.58, 0.78, 1.05);
+// atlas slots (u0, v0, u1, v1) and width / height: 0-5 photo grass clumps (5 = dry), 6-11 single tufts
+const vec4 kUV[12] = vec4[12](vec4(0.0020, 0.1855, 0.2480, 0.3333), vec4(0.2520, 0.1797, 0.4976, 0.3333), vec4(0.5020, 0.1283, 0.7480, 0.3333),
+    vec4(0.7520, 0.2116, 0.9980, 0.3333), vec4(0.0020, 0.4551, 0.2480, 0.6667), vec4(0.2520, 0.5189, 0.4980, 0.6667),
+    vec4(0.5718, 0.3359, 0.6777, 0.6667), vec4(0.8125, 0.3359, 0.9370, 0.6667), vec4(0.0762, 0.6693, 0.1738, 1.0000),
+    vec4(0.2983, 0.6693, 0.4512, 1.0000), vec4(0.5405, 0.6693, 0.7095, 1.0000), vec4(0.7607, 0.6693, 0.9888, 1.0000));
+const float kAsp[12] = float[12](2.220, 2.131, 1.600, 2.695, 1.551, 2.220, 0.427, 0.502, 0.394, 0.616, 0.681, 0.919);
+float h1(float x) { return fract(sin(x * 91.3458) * 47453.5453); }
 void main() {
+    vUV = vec2(0.0);
     if (aInst.w < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vWPos = vec3(0.0); vN = vec3(0.0, 1.0, 0.0); vLPos = vec4(0.0); vT = 0.0; vVar = 0.0; vRnd = 0.0; return; }
     int vi = int(floor(aInst.w));
     float rot = fract(aInst.w) * 6.2831853;
-    float cr = cos(rot), sr = sin(rot);
-    float spread = 1.0 + float(vi) * 0.18;
-    vec2 b = vec2(aBlade.x * cr - aBlade.y * sr, aBlade.x * sr + aBlade.y * cr) * spread;
-    vec3 root = aInst.xyz + vec3(b.x, dot(b, aGrad) - 0.015, b.y);   // on the slope, roots a little in the ground
-    float dist = length(root - uCamPos);
+    float rnd = fract(sin(dot(aInst.xz, vec2(12.9898, 78.233))) * 43758.5453);
+    float k = aCard.z;
+    // which photo: dense clumps everywhere (the dry one rarely), in the taller meadow grass also single tall tufts
+    float r1 = h1(rnd * 13.1 + k * 3.7), r2 = h1(rnd * 7.3 + 1.7);
+    int slot = int(mod(floor(rnd * 5.0) + k * 2.0, 5.0));
+    if (r1 < 0.07) slot = 5;
+    float camD = length(aInst.xz - uCamPos.xz);
+    bool tuft = vi >= 3 && r2 < 0.12 + 0.06 * float(vi - 3) && k > 1.5 && camD < uFar * 0.45;
+    if (tuft) slot = 6 + int(floor(r1 * 5.999));
+    float hv = kH[vi] * (tuft ? 0.9 : 0.66 + 0.1 * float(vi < 3 ? 3 - vi : 0)) * (0.8 + 0.4 * h1(rnd * 5.1 + k));
+    float h = hv * (1.0 - 0.55 * uSnowFlat);
+    float w = hv * kAsp[slot] * (tuft ? 0.9 : 1.0) * clamp(uWidthMul, 1.0, 1.7);
+    float a = aCardP.x + rot;
+    vec2 d = vec2(cos(a), sin(a));
+    vec2 off = vec2(aCardP.y * cos(rot) - aCardP.z * sin(rot), aCardP.y * sin(rot) + aCardP.z * cos(rot)) * w * 0.5;
+    vec2 b = d * aCard.x * w + off;
+    vec3 root = aInst.xyz + vec3(b.x, dot(b, aGrad) - 0.02, b.y);
+    float dist = length(aInst.xyz - uCamPos);
     float fade = 1.0 - smoothstep(uFar * 0.75, uFar, dist);
-    float h = kH[vi] * aShape.z * fade;
-    float t = aBlade.z;
-    float f = aShape.x + rot;
-    vec2 fd = vec2(cos(f), sin(f));
-    vec2 out2 = length(b) > 1e-4 ? normalize(b) : fd;
-    // bend: outward lean + wind gusts + pushed aside by the player
+    h *= fade;
+    float t = aCard.y;
     float t2 = t * t;
-    vec2 bend = out2 * aShape.y * 0.35;
-    // 0.12.0: the wind gust waves are gone; the blades only flutter a little in a light breeze
-    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + aShape.x) * 0.25;
-    bend += vec2(0.8, 0.6) * wv * 0.2 * (0.6 + 0.08 * float(vi));
-    h *= 1.0 - 0.55 * uSnowFlat;
-    vec2 pd = root.xz - uPlayer.xz;
+    // bend: a light breeze flutter + pushed aside by the player
+    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + k) * 0.25;
+    vec2 bend = vec2(0.8, 0.6) * wv * 0.12;
+    vec2 pd = aInst.xz - uPlayer.xz;
     float pl = length(pd);
-    float push = (1.0 - smoothstep(0.25, 0.9, pl)) * step(abs(root.y - uPlayer.y), 1.5);
-    bend += (pl > 1e-3 ? pd / pl : out2) * push * 1.4;
+    float push = (1.0 - smoothstep(0.3, 1.0, pl)) * step(abs(aInst.y - uPlayer.y), 1.5);
+    bend += (pl > 1e-3 ? pd / pl : d) * push * 1.3;
     float bl = length(bend);
-    float sag = 1.0 / sqrt(1.0 + bl * bl * t2);         // keep the blade length while bending
+    float sag = 1.0 / sqrt(1.0 + bl * bl * t2);
     vec3 p = root + vec3(bend.x * h * t2, h * t * sag, bend.y * h * t2);
-    float w = (0.010 + 0.0035 * float(vi)) * aShape.w * uWidthMul * pow(1.0 - t, 0.65);
-    vec2 sd = vec2(-fd.y, fd.x);
-    p.xz += sd * aBlade.w * w;
     vWPos = p;
-    vN = normalize(vec3(fd.x, 0.0, fd.y) * 0.45 + vec3(bend.x, 0.0, bend.y) * 0.2 + vec3(0.0, 1.0, 0.0));
+    vN = normalize(vec3(-d.y, 0.0, d.x) * 0.35 + vec3(bend.x, 0.0, bend.y) * 0.2 + vec3(0.0, 1.0, 0.0));
     vLPos = uLightVP * vec4(p, 1.0);
-    vT = t; vVar = float(vi) / 6.0;
-    vRnd = fract(sin(dot(aInst.xz, vec2(12.9898, 78.233))) * 43758.5453);
+    vT = t; vVar = float(vi) / 6.0; vRnd = rnd;
+    vec4 uv = kUV[slot];
+    float uu = aCard.x + 0.5; if (aCardP.w > 0.5) uu = 1.0 - uu;
+    vUV = vec2(mix(uv.x, uv.z, uu), mix(uv.w, uv.y, t));
     gl_Position = uVP * vec4(p, 1.0);
 }
 )";
-static const char* kGrassFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
-in vec3 vWPos; in vec3 vN; in vec4 vLPos; in float vT; in float vVar; in float vRnd;
+// alpha test of the photo cards; further away (smaller mip levels) the cut-off is lowered so thin blades do not vanish
+#define ZGRASS_ALPHA R"(
+uniform sampler2D uGrassTex;
+float grassAlpha(vec2 uv, out vec3 rgb) {
+    vec4 c = texture(uGrassTex, uv);
+    rgb = c.rgb;
+    vec2 px = uv * vec2(2048.0, 1536.0);
+    float lod = 0.5 * log2(max(max(dot(dFdx(px), dFdx(px)), dot(dFdy(px), dFdy(px))), 1.0));
+    return c.a * (1.0 + 0.32 * lod);
+}
+)"
+static const char* kGrassShFS = "#version 300 es\nprecision mediump float;\n" ZGRASS_ALPHA R"(
+in vec2 vUV;
+void main() { vec3 c; if (grassAlpha(vUV, c) < 0.5) discard; }
+)";
+static const char* kGrassFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON ZGRASS_ALPHA R"(
+in vec3 vWPos; in vec3 vN; in vec4 vLPos; in float vT; in float vVar; in float vRnd; in vec2 vUV;
 out vec4 oCol;
 void main() {
+    vec3 tex;
+    if (grassAlpha(vUV, tex) < 0.5) discard;
     vec3 N = normalize(vN);
     if (!gl_FrontFacing) N = normalize(N * vec3(-1.0, 1.0, -1.0));
-    vec3 base = mix(vec3(0.030, 0.055, 0.016), vec3(0.060, 0.080, 0.022), vRnd);
-    vec3 tip = mix(vec3(0.120, 0.150, 0.050), vec3(0.170, 0.170, 0.060), vRnd);
-    vec3 dry = vec3(0.42, 0.34, 0.15) * (0.8 + 0.4 * vRnd);           // seeded tips of the tall meadow grass
-    vec3 alb = mix(base, tip, smoothstep(0.0, 0.9, vT));
-    alb = mix(alb, dry, smoothstep(0.45, 1.0, vT) * smoothstep(0.45, 1.0, vVar) * (0.55 + 0.45 * vRnd));
+    vec3 alb = pow(tex, vec3(2.2)) * mix(0.62, 0.78, vRnd);           // photo albedo, a little darker like the terrain
+    alb *= mix(vec3(1.0), vec3(1.06, 1.0, 0.86), vRnd * 0.6);           // slight hue variety between clumps
     alb = seasonGrass(alb, vRnd);
-    float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
+    float ao = mix(0.45, 1.0, smoothstep(0.0, 0.55, vT));
     alb = mix(alb, vec3(0.78, 0.81, 0.86), clamp(uSnow * smoothstep(uSnowY - 6.4, uSnowY + 6.4, vWPos.y) * 1.3 - (1.0 - vT) * 0.5, 0.0, 1.0) * 0.85);
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
     float nl = dot(N, L);

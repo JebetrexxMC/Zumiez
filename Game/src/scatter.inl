@@ -35,7 +35,8 @@ static const RockType kRockT[kRockN] = {
     { 1.45f, 0.75f, 1.50f, 0.07f, 2.1f, 0.65f },
 };
 
-struct Inst { float a[4], b[4], c[4]; };   // (x y z scale) (yaw sway squashY 0) (tint rgb gloss)
+struct Inst { float a[4], b[4], c[4]; };
+static bool keepFlowerCpu = false;   // tests: keep the flower instances on the CPU   // (x y z scale) (yaw sway squashY 0) (tint rgb gloss)
 
 // ---- rivers ------------------------------------------------------------------------------------------------------
 struct RiverSeg { float ax, az, bx, bz, hw; };
@@ -454,6 +455,147 @@ static props::Mesh MakeFlower(int sp)
     }
     return m;
 }
+// ---- 0.12.7: photo flowers -----------------------------------------------------------------------------------------
+// Real photographed flower heads, petals, leaves and stems (assets/trees/flowers.png, cut from Poly Haven CC0 plant
+// scans by Game/tools/flowers/make_flower_atlas.py) on alpha-tested cards, built into 3D plants: stems as crossed
+// cards, leaves bending out from the base, heads tilted toward the sky, spikes of petals for fireweed / lupine.
+// Drawn with the tree program (photo foliage path, m.w = 2 marks flower cards: no leaf colouring / fall).
+enum { FP_POPPY = 0, FP_ARCTIC, FP_ROSE, FP_DAISY, FP_BUTTER, FP_DANDE, FP_FORGET, FP_COTTON, FP_HAREBELL, FP_FIREWEED, FP_LUPINE,
+       FP_LEAFJAG, FP_LEAFJAG2, FP_LEAFGAZ, FP_LEAFPERI, FP_LEAFSHRUB, FP_BLADE, FP_CLOVER, FP_STEM, FP_STEM2, FP_N };
+static const float kFP[FP_N][5] = {   // u0 v0 u1 v1 (v0 = top of the photo), width / height
+    { 0.0023f, 0.0049f, 0.1977f, 0.2451f, 1.016f },   // poppy
+    { 0.2078f, 0.0029f, 0.3922f, 0.2471f, 0.944f },   // arctic
+    { 0.4039f, 0.0029f, 0.5953f, 0.2471f, 0.980f },   // rose
+    { 0.6023f, 0.0215f, 0.7977f, 0.2285f, 1.179f },   // daisy
+    { 0.8070f, 0.0029f, 0.9930f, 0.2471f, 0.952f },   // butter
+    { 0.0211f, 0.2529f, 0.1781f, 0.4971f, 0.804f },   // dande
+    { 0.2039f, 0.2529f, 0.3953f, 0.4971f, 0.980f },   // forget
+    { 0.4039f, 0.2529f, 0.5953f, 0.4971f, 0.980f },   // cotton
+    { 0.6047f, 0.2529f, 0.7953f, 0.4971f, 0.976f },   // harebell
+    { 0.8281f, 0.2529f, 0.9719f, 0.4971f, 0.736f },   // fireweed
+    { 0.0281f, 0.5029f, 0.1719f, 0.7471f, 0.736f },   // lupine
+    { 0.2617f, 0.5029f, 0.3375f, 0.7471f, 0.388f },   // leafJag
+    { 0.4797f, 0.5029f, 0.5195f, 0.7471f, 0.204f },   // leafJag2
+    { 0.6656f, 0.5029f, 0.7336f, 0.7471f, 0.348f },   // leafGaz
+    { 0.8438f, 0.5029f, 0.9563f, 0.7471f, 0.576f },   // leafPeri
+    { 0.0437f, 0.7529f, 0.1562f, 0.9971f, 0.576f },   // leafShrub
+    { 0.2883f, 0.7529f, 0.3109f, 0.9971f, 0.116f },   // blade
+    { 0.4023f, 0.7646f, 0.5977f, 0.9854f, 1.106f },   // clover
+    { 0.6953f, 0.7529f, 0.7039f, 0.9971f, 0.044f },   // stem
+    { 0.8828f, 0.7529f, 0.9164f, 0.9971f, 0.172f },   // stem2
+};
+static void FCard(TMesh& m, V3 b, V3 r, V3 u, int part, V3 n, float ao0, float ao1, float droop = 0.f, int rows = 1)
+{
+    // card from the bottom centre b: half width r, full height u; the top bends down by `droop` (metres, along -y)
+    const float* q = kFP[part];
+    const uint16_t base = (uint16_t)m.v.size();
+    for (int k = 0; k <= rows; ++k) {
+        const float t = (float)k / rows;
+        const V3 c = b + u * t - V3(0, droop * t * t, 0);
+        const float v = q[3] + (q[1] - q[3]) * t, ao = ao0 + (ao1 - ao0) * t;
+        TPush(m, c - r, n, q[0], v, 10.f, ao, 0.f);
+        TPush(m, c + r, n, q[2], v, 10.f, ao, 0.f);
+    }
+    for (int k = 0; k < rows; ++k) {
+        const uint16_t a = base + k * 2;
+        m.i.insert(m.i.end(), { a, (uint16_t)(a + 1), (uint16_t)(a + 2), (uint16_t)(a + 1), (uint16_t)(a + 3), (uint16_t)(a + 2) });
+    }
+}
+// flat card centred at c, facing f (a flower head seen from the front), size = diameter
+static void FHead(TMesh& m, V3 c, V3 f, float size, int part, float ao, float spin)
+{
+    f = norm(f);
+    V3 e1 = norm(cross(f, std::fabs(f.y) < 0.95f ? V3(0, 1, 0) : V3(1, 0, 0))), e2 = cross(f, e1);
+    const float cs = std::cos(spin), sn = std::sin(spin);
+    const V3 a1 = e1 * cs + e2 * sn, a2 = e2 * cs - e1 * sn;
+    const float asp = kFP[part][4];
+    const V3 r = a1 * (size * 0.5f * std::min(1.f, asp)), u = a2 * (size / std::max(1.f, asp));
+    FCard(m, c - u * 0.5f, r, u, part, norm(f + V3(0, 0.3f, 0)), ao, ao);
+}
+static void FStem(TMesh& m, V3 a, V3 b, float w, int part)
+{
+    const V3 ax = b - a, d = norm(ax);
+    const V3 s1 = norm(cross(d, V3(0, 0, 1))) * (w * 0.5f), s2 = norm(cross(d, V3(1, 0, 0))) * (w * 0.5f);
+    FCard(m, a, s1, ax, part, V3(0, 1, 0), 0.45f, 0.95f, 0.f, 2);
+    FCard(m, a, s2, ax, part, V3(0, 1, 0), 0.45f, 0.95f, 0.f, 2);
+}
+static void FLeaf(TMesh& m, V3 b, float ang, float L, float rise, int part, float droop)
+{
+    const V3 d(std::cos(ang), 0, std::sin(ang)), s(-std::sin(ang), 0, std::cos(ang));
+    const V3 u = norm(d * std::cos(rise) + V3(0, std::sin(rise), 0)) * L;
+    const float W = L * kFP[part][4] * 0.5f;
+    FCard(m, b, s * W, u, part, norm(V3(0, 1, 0) + d * 0.25f), 0.5f, 1.f, droop * L, 3);
+}
+struct PhotoFlower { int head, leaf, stem; float h, hs; int heads, style; };   // style 0 heads, 1 spike, 2 pompom, 3 bell, 4 bush
+static const PhotoFlower kPF[kFlowerN] = {
+    { FP_POPPY, FP_LEAFJAG, FP_STEM, 0.48f, 0.085f, 3, 0 },   // corn poppy
+    { FP_ARCTIC, FP_BLADE, FP_STEM, 0.26f, 0.060f, 4, 0 },    // arctic (yellow) poppy
+    { FP_ROSE, FP_LEAFPERI, FP_STEM2, 0.55f, 0.065f, 5, 4 },  // wild rose bush
+    { FP_DAISY, FP_LEAFJAG2, FP_STEM, 0.42f, 0.070f, 4, 0 },  // ox-eye daisy
+    { FP_BUTTER, FP_LEAFGAZ, FP_STEM, 0.36f, 0.042f, 5, 0 },  // buttercup / dandelion
+    { FP_FORGET, FP_LEAFSHRUB, FP_STEM, 0.24f, 0.022f, 9, 0 },// forget-me-not
+    { FP_FIREWEED, FP_LEAFJAG2, FP_STEM, 0.95f, 0.030f, 2, 1 },// fireweed
+    { FP_LUPINE, FP_CLOVER, FP_STEM, 0.62f, 0.026f, 3, 1 },   // lupine
+    { FP_COTTON, FP_BLADE, FP_STEM, 0.46f, 0.040f, 6, 2 },    // cotton grass
+    { FP_HAREBELL, FP_BLADE, FP_STEM, 0.36f, 0.036f, 4, 3 },  // harebell
+};
+static TMesh MakePhotoFlower(int sp)
+{
+    TMesh m;
+    mseed = 977u + sp * 7919u;
+    const PhotoFlower& f = kPF[sp];
+    // basal leaves
+    const int nl = f.style == 2 || f.style == 3 ? 5 : f.leaf == FP_CLOVER ? 4 : 5;
+    for (int l = 0; l < nl; ++l) {
+        const float a = l * 2.39996f + mr() * 0.6f;
+        const float L = f.leaf == FP_BLADE ? f.h * (0.45f + 0.3f * mr()) : f.leaf == FP_CLOVER ? 0.05f + 0.02f * mr() : std::min(0.16f, f.h * 0.38f) * (0.75f + 0.4f * mr());
+        FLeaf(m, V3(std::cos(a) * 0.01f, 0.f, std::sin(a) * 0.01f), a, L, f.leaf == FP_BLADE ? 1.05f + 0.3f * mr() : 0.45f + 0.35f * mr(), f.leaf, f.leaf == FP_BLADE ? 0.35f : 0.25f);
+    }
+    for (int h = 0; h < f.heads; ++h) {
+        const float ang = mr() * 6.283f, off = h ? 0.03f + mr() * 0.11f : 0.f;
+        const V3 base(std::cos(ang) * off, 0, std::sin(ang) * off);
+        const float H = f.h * (h ? 0.62f + mr() * 0.36f : 1.f);
+        const V3 lean(std::cos(ang) * H * 0.12f + (mr() - 0.5f) * 0.05f, 0, std::sin(ang) * H * 0.12f + (mr() - 0.5f) * 0.05f);
+        const V3 top = base + lean + V3(0, H, 0);
+        FStem(m, base, top, f.style == 1 ? 0.010f : 0.007f, f.stem);
+        if (f.style == 4 || f.style == 1)   // leaves along the stem (rose bush, fireweed, lupine)
+            for (int l = 0; l < (f.style == 4 ? 5 : 3); ++l) {
+                const float t = 0.25f + l * (f.style == 4 ? 0.12f : 0.14f);
+                FLeaf(m, base + (top - base) * t, mr() * 6.283f, f.style == 4 ? 0.055f : 0.07f, 0.35f + 0.3f * mr(), f.leaf, 0.2f);
+            }
+        const V3 face = norm(V3(0, 1, 0) + lean * (2.f / std::max(H, 0.05f)) + V3(mr() - 0.5f, 0, mr() - 0.5f) * 0.9f);
+        if (f.style == 0 || f.style == 4) {
+            int part = f.head;
+            if (sp == FL_BUTTERCUP - FL_POPPY && mr() < 0.4f) part = FP_DANDE;
+            const float sz = f.hs * (0.85f + 0.3f * mr());
+            if (sp == FL_FORGETMENOT - FL_POPPY)   // forget-me-not: a little cluster of tiny flowers
+                for (int k = 0; k < 4; ++k) { const float a = k * 1.7f + mr(); FHead(m, top + V3(std::cos(a), 0.4f, std::sin(a)) * (k ? 0.016f : 0.f), face, sz, part, 1.f, mr() * 6.283f); }
+            else FHead(m, top, face, sz, part, 1.f, mr() * 6.283f);
+        } else if (f.style == 1) {   // spike: photo petals around the top third of the stem, opening up and out
+            const int n = sp == FL_LUPINE - FL_POPPY ? 22 : 16;
+            for (int k = 0; k < n; ++k) {
+                const float t = 0.6f + 0.4f * k / (float)n, a = k * 2.39996f;
+                const V3 c = base + (top - base) * t;
+                const V3 o(std::cos(a), 0, std::sin(a));
+                const float sz = f.hs * (1.2f - 0.6f * (t - 0.6f) / 0.4f);
+                const V3 up = norm(o * 0.65f + V3(0, 0.8f, 0)) * sz, r = V3(-o.z, 0, o.x) * (sz * kFP[f.head][4] * 0.5f);
+                FCard(m, c, r, up, f.head, norm(o + V3(0, 0.6f, 0)), 0.85f, 1.f);
+            }
+        } else if (f.style == 2) {   // cotton grass: a fluffy white tuft (crossed cards + one from above)
+            const float sz = f.hs * (0.85f + 0.3f * mr());
+            for (int k = 0; k < 2; ++k) { const float a = ang + k * 1.5708f; FHead(m, top, V3(std::cos(a), 0, std::sin(a)), sz, f.head, 1.f, mr()); }
+            FHead(m, top, V3(0, 1, 0), sz * 0.9f, f.head, 1.f, mr() * 6.283f);
+        } else {   // harebell: the stem bends over, the bell hangs facing down and out
+            const V3 o(std::cos(ang), 0, std::sin(ang));
+            const V3 hook = top + o * 0.03f - V3(0, 0.012f, 0);
+            FStem(m, top, hook, 0.005f, f.stem);
+            FHead(m, hook - V3(0, f.hs * 0.2f, 0), norm(o * 0.8f - V3(0, 0.6f, 0)), f.hs, f.head, 0.9f, mr() * 6.283f);
+        }
+    }
+    for (TVtx& v : m.v) v.m[3] = 2.f;   // flower card (photo colours kept, no leaf fall)
+    return m;
+}
+
 static void CoralBranch(props::Mesh& m, V3 a, V3 dir, float L, float r, int depth, bool flat)
 {
     const V3 b = a + dir * L;
@@ -741,7 +883,7 @@ static void BuildTile(int L, Tile& t)
         glBufferData(GL_ARRAY_BUFFER, all.size() * sizeof(Inst), all.data(), GL_STATIC_DRAW);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
-    if (L == L_TREE || L == L_ROCK) t.cpu = std::move(all);   // for the collisions
+    if (L == L_TREE || L == L_ROCK || (L == L_FLOWER && keepFlowerCpu)) t.cpu = std::move(all);   // for the collisions (flowers: tests)
 }
 
 static float TileDistXZ(const Layer& ly, int tx, int tz, V3 p)
@@ -896,6 +1038,8 @@ static GLuint LoadArray(const char* path, int layers, bool coverage)
     return t;
 }
 struct TreeGpu { GLuint vbo = 0, ibo = 0; GLsizei n = 0; };
+static TreeGpu fmesh[kFlowerN];   // 0.12.7 photo flowers
+static GLuint texFlower = 0;
 static TreeGpu tmesh[kTreeKinds][kLods];
 static GLuint shProg = 0, shTreeProg = 0;   // set while drawing into the world shadow map
 static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0, texRock = 0, texRockN = 0;
@@ -907,9 +1051,10 @@ static GLuint LoadArray(const char* path, int layers, bool coverage);
 static void ReloadTextures()
 {
     if (!texLeaf && !texRock) return;
-    GLuint* ts[5] = { &texLeaf, &texBark, &texBarkN, &texRock, &texRockN };
+    GLuint* ts[6] = { &texLeaf, &texBark, &texBarkN, &texRock, &texRockN, &texFlower };
     for (GLuint* p : ts) if (*p) { glDeleteTextures(1, p); *p = 0; }
     texLeaf = LoadArray("trees/foliage.png", 4, true);
+    texFlower = LoadArray("trees/flowers.png", 1, true);
     texBark = LoadArray("trees/bark.jpg", 5, false);
     texBarkN = LoadArray("trees/bark_n.jpg", 5, false);
     texRock = LoadArray("rocks/rocks.jpg", 3, false);
@@ -937,6 +1082,18 @@ static void InitGpu(GLuint program, GLuint treeProgram)
             t.n = (GLsizei)m.i.size();
             ZLOG("tree %d lod %d: %d verts, %d tris", k, l, (int)m.v.size(), (int)m.i.size() / 3);
         }
+    texFlower = LoadArray("trees/flowers.png", 1, true);
+    for (int k = 0; k < kFlowerN; ++k) {
+        const TMesh m = MakePhotoFlower(k);
+        TreeGpu& t = fmesh[k];
+        glGenBuffers(1, &t.vbo); glGenBuffers(1, &t.ibo);
+        glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+        glBufferData(GL_ARRAY_BUFFER, m.v.size() * sizeof(TVtx), m.v.data(), GL_STATIC_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t.ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * 2, m.i.data(), GL_STATIC_DRAW);
+        t.n = (GLsizei)m.i.size();
+        ZLOG("flower %d: %d verts, %d tris", k, (int)m.v.size(), (int)m.i.size() / 3);
+    }
     texRock = LoadArray("rocks/rocks.jpg", 3, false);
     texRockN = LoadArray("rocks/rocks_n.jpg", 3, false);
     for (int k = 0; k < kRockN; ++k)
@@ -968,8 +1125,7 @@ static void InitGpu(GLuint program, GLuint treeProgram)
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * 2, m.i.data(), GL_STATIC_DRAW);
             t.n = (GLsizei)m.i.size();
         }
-    for (int k = FL_POPPY; k < KIND_N; ++k) {
-        if (k >= ROCK && k <= ROCK_LAST) continue;
+    for (int k = CO_BRANCH; k < KIND_N; ++k) {   // corals (the flowers are photo cards since 0.12.7)
         props::Mesh m;
         if (k >= FL_POPPY && k <= FL_HAREBELL) m = MakeFlower(k - FL_POPPY);
         else m = MakeCoral(k - CO_BRANCH);
@@ -1010,7 +1166,7 @@ static void Draw(V3 eye, const M4& vp, float time)
         const float R = LayerRadius(L);
         if (L == L_CORAL && eye.y > 60.f) continue;
         glUniform1f(uFar, R);
-        if (L == L_ROCK) continue;   // drawn by DrawRocks
+        if (L == L_ROCK || L == L_FLOWER) continue;   // drawn by DrawRocks / DrawFlowers
         if (L == L_FLOWER && (seasonU[1] > 0.5f || seasonU[0] > 0.75f)) continue;   // 0.12.6: no flowers in late autumn and winter
         for (int k = ly.kLo; k < ly.kHi; ++k) {
             for (const auto& kv : ly.tiles) {
@@ -1159,6 +1315,52 @@ static void DrawRocks(V3 eye, const M4& vp)
     for (int a = 4; a <= 6; ++a) { glVertexAttribDivisor(a, 0); glDisableVertexAttribArray(a); }
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+// 0.12.7 photo flowers: the tree program with the flower photo atlas on the leaf unit (after DrawTrees / DrawRocks)
+static void DrawFlowers(V3 eye, const M4& vp)
+{
+    if (!treeProg || !treeVao || !texFlower || !fmesh[0].n) return;
+    if (seasonU[1] > 0.5f || seasonU[0] > 0.75f) return;   // no flowers in late autumn and winter
+    const GLuint treeProg = shTreeProg ? shTreeProg : scatter::treeProg;
+    const Layer& ly = layers[L_FLOWER];
+    const float R = LayerRadius(L_FLOWER);
+    glUniform1f(glGetUniformLocation(treeProg, "uFar"), R);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D_ARRAY, texFlower);
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(treeVao);
+    for (int a = 4; a <= 6; ++a) { glEnableVertexAttribArray(a); glVertexAttribDivisor(a, 1); }
+    for (int v = 0; v < kFlowerN; ++v) {
+        const int k = FL_POPPY + v;
+        const TreeGpu& m = fmesh[v];
+        bool bound = false;
+        for (const auto& kv : ly.tiles) {
+            const Tile& t = kv.second;
+            if (!t.vbo || t.count[k] <= 0) continue;
+            const float d = TileDistXZ(ly, t.tx, t.tz, eye);
+            if (d > R || !SphereVisible(vp, t.center, t.radius)) continue;
+            if (!bound) {
+                bound = true;
+                glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+                glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)0);
+                glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)12);
+                glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)24);
+                glEnableVertexAttribArray(3); glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(TVtx), (void*)32);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+            const size_t o = (size_t)t.first[k] * sizeof(Inst);
+            glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o));
+            glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o + 16));
+            glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, sizeof(Inst), (void*)(o + 32));
+            glDrawElementsInstanced(GL_TRIANGLES, m.n, GL_UNSIGNED_SHORT, nullptr, t.count[k]);
+            ++lastDraws; lastInst += t.count[k];
+        }
+    }
+    for (int a = 4; a <= 6; ++a) { glVertexAttribDivisor(a, 0); glDisableVertexAttribArray(a); }
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D_ARRAY, texLeaf); glActiveTexture(GL_TEXTURE0);
 }
 
 } // namespace scatter

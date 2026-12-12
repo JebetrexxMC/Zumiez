@@ -25,37 +25,31 @@ inline float Fraction(float d, float nearR) { return d <= nearR ? 1.f : std::pow
 
 struct Tile { int tx = 0, tz = 0; unsigned vbo = 0; int count = 0, full = 0; V3 center; float radius = 0; bool used = false; };
 
-// Clump mesh: 5 blades, 3 segments + tip. Vertex = a0 (baseX, baseZ, t, side) + a1 (facing, lean, heightMul, widthMul).
+// 0.12.7: photo grass. A clump is 3 crossed, alpha-tested cards (60 degrees apart, slightly off centre) showing photo
+// scanned grass clumps / tufts from assets/grass/clumps.png (Poly Haven CC0 scans, Tools: Game/tools/grass), 3 rows
+// high so they bend. Vertex = a0 (card x -0.5..0.5, t 0 root .. 1 top, card index, 0) + a1 (angle, offset x, offset z, u flip).
+constexpr int kCards = 3, kRows = 3;
 inline void BuildClump(std::vector<float>& v, std::vector<uint16_t>& idx)
 {
     v.clear(); idx.clear();
-    const int blades = 5, segs = 3;
-    for (int b = 0; b < blades; ++b) {
-        const float h0 = terrain::hash2(b, 17), h1 = terrain::hash2(b, 91), h2 = terrain::hash2(b, 53);
-        const float ang = b * 2.39996f + h0 * 0.6f;          // golden-angle spread
-        const float r = 0.04f + 0.10f * std::sqrt((b + 0.5f) / blades);
-        const float bx = std::cos(ang) * r, bz = std::sin(ang) * r;
-        const float facing = ang + 1.2f + h1;                // blade plane direction
-        const float lean = 0.25f + 0.5f * h2;                // outward lean amount
-        const float hm = 0.75f + 0.5f * terrain::hash2(b, 7), wm = 0.8f + 0.4f * terrain::hash2(b, 3);
+    for (int k = 0; k < kCards; ++k) {
+        const float ang = k * 1.0471976f + (terrain::hash2(k, 17) - 0.5f) * 0.3f;
+        const float ox = (terrain::hash2(k, 91) - 0.5f) * 0.3f, oz = (terrain::hash2(k, 53) - 0.5f) * 0.3f;
+        const float flip = (k & 1) ? 1.f : 0.f;
         const uint16_t base = (uint16_t)(v.size() / 8);
-        for (int s = 0; s <= segs; ++s) {
-            const float t = (float)s / (segs + 1);
-            for (int side = -1; side <= 1; side += 2) {
-                const float a[8] = { bx, bz, t, (float)side, facing, ang * 0.f + lean, hm, wm };
+        for (int r = 0; r <= kRows; ++r)
+            for (int c = 0; c < 2; ++c) {
+                const float a[8] = { c - 0.5f, (float)r / kRows, (float)k, 0.f, ang, ox, oz, flip };
                 v.insert(v.end(), a, a + 8);
             }
-        }
-        const float tip[8] = { bx, bz, 1.f, 0.f, facing, lean, hm, wm };
-        v.insert(v.end(), tip, tip + 8);
-        for (int s = 0; s < segs; ++s) {
-            const uint16_t l0 = base + s * 2, r0 = l0 + 1, l1 = l0 + 2, r1 = l0 + 3;
+        for (int r = 0; r < kRows; ++r) {
+            const uint16_t l0 = base + r * 2, r0 = l0 + 1, l1 = l0 + 2, r1 = l0 + 3;
             idx.insert(idx.end(), { l0, r0, l1, r0, r1, l1 });
         }
-        const uint16_t l = base + segs * 2, rr = l + 1, tp = base + (segs + 1) * 2;
-        idx.insert(idx.end(), { l, rr, tp });
     }
 }
+// a card clump covers far more ground than the old 5 blade clump: only this part of the instance sequence is drawn
+constexpr float kCardShare = 0.6f;
 
 // Clump instances of a tile: x, y, z, w (variant + rotation fraction, or -1 when the spot has no grass), dy/dx, dy/dz.
 // The first `count` of the `full` sequence are generated; the sequence is the same for any count.

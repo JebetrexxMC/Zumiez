@@ -30,6 +30,17 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.7
+
+![Photo grass clumps around the player](Docs/screenshots/grass_0127.jpg)
+![A meadow of photo grass](Docs/screenshots/meadow_0127.jpg)
+![Photo flowers: lupine, fireweed, wild rose and others](Docs/screenshots/flowers_0127.jpg)
+![Photo grass in spring, summer, autumn and winter](Docs/screenshots/grass_seasons_0127.jpg)
+
+- Realistic photo grass, like DayZ clutter. The old single-colour blades are replaced by real photographed grass clumps and tufts on crossed, alpha-tested cards: 12 photo cut-outs, including dense lawn clumps, a dry clump and tall single tufts in the meadow grass. They still lean away from you, flutter a little in the breeze, cast shadows, and change with the seasons (straw in autumn, dead and snowy in winter, fresh green in spring).
+- Realistic photo flowers. Every flower kind is now built in 3D from photographed parts: real flower heads, petals, leaves and stems on cut-out cards. They include corn poppy, arctic poppy, wild rose, ox-eye daisy, buttercup and dandelion, forget-me-not, fireweed and lupine spikes, cotton grass and harebell.
+- The photos are CC0 scans from [Poly Haven](https://polyhaven.com) (grass_medium_01, grass_bermuda_01, celandine_01, dandelion_01, flower_empodium, flower_gazania, flower_ursinia, flower_stinkkruid, periwinkle_plant, shrub_01 and shrub_sorrel_01). Some heads are recoloured for other species. Game/tools/grass and Game/tools/flowers rebuild the atlases. DayZ's own grass textures are not in the DayZ-Source repositories (they ship inside the game files and belong to Bohemia Interactive), so they are not used.
+
 ## What's new in 0.12.6
 
 ![The four seasons from the same spot: spring, summer, autumn, winter](Docs/screenshots/seasons_0126.jpg)

@@ -50,7 +50,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.6";
+static const char* kVersion = "v0.12.7";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -160,7 +160,7 @@ struct App {
     // cloud shadow map: how much sunlight the clouds let through, on a 256 x 256 grid of sun rays around the camera
     GLuint progCloudSh = 0, cloudShFbo = 0, cloudShTex = 0; float cloudShX = 0, cloudShZ = 0; bool cloudShOk = false;
     unsigned cloudShReads = 0; float sunLitT = 1.f, sunLit = 1.f;   // 0.12.6: sunlight through the clouds at the player (for the shadow fade)
-    GLuint grassVao = 0, grassMesh = 0, grassIbo = 0; GLsizei grassIdx = 0;
+    GLuint grassVao = 0, grassMesh = 0, grassIbo = 0, grassTex = 0; GLsizei grassIdx = 0;
     std::unordered_map<long long, grass::Tile> grassTiles;
     GLuint radarTex = 0; float radarX = 1e9f, radarZ = 1e9f;
     GLuint emptyVao = 0, terrainVao = 0;
@@ -1218,6 +1218,12 @@ static void InitGrass()
     glEnableVertexAttribArray(3); glVertexAttribDivisor(3, 1);    // ground gradient under the clump
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    // 0.12.7: photo grass atlas (bottom-aligned slots: clamp, no repeat bleeding from the slot below)
+    if ((g.grassTex = LoadTextureAsset("grass/clumps.png"))) {
+        glBindTexture(GL_TEXTURE_2D, g.grassTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    } else ZERR("grass/clumps.png: load failed");
 }
 static void FreeGrass() { for (auto& kv : g.grassTiles) glDeleteBuffers(1, &kv.second.vbo); g.grassTiles.clear(); }
 static float TileDist(int tx, int tz, V3 p)
@@ -1234,7 +1240,7 @@ static void StreamGrass(V3 p, float budgetMs)
     const grass::Quality q = grass::QualityFor(g.set.grassQ);
     if (q.density <= 0) { if (!g.grassTiles.empty()) FreeGrass(); return; }
     const float R = grass::DistanceFor(g.set.grassDist);
-    const int full = (int)(q.density * grass::kTile * grass::kTile);
+    const int full = (int)(q.density * grass::kCardShare * grass::kTile * grass::kTile);   // 0.12.7: card clumps
     const int r = (int)std::ceil(R / grass::kTile) + 1;
     const int ptx = (int)std::floor(p.x / grass::kTile), ptz = (int)std::floor(p.z / grass::kTile);
     struct Job { int tx, tz, count; float d; };
@@ -1306,7 +1312,7 @@ static bool InitGL()
     g.progPost = LinkProgram(kPostVS, kPostFS);
     g.progBlit = LinkProgram(kPostVS, kBlitFS);
     g.progGrass = LinkProgram(kGrassVS, kGrassFS);
-    g.progGrassSh = LinkProgram(kGrassVS, kScatterShFS);
+    g.progGrassSh = LinkProgram(kGrassVS, kGrassShFS);
     g.progTerrainSh = LinkProgram(kTerrainVS, kScatterShFS);
     g.progFsr = LinkProgram(kPostVS, kFsrFS);
     g.progFrameGen = LinkProgram(kPostVS, kFrameGenFS);
@@ -2206,6 +2212,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         scatter::shTreeProg = g.progTreeSh;
         scatter::DrawTrees(v.eye, g.wshVP, tm, 0.55f + 0.3f * g.wx.cov + 0.9f * g.wx.rain);
         scatter::DrawRocks(v.eye, g.wshVP);
+        scatter::DrawFlowers(v.eye, g.wshVP);
         scatter::shTreeProg = 0;
         // grass (0.11.0): the blades near you cast shadows too (all sizes, short lawn to tall meadow grass), so the
         // ground under a tuft and the lower blades darken; the blades are widened for the coarser shadow texels
@@ -2222,6 +2229,8 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniform1f(glGetUniformLocation(g.progGrassSh, "uFar"), R);
             SetWindUniforms(g.progGrassSh);
             const GLint uW = glGetUniformLocation(g.progGrassSh, "uWidthMul");
+            glActiveTexture(GL_TEXTURE9); glBindTexture(GL_TEXTURE_2D, g.grassTex); glActiveTexture(GL_TEXTURE0);
+            glUniform1i(glGetUniformLocation(g.progGrassSh, "uGrassTex"), 9);
             glBindVertexArray(g.grassVao);
             for (const auto& kv : g.grassTiles) {
                 const grass::Tile& t = kv.second;
@@ -2229,7 +2238,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
                 if (d > maxD || t.count <= 0) continue;
                 const int n = std::min(t.count, (int)std::ceil(t.full * grass::Fraction(d, q.nearR)));
                 if (n <= 0) continue;
-                glUniform1f(uW, 3.2f * std::min(3.f, std::sqrt((float)t.full / n)));
+                glUniform1f(uW, std::min(3.f, std::sqrt((float)t.full / n)));
                 glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
                 glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 24, (void*)0); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 24, (void*)16);
                 glDrawElementsInstanced(GL_TRIANGLES, g.grassIdx, GL_UNSIGNED_SHORT, nullptr, n);
@@ -2357,6 +2366,8 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniform1f(glGetUniformLocation(g.progGrass, "uTime"), (float)std::fmod(g.skyTime, 10000.0));
             glUniform1f(glGetUniformLocation(g.progGrass, "uFar"), R);
             const GLint uW = glGetUniformLocation(g.progGrass, "uWidthMul");
+            glActiveTexture(GL_TEXTURE9); glBindTexture(GL_TEXTURE_2D, g.grassTex); glActiveTexture(GL_TEXTURE0);
+            glUniform1i(glGetUniformLocation(g.progGrass, "uGrassTex"), 9);
             glBindVertexArray(g.grassVao);
             for (const auto& kv : g.grassTiles) {
                 const grass::Tile& t = kv.second;
@@ -2382,6 +2393,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         SetLightUniforms(g.progTree, v, lightVP, false);
         scatter::DrawTrees(v.eye, v.vp, (float)std::fmod(g.skyTime, 10000.0), 0.55f + 0.3f * g.wx.cov + 0.9f * g.wx.rain);
         scatter::DrawRocks(v.eye, v.vp);
+        scatter::DrawFlowers(v.eye, v.vp);
         glEnable(GL_CULL_FACE);
     }
 
