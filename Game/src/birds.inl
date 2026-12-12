@@ -205,8 +205,8 @@ static float Slope(float x, float z)
     return std::hypot(Gnd(x + e, z) - Gnd(x - e, z), Gnd(x, z + e) - Gnd(x, z - e)) / (2.f * e);
 }
 static bool BeachSpot(float x, float z) { const float h = Gnd(x, z); return h > 0.35f && h < 2.6f && Slope(x, z) < 0.25f; }
-static bool GrassSpot(float x, float z) { const float h = Gnd(x, z); return h > 3.f && h < 180.f && Slope(x, z) < 0.35f; }
-static bool InlandSpot(float x, float z) { const float h = Gnd(x, z); return h > 25.f && h < 320.f && Slope(x, z) < 0.6f; }
+static bool GrassSpot(float x, float z) { const float h = Gnd(x, z); return h > 2.6f && h < 29.f && Slope(x, z) < 0.45f; }
+static bool InlandSpot(float x, float z) { const float h = Gnd(x, z); return h > 4.f && h < 52.f && Slope(x, z) < 0.8f; }
 static bool SpotFor(int sp, float x, float z) { return sp == GULL ? BeachSpot(x, z) : sp == BUNTING ? GrassSpot(x, z) : InlandSpot(x, z); }
 
 // find a landing / perching place for the species: rMin..rMax from `c`, away from the player

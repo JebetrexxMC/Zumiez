@@ -97,13 +97,13 @@ static const char* Surface(float x, float z)
         if (y < Swash() + 0.12f) return "wetsand";
         return v > 0.68f ? "pebbles" : "sand";
     }
-    const float tSnow = smooth01((y + n1 * 30.f - 185.f) / 40.f) * (1.f - smooth01((slope - 0.45f) / 0.15f));
+    const float tSnow = smooth01((y + n1 * 4.8f - 30.f) / 6.4f) * (1.f - smooth01((slope - 0.45f) / 0.15f));
     const float tRock = smooth01((slope + (n1 - 0.5f) * 0.15f - 0.26f) / 0.14f);
     const float tDirt = smooth01((slope + (n2 - 0.5f) * 0.12f - 0.12f) / 0.10f);
     const float wet = g.wx.wet;
     if (tSnow > 0.5f) {
         if (slope < 0.12f && v > 0.74f) return "ice";
-        return (y > 250.f || v < 0.3f) ? "deepsnow" : "snow";
+        return (y > 40.f || v < 0.3f) ? "deepsnow" : "snow";
     }
     if (tRock > 0.5f) {
         if (wet > 0.3f) return "wetrock";
@@ -111,7 +111,7 @@ static const char* Surface(float x, float z)
     }
     const bool puddle = g.wx.puddle > 0.02f && slope < 0.06f && PuddleNoise(x, z) > 1.f - 0.30f * g.wx.puddle;
     if (puddle) return "puddle";
-    if (tSnow > 0.15f || (g.env.night > 0.5f && y > 150.f)) return "frozen";   // frost near the snow line, cold nights
+    if (tSnow > 0.15f || (g.env.night > 0.5f && y > 24.f)) return "frozen";   // frost near the snow line, cold nights
     if (tDirt > 0.5f) {
         if (wet > 0.4f) return "mud";
         return v > 0.70f ? "gravel" : n1 < 0.32f ? "clay" : "dirt";
@@ -319,7 +319,7 @@ static void Update(float dt, const V3& eye, float camYaw)
             const float coast = std::exp(-shoreD / 120.f);
             const float roll = Rnd();
             if (roll < coast * 0.75f) OneShot(ClipV("gull", 4), audio::B_AMB, gn * 0.9f, pn, 0.08f);
-            else if (roll < 0.9f && g.pos.y < 200.f) OneShot(Rnd() < 0.55f ? ClipV("bird_song", 5) : ClipV("bird_chirp", 4), audio::B_AMB, gn * 0.8f * daylight, pn, 0.06f);
+            else if (roll < 0.9f && g.pos.y < 32.f) OneShot(Rnd() < 0.55f ? ClipV("bird_song", 5) : ClipV("bird_chirp", 4), audio::B_AMB, gn * 0.8f * daylight, pn, 0.06f);
             else OneShot(ClipV("raven", 2), audio::B_AMB, gn * 0.8f, pn, 0.05f);
         }
     }

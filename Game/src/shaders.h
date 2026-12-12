@@ -123,7 +123,7 @@ float shadowAll(vec4 lp, vec3 wp, float nl) { return min(min(shadowAt(lp, nl), w
 uniform float uSnow; uniform float uSnowY;   // amount, altitude of the snow line (colder higher up)
 float snowCover(vec3 n, vec3 wp) {
     if (uSnow <= 0.001) return 0.0;
-    float up = smoothstep(0.35, 0.85, n.y) * smoothstep(uSnowY - 40.0, uSnowY + 40.0, wp.y);
+    float up = smoothstep(0.35, 0.85, n.y) * smoothstep(uSnowY - 6.4, uSnowY + 6.4, wp.y);
     float br = fract(sin(dot(floor(wp.xz * 3.0), vec2(12.9898, 78.233))) * 43758.5453);
     return clamp(up * uSnow * 1.25 - br * 0.15 * (1.0 - uSnow), 0.0, 1.0);
 }
@@ -334,21 +334,11 @@ layout(location=4) in vec4 iB;
 layout(location=5) in vec4 iC;
 uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar;
 out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos;
-// wind field (0.11.0): one wind (direction + strength from the weather) shared by grass, plants and trees; gusts roll
-// across the land as travelling waves, so you see them sweep over a meadow and then reach the trees
-uniform vec4 uWindV;   // dir x, dir z, strength 0..~2, -
-float windGust(vec2 xz, float t) {
-    vec2 d = uWindV.xy; float k = dot(xz, d) * 0.045 - t * (0.9 + 0.5 * uWindV.z);
-    float side = dot(xz, vec2(-d.y, d.x)) * 0.021;
-    return clamp(0.5 + 0.5 * sin(k + sin(side) * 1.7) * cos(k * 0.37 + side * 0.6 + 1.3), 0.0, 1.0);
-}
 void main() {
     vec3 p = aPos; p.y *= iB.z;
     float ph = iA.x * 0.37 + iA.z * 0.21;
-    // wind (or the sea current for corals): the higher up, the more it moves; land plants lean with the gusts
-    float gw = iA.y > 0.0 ? windGust(iA.xz, uTime) * uWindV.z : 0.0;
-    p.xz += vec2(sin(uTime * 1.3 + ph) + 0.4 * sin(uTime * 3.1 + ph * 2.0), cos(uTime * 1.05 + ph * 1.7)) * (iB.y * p.y * p.y) * (1.0 + gw);
-    p.xz += uWindV.xy * gw * (iB.y * p.y * p.y) * 1.2;
+    // 0.12.0: no wind in the foliage (plants, bushes and flowers stand still); only corals still sway in the sea current
+    if (iA.y < 0.0) p.xz += vec2(sin(uTime * 1.3 + ph) + 0.4 * sin(uTime * 3.1 + ph * 2.0), cos(uTime * 1.05 + ph * 1.7)) * (iB.y * p.y * p.y);
     float c = cos(iB.x), s = sin(iB.x);
     p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
     vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y / max(iB.z, 0.2), -s * aNrm.x + c * aNrm.z);
@@ -376,26 +366,10 @@ layout(location=5) in vec4 iB;
 layout(location=6) in vec4 iC;
 uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar; uniform float uWind;
 out vec3 vWPos; out vec3 vN; out vec2 vUV; out vec4 vM; out vec3 vTint; out vec4 vLPos;
-// wind field (0.11.0): one wind (direction + strength from the weather) shared by grass, plants and trees; gusts roll
-// across the land as travelling waves, so you see them sweep over a meadow and then reach the trees
-uniform vec4 uWindV;   // dir x, dir z, strength 0..~2, -
-float windGust(vec2 xz, float t) {
-    vec2 d = uWindV.xy; float k = dot(xz, d) * 0.045 - t * (0.9 + 0.5 * uWindV.z);
-    float side = dot(xz, vec2(-d.y, d.x)) * 0.021;
-    return clamp(0.5 + 0.5 * sin(k + sin(side) * 1.7) * cos(k * 0.37 + side * 0.6 + 1.3), 0.0, 1.0);
-}
 void main() {
     vec3 p = aPos; p.y *= iB.z;
     float ph = iA.x * 0.37 + iA.z * 0.21;
-    float gw = windGust(iA.xz, uTime - 0.6) * uWindV.z;   // the gust reaches the crowns a little after the grass
-    float w = uWind * (0.75 + 0.6 * gw);
-    // the whole tree leans with the gusts (more at the top), the branch tips flutter
-    vec2 sway = vec2(sin(uTime * 0.9 + ph) + 0.35 * sin(uTime * 2.3 + ph * 2.0), cos(uTime * 0.75 + ph * 1.7) * 0.6) * (iB.y * p.y * p.y) * w;
-    float fl = aM.z * (0.5 + w);
-    vec3 flut = vec3(sin(uTime * 3.7 + dot(aPos, vec3(1.3, 0.7, 1.1)) + ph), sin(uTime * 4.3 + dot(aPos, vec3(0.6, 1.7, 0.9))) * 0.6,
-                     cos(uTime * 3.1 + dot(aPos, vec3(1.1, 0.5, 1.6)) + ph)) * 0.05 * fl;
-    p.xz += sway; p += flut;
-    p.xz += uWindV.xy * gw * iB.y * p.y * p.y * 0.5;            // lean away from the gust
+    // 0.12.0: no wind in the foliage: trees, branches and needle / leaf cards stand still
     float c = cos(iB.x), s = sin(iB.x);
     p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
     vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y, -s * aNrm.x + c * aNrm.z);
@@ -435,7 +409,7 @@ void main() {
         if (t.a < 0.42) discard;
         vec3 N = normalize(vN);
         vec3 alb = pow(t.rgb, vec3(2.2)) * vTint;
-        alb = mix(alb, vec3(0.78, 0.81, 0.87), clamp(uSnow * smoothstep(uSnowY - 40.0, uSnowY + 40.0, vWPos.y) * (0.5 + 0.8 * N.y) * (0.4 + 0.6 * ao), 0.0, 0.85));   // snow on the boughs
+        alb = mix(alb, vec3(0.78, 0.81, 0.87), clamp(uSnow * smoothstep(uSnowY - 6.4, uSnowY + 6.4, vWPos.y) * (0.5 + 0.8 * N.y) * (0.4 + 0.6 * ao), 0.0, 0.85));   // snow on the boughs
         float nl = dot(N, L);
         float diff = max(nl * 0.6 + 0.4, 0.0) * mix(0.35, 1.0, ao);             // wrapped: soft light through the crown
         float trans = pow(max(dot(-V, L), 0.0), 4.0) * (0.55 + 0.45 * (1.0 - ao)) * 0.6;   // sun shining through the needles / leaves
@@ -557,9 +531,9 @@ void main() {
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
     // alpine zone: above the tree line the slopes turn to bare scree and rock, snow caps the jagged peaks
-    float tAlp = smoothstep(206.0, 257.0, vWPos.y + n1 * 35.0);
-    float tSnow = smoothstep(300.0, 358.0, vWPos.y + n1 * 45.0 + (n2 - 0.5) * 22.0) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
-    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(327.0, 405.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
+    float tAlp = smoothstep(33.0, 41.0, vWPos.y + n1 * 5.6);   // 0.12.0: small-world altitudes (x0.16)
+    float tSnow = smoothstep(48.0, 57.0, vWPos.y + n1 * 7.2 + (n2 - 0.5) * 3.5) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
+    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(52.0, 65.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
     vec3 alb = mix(grass, dirt, max(tDirt, tAlp * 0.6));
     alb = mix(alb, rock, max(tRock, tAlp * smoothstep(0.08, 0.2, slope + (n2 - 0.5) * 0.1)));
     alb = mix(alb, snow, tSnow);
@@ -1300,11 +1274,11 @@ uniform highp sampler2D uDepth; uniform float uDof; uniform float uFocus; unifor
 // LensFilter, WhiteBalance) and CorgiFX (CC0: CanvasFog noise break-up)
 uniform float uSharpen; uniform float uSplit; uniform float uBleach; uniform vec4 uLens; uniform vec2 uWB; uniform float uGrain;
 uniform sampler2D uFogNoise; uniform float uCanvasFog; uniform vec3 uCanvasCol;
-// 0.11.0: contact shadows, screen-space GI, volumetric fog with shadow-map light shafts, heat haze, colour LUT
+// 0.11.0: contact shadows, screen-space GI, volumetric fog with shadow-map light shafts, heat haze
 uniform mat4 uVPc; uniform vec3 uSunL; uniform float uContact; uniform int uRtgi; uniform float uRtgiAmt;
 uniform highp sampler2DShadow uPWShadow; uniform mat4 uPWVP; uniform highp sampler2DShadow uPFShadow; uniform mat4 uPFVP;
 uniform vec4 uVolFog; uniform vec3 uVolCol; uniform float uMistYp; uniform vec2 uPShOn;   // on, density, steps, max distance; colour; ground-fog base height
-uniform float uHeat; uniform sampler2D uLut; uniform float uLutAmt; uniform float uAspect;
+uniform float uHeat; uniform float uAspect;
 in vec2 vUV; out vec4 oCol;
 float linZ(vec2 uv) { float z = texture(uDepth, uv).r * 2.0 - 1.0; return 2.0 * uNF.x * uNF.y / (uNF.y + uNF.x - z * (uNF.y - uNF.x)); }
 // depth of field: blur radius (pixels) from the distance; sharp around the focus, soft far away and very close
@@ -1482,13 +1456,6 @@ vec4 volFog(vec2 uv, float z, bool sky) {
     }
     return vec4(uVolCol * acc * ph * 6.0, trans);
 }
-vec3 applyLut(vec3 c) {
-    c = clamp(c, 0.0, 1.0);
-    float b = c.b * 15.0, s0 = floor(b), s1 = min(s0 + 1.0, 15.0), f = b - s0;
-    vec2 a0 = vec2((s0 * 16.0 + 0.5 + c.r * 15.0) / 256.0, (0.5 + c.g * 15.0) / 16.0);
-    vec2 a1 = vec2((s1 * 16.0 + 0.5 + c.r * 15.0) / 256.0, a0.y);
-    return mix(texture(uLut, a0).rgb, texture(uLut, a1).rgb, f);
-}
 // camera lens flare from a texture atlas (ui/flare.png: sun glow, round ghost, large faint disc, veil), placed like
 // a real lens: glow and veil on the sun, round ghosts and faint discs along the sun -> screen centre axis. Visibility = how much of the sun is open bright sky (hills, character, clouds hide it).
 uniform sampler2D uFlareTex;
@@ -1659,7 +1626,6 @@ void main() {
         mat3 fromL = mat3(2.85847, -2.10182e-1, -4.18120e-2, -1.62879, 1.15820, -1.18169e-1, -2.48910e-2, 3.24281e-4, 1.06867);
         c = max(fromL * ((toL * c) * bal), 0.0);
     }
-    if (uLutAmt > 0.0) c = mix(c, applyLut(c), uLutAmt);   // colour lookup table (grading preset)
     c = c * (0.6 + uBright * 0.8);
     c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
     c = mix(vec3(lum(c)), c, uSat * 2.0);
@@ -1775,14 +1741,6 @@ uniform mat4 uVP; uniform mat4 uLightVP; uniform vec3 uCamPos; uniform vec3 uPla
 uniform float uTime; uniform float uFar; uniform float uWidthMul;
 out vec3 vWPos; out vec3 vN; out vec4 vLPos; out float vT; out float vVar; out float vRnd;
 uniform float uSnowFlat;   // fresh snow presses the grass down
-// wind field (0.11.0): one wind (direction + strength from the weather) shared by grass, plants and trees; gusts roll
-// across the land as travelling waves, so you see them sweep over a meadow and then reach the trees
-uniform vec4 uWindV;   // dir x, dir z, strength 0..~2, -
-float windGust(vec2 xz, float t) {
-    vec2 d = uWindV.xy; float k = dot(xz, d) * 0.045 - t * (0.9 + 0.5 * uWindV.z);
-    float side = dot(xz, vec2(-d.y, d.x)) * 0.021;
-    return clamp(0.5 + 0.5 * sin(k + sin(side) * 1.7) * cos(k * 0.37 + side * 0.6 + 1.3), 0.0, 1.0);
-}
 const float kH[7] = float[7](0.12, 0.20, 0.30, 0.42, 0.58, 0.78, 1.05);
 void main() {
     if (aInst.w < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vWPos = vec3(0.0); vN = vec3(0.0, 1.0, 0.0); vLPos = vec4(0.0); vT = 0.0; vVar = 0.0; vRnd = 0.0; return; }
@@ -1802,11 +1760,9 @@ void main() {
     // bend: outward lean + wind gusts + pushed aside by the player
     float t2 = t * t;
     vec2 bend = out2 * aShape.y * 0.35;
-    float gust = windGust(aInst.xz, uTime);
-    float ws = uWindV.z;
-    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + aShape.x) * (0.25 + 0.45 * gust) * (0.5 + 0.5 * ws);
-    vec2 wd = uWindV.xy;
-    bend += (wd * wv * 0.35 + wd * gust * gust * ws * 0.55) * (0.6 + 0.08 * float(vi));   // flutter + the gust wave pressing it over
+    // 0.12.0: the wind gust waves are gone; the blades only flutter a little in a light breeze
+    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + aShape.x) * 0.25;
+    bend += vec2(0.8, 0.6) * wv * 0.2 * (0.6 + 0.08 * float(vi));
     h *= 1.0 - 0.55 * uSnowFlat;
     vec2 pd = root.xz - uPlayer.xz;
     float pl = length(pd);
@@ -1838,7 +1794,7 @@ void main() {
     vec3 alb = mix(base, tip, smoothstep(0.0, 0.9, vT));
     alb = mix(alb, dry, smoothstep(0.45, 1.0, vT) * smoothstep(0.45, 1.0, vVar) * (0.55 + 0.45 * vRnd));
     float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
-    alb = mix(alb, vec3(0.78, 0.81, 0.86), clamp(uSnow * smoothstep(uSnowY - 40.0, uSnowY + 40.0, vWPos.y) * 1.3 - (1.0 - vT) * 0.5, 0.0, 1.0) * 0.85);
+    alb = mix(alb, vec3(0.78, 0.81, 0.86), clamp(uSnow * smoothstep(uSnowY - 6.4, uSnowY + 6.4, vWPos.y) * 1.3 - (1.0 - vT) * 0.5, 0.0, 1.0) * 0.85);
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
     float nl = dot(N, L);
     float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);

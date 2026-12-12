@@ -41,10 +41,10 @@ static V3 PixelColor(int lv, float x, float z, float h, float gx, float gz, int 
     V3 col;
     if (h < terrain::kSeaLevel) {
         const float depth = -h;
-        col = mixc(V3(0.20f, 0.42f, 0.50f), V3(0.05f, 0.16f, 0.30f), smooth01(depth / 25.f));
+        col = mixc(V3(0.20f, 0.42f, 0.50f), V3(0.05f, 0.16f, 0.30f), smooth01(depth / 10.f));
         col = mixc(col, V3(0.62f, 0.56f, 0.42f) * 0.8f, smooth01((1.2f - depth) / 1.2f) * 0.5f);   // shallows over the sand
         // coral reef (same rule as the coral layer): coloured patches seen through the water
-        if (depth > 1.8f && depth < 16.f) {
+        if (depth > 1.2f && depth < 6.4f) {
             const float reef = terrain::fbm(x * 0.012f - 13.f, z * 0.012f + 4.f, 3);
             const float dens = smooth01((reef + 0.12f) / 0.3f) * 0.38f;
             if (dens > 0.f && scatter::RiverDist(x, z) > 30.f) {
@@ -66,8 +66,8 @@ static V3 PixelColor(int lv, float x, float z, float h, float gx, float gz, int 
     const V3 snow = V3(0.74f, 0.77f, 0.83f);
     const float tDirt = SStep(0.12f, 0.22f, slope + (n2 - 0.5f) * 0.12f);
     const float tRock = SStep(0.26f, 0.40f, slope + (n1 - 0.5f) * 0.15f);
-    const float tAlp = SStep(206.f, 257.f, h + n1 * 35.f);
-    float tSnow = SStep(300.f, 358.f, h + n1 * 45.f + (n2 - 0.5f) * 22.f) * (1.f - SStep(0.30f, 0.48f, slope + (n2 - 0.5f) * 0.16f));
+    const float tAlp = SStep(33.f, 41.f, h + n1 * 5.6f);   // 0.12.0: small-world altitudes
+    float tSnow = SStep(48.f, 57.f, h + n1 * 7.2f + (n2 - 0.5f) * 3.5f) * (1.f - SStep(0.30f, 0.48f, slope + (n2 - 0.5f) * 0.16f));
     V3 alb = mixc(grass, dirt, std::max(tDirt, tAlp * 0.6f));
     alb = mixc(alb, rock, std::max(tRock, tAlp * SStep(0.08f, 0.2f, slope)));
     alb = mixc(alb, snow, tSnow);
@@ -76,7 +76,7 @@ static V3 PixelColor(int lv, float x, float z, float h, float gx, float gz, int 
 
     const float rd = scatter::RiverDist(x, z);
     // flower meadows (the flower layer's rule): flat fields, no forest, away from the water
-    if (h > 3.2f && h < 250.f && grad < 0.075f && rd > 6.f) {
+    if (h > 2.6f && h < 40.f && grad < 0.075f && rd > 6.f) {
         const float patch = terrain::fbm(x * 0.022f + 5.f, z * 0.022f - 7.f, 3);
         const float dens = smooth01((patch + 0.1f) / 0.35f) * 0.7f + 0.05f;
         if (dens > 0.2f) {
@@ -88,7 +88,7 @@ static V3 PixelColor(int lv, float x, float z, float h, float gx, float gz, int 
         }
     }
     // forest: tree crowns (a crown every ~5 m where the forest is dense; shade under the canopy)
-    if (h > 5.f && h < 300.f) {
+    if (h > 2.5f && h < 48.f) {
         const float f = scatter::ForestAt(x, z, h, grad);
         if (f > 0.02f) {
             const V3 crown = mixc(V3(0.020f, 0.042f, 0.018f), V3(0.035f, 0.060f, 0.025f), n2);
@@ -113,7 +113,7 @@ static V3 PixelColor(int lv, float x, float z, float h, float gx, float gz, int 
     {
         float p = 0.f;
         if (rd < -3.f) p = 0.16f; else if (rd < 9.f) p = 0.2f;
-        else if (h > 235.f) p = 0.03f; else if (grad > 0.35f && h > 20.f) p = 0.012f; else if (h > 0.2f && h < 2.4f) p = 0.004f;
+        else if (h > 37.6f) p = 0.03f; else if (grad > 0.35f && h > 3.2f) p = 0.012f; else if (h > 0.2f && h < 2.4f) p = 0.004f;
         if (p > 0.f) {
             const V3 rc = V3(0.30f, 0.29f, 0.28f) * (rd < 9.f ? 0.85f : 1.1f);
             if (lv == 0) { if (Hash(ix, iz, 21) < p * (mpp * mpp) / (3.6f * 3.6f) * 9.f) alb = rc * (0.9f + 0.3f * Hash(ix, iz, 22)); }

@@ -49,7 +49,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.11.0";
+static const char* kVersion = "v0.12.0";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -94,9 +94,9 @@ struct Settings {
     int vignette = 1;      // 0 off, 1 subtle (natural lens fall-off), 2 medium
     int upscale = 1;       // render scale below 100%: 0 bilinear, 1 FSR 1.0 style (edge-adaptive upscale + sharpening)
     int frameGen = 0;      // 0 off, 1 2x: every other frame re-projected from the last one with depth (lag helper)
+    int texQ = 3;          // 0.12.0 texture quality (all world + character textures): 0 64 px (PERFORMANCE), 1 128 (LOW), 2 256 (MEDIUM), 3 512 (HIGH), 4 1024 (ULTRA)
     int ssr = 1;           // screen-space reflections on water / puddles / wet ground: 0 off, 1 low, 2 high
     int tonemap = 0;       // 0 ACES, 1 filmic (Hable), 2 Reinhard
-    int lut = 0;           // colour lookup table preset: 0 none, 1 warm, 2 cool, 3 teal & orange, 4 vintage film, 5 noir
     int farShadows = 1;    // terrain shadows to the horizon (hills shadow the valleys at sunrise / sunset)
     int contactSh = 1;     // screen-space contact shadows (small, sharp shadows where things touch the ground)
     int rtgi = 0;          // screen-space ray-traced global illumination (bounce light + AO): 0 off, 1 low, 2 high
@@ -104,7 +104,6 @@ struct Settings {
     int dither = 1;        // dithered see-through when the camera gets very close to the character / plants
     int volFog = 1;        // volumetric fog with light shafts from the shadow maps: 0 off, 1 low, 2 high
     int scatterAtm = 1;    // atmospheric scattering (blue Rayleigh haze, warm Mie glow toward the sun)
-    int windFx = 1;        // wind gust waves through the grass, plants and trees
 };
 
 
@@ -164,13 +163,12 @@ struct App {
     GLuint shadowFbo = 0, shadowTex = 0; int shadowSize = 0;
     // world shadow map (trees, rocks, flowers, corals, character over ~80 m), see RenderScene
     GLuint wshFbo = 0, wshTex = 0; int wshSize = 0; bool wshOk = false; M4 wshVP; GLuint progScatterSh = 0, progTreeSh = 0, progGrassSh = 0;
-    // 0.11.0: far terrain shadow map (horizon shadows), screen-space reflection history, FSR upscale, colour LUT
+    // 0.11.0: far terrain shadow map (horizon shadows), screen-space reflection history, FSR upscale
     GLuint fshFbo = 0, fshTex = 0, progTerrainSh = 0; int fshSize = 0; bool fshOk = false; M4 fshVP; V3 fshSun, fshCtr; int fshAge = 999;
     GLuint sceneDepthB = 0, ssrFbo = 0, ssrTex = 0; int ssrW = 0, ssrH = 0; bool ssrOk = false; M4 ssrVP; float ssrNear = 0.08f, ssrFar = 1000.f;
     GLuint postFbo = 0, postTex = 0, progFsr = 0; int postW = 0, postH = 0;
     GLuint riverTex = 0; float riverXf[4] = { 0, 0, 0, 0 };   // 0.11.0 river mask (rivers vs. open sea)
     GLuint progFrameGen = 0; M4 fgVP; bool fgOk = false; int fgPhase = 0;   // 0.11.0 frame generation
-    GLuint lutTex = 0; int lutBuilt = -1;
     // adaptive performance: render scale multiplier (0.5..1) and effect level (0 full .. 3 lightest), driven by frame time
     bool freshSettings = false; int gpuTier = 1;
     std::atomic<int> thermal{ 0 };   // 0 cool .. 3 severe (thermal monitor thread)
@@ -341,7 +339,7 @@ static float WxTemp(const WxSample& s, double hours)
     const float cold = smooth01((WxSmoothNoise(hours, 44.0, 36u) - 0.58f) / 0.24f) * (hours < 24.0 * 3 ? 0.f : 1.f);
     return 15.f + 9.f * s.heat * (1.f - cold) + 5.f * std::cos((th - 15.f) / 24.f * 2.f * PI) - 4.f * s.rain - 2.5f * s.fog - 2.f * s.cover - 17.f * cold;
 }
-static const float kLapse = 0.012f;   // C per metre (game hills are compressed, so a stronger lapse rate)
+static const float kLapse = 0.012f / terrain::kLandV;   // C per metre (0.12.0: the small world's hills are ~6x lower, so the lapse is ~6x stronger)
 static float g_snowOverride = -1.f;   // test harness: fixed snow cover (and snowfall)
 // 0 .. 1: how overcast the sky is (grey light, no sharp shadows)
 static float Overcast() { return smooth01((g.wx.cov - 0.62f) / 0.33f); }
@@ -446,6 +444,23 @@ static std::vector<uint8_t> LoadAsset(const std::string& path)
     AAsset_close(a);
     return d;
 }
+// 0.12.0: texture quality tiers. Tools/textures/make_tiers.py writes every world / character texture into
+// assets/tex1024, tex512, tex256, tex128 and tex64 (longest side, per array layer) and lists them in tiers.txt;
+// a listed texture is always loaded from the folder of the TEXTURE QUALITY setting.
+static int TexTierPx(int q) { static const int k[5] = { 64, 128, 256, 512, 1024 }; return k[std::clamp(q, 0, 4)]; }
+static std::string TierPath(const std::string& path)
+{
+    static std::vector<std::string> list; static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        const std::vector<uint8_t> d = LoadAsset("tiers.txt");
+        std::string cur;
+        for (uint8_t c : d) { if (c == '\n' || c == '\r') { if (!cur.empty()) list.push_back(cur); cur.clear(); } else cur += (char)c; }
+        if (!cur.empty()) list.push_back(cur);
+    }
+    for (const std::string& p : list) if (p == path) return "tex" + std::to_string(TexTierPx(g.set.texQ)) + "/" + path;
+    return path;
+}
 #include "gameaudio.inl"
 #include "birds.inl"
 static float ViewDistance();
@@ -456,7 +471,7 @@ static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
     X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
     X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i) X(volMaster, f) X(volAmb, f) X(volSfx, f) X(volVoice, f) X(preset, i) X(dof, i) X(dusk, i) X(look, i) X(sharpen, i) X(grain, i) \
-    X(vignette, i) X(upscale, i) X(ssr, i) X(tonemap, i) X(lut, i) X(farShadows, i) X(contactSh, i) X(rtgi, i) X(heatHaze, i) X(dither, i) X(volFog, i) X(scatterAtm, i) X(windFx, i) X(frameGen, i)
+    X(vignette, i) X(upscale, i) X(ssr, i) X(tonemap, i) X(farShadows, i) X(contactSh, i) X(rtgi, i) X(heatHaze, i) X(dither, i) X(volFog, i) X(scatterAtm, i) X(frameGen, i) X(texQ, i)
 static void ApplyPresetExtras(Settings& s, int p);
 static void ApplyPreset(Settings& s, int p);
 static void SaveSettings();
@@ -529,7 +544,7 @@ static void SaveSettings()
 {
     FILE* f = std::fopen(DataPath("settings.txt").c_str(), "w"); if (!f) return;
     const Settings& s = g.set;
-    std::fprintf(f, "zumiez_settings 5\n");
+    std::fprintf(f, "zumiez_settings 6\n");
 #define ZW_i(n) std::fprintf(f, #n " %d\n", s.n);
 #define ZW_f(n) std::fprintf(f, #n " %f\n", s.n);
 #define ZW(n, t) ZW_##t(n)
@@ -555,8 +570,10 @@ static void LoadSettings()
     if (ver < 3 && s.clouds == 1) s.clouds = 2;   // 0.3.0 had an on/off toggle; "on" becomes HIGH volumetric
     s.clouds = std::clamp(s.clouds, 0, 3); s.preset = std::clamp(s.preset, 0, 5); s.dof = std::clamp(s.dof, 0, 2); s.dusk = std::clamp(s.dusk, 0, 1); s.look = std::clamp(s.look, 0, 3); s.sharpen = std::clamp(s.sharpen, 0, 1); s.grain = std::clamp(s.grain, 0, 1);
     s.vignette = std::clamp(s.vignette, 0, 2); s.upscale = std::clamp(s.upscale, 0, 1); s.ssr = std::clamp(s.ssr, 0, 2); s.tonemap = std::clamp(s.tonemap, 0, 2);
-    s.lut = std::clamp(s.lut, 0, 5); s.farShadows = std::clamp(s.farShadows, 0, 1); s.contactSh = std::clamp(s.contactSh, 0, 1); s.rtgi = std::clamp(s.rtgi, 0, 2);
-    s.heatHaze = std::clamp(s.heatHaze, 0, 1); s.dither = std::clamp(s.dither, 0, 1); s.volFog = std::clamp(s.volFog, 0, 2); s.scatterAtm = std::clamp(s.scatterAtm, 0, 1); s.windFx = std::clamp(s.windFx, 0, 1); s.frameGen = std::clamp(s.frameGen, 0, 1);
+    s.farShadows = std::clamp(s.farShadows, 0, 1); s.contactSh = std::clamp(s.contactSh, 0, 1); s.rtgi = std::clamp(s.rtgi, 0, 2);
+    s.heatHaze = std::clamp(s.heatHaze, 0, 1); s.dither = std::clamp(s.dither, 0, 1); s.volFog = std::clamp(s.volFog, 0, 2); s.scatterAtm = std::clamp(s.scatterAtm, 0, 1); s.frameGen = std::clamp(s.frameGen, 0, 1);
+    s.texQ = std::clamp(s.texQ, 0, 4);
+    if (ver < 6) s.texQ = s.preset <= 4 ? s.preset : 3;   // 0.12.0: texture tiers follow the preset
     if (ver < 5) {   // 0.11.0 settings: start from the preset's values for the new effects
         ApplyPresetExtras(s, s.preset <= 4 ? s.preset : 3);
     }
@@ -584,7 +601,7 @@ static void SaveGame()
     SaveWeather(f);
     std::fprintf(f, " %d", (int)std::min<size_t>(g.drops.size(), 64));
     for (size_t i = 0; i < g.drops.size() && i < 64; ++i) { const WorldItem& d = g.drops[i]; std::fprintf(f, " %d %d %f %f %f", d.id, d.n, d.p.x, d.p.z, d.yaw); }
-    std::fprintf(f, " M5\n");   // 0.5.0: the Chukotka map (older positions belong to the old procedural world)
+    std::fprintf(f, " M6\n");   // 0.5.0: the Chukotka map; 0.12.0 M6: the small (1/13 scale) world
     std::fclose(f);
     g.hasSave = true;
 }
@@ -602,7 +619,7 @@ static bool LoadGame()
         if (std::fscanf(f, "%d %d", &sl.id, &sl.n) != 2) hasItems = false;
         if (sl.id <= 0 || sl.id >= IT_COUNT || sl.n <= 0) sl = Slot();
     }
-    char tok[8] = { 0 }; int held = -1; bool v4 = false, newMap = false; std::vector<WorldItem> drops;
+    char tok[8] = { 0 }; int held = -1; bool v4 = false, newMap = false, bigMap = false; std::vector<WorldItem> drops;
     if (hasItems && std::fscanf(f, "%7s %d", tok, &held) == 2 && !std::strcmp(tok, "Z4")) {
         v4 = LoadWeather(f);
         int nd = 0;
@@ -612,7 +629,8 @@ static bool LoadGame()
                 if (d.id > IT_NONE && d.id < IT_COUNT && d.n > 0) { d.p.y = terrain::groundAt(d.p.x, d.p.z); drops.push_back(d); }
             }
         char mk[8] = { 0 };
-        newMap = std::fscanf(f, "%7s", mk) == 1 && !std::strcmp(mk, "M5");
+        newMap = std::fscanf(f, "%7s", mk) == 1 && (!std::strcmp(mk, "M5") || !std::strcmp(mk, "M6"));
+        bigMap = newMap && !std::strcmp(mk, "M5");
     }
     std::fclose(f);
     if (nread < 6 || c < 0 || c >= kRosterN) return false;
@@ -638,6 +656,12 @@ static bool LoadGame()
     g.drops = drops;
     g.held = (held >= 0 && held < kHotbar && g.hotbar[held].id) ? held : -1;
     if (!newMap) { x = z = 0; g.drops.clear(); }   // save from the old world: start at the new map's spawn
+    if (bigMap) {   // 0.12.0: a save from the big map: the same spot on the small world
+        x *= terrain::kMapK; z *= terrain::kMapK;
+        for (WorldItem& d : drops) { d.p.x *= terrain::kMapK; d.p.z *= terrain::kMapK; }
+        g.drops = drops;
+        g.wpOn = false; std::remove(DataPath("waypoint.txt").c_str());
+    }
     g.charIndex = c; g.pos = V3(x, 0, z); g.yaw = y; g.camYaw = cy; g.camPitch = cp;
     g.tod = nread >= 7 ? std::fmod(std::fabs(tod), 24.f) : 8.f;
     g.fpp = nread >= 8 ? fp != 0 : g.set.fppDefault == 1;
@@ -646,16 +670,16 @@ static bool LoadGame()
 }
 
 // ============================================================================ textures + characters
-static GLuint LoadTextureAsset(const std::string& path, int* outW = nullptr, int* outH = nullptr)
+static GLuint LoadTextureAsset(const std::string& path, int* outW = nullptr, int* outH = nullptr, GLuint into = 0)
 {
-    std::vector<uint8_t> d = LoadAsset(path);
+    std::vector<uint8_t> d = LoadAsset(TierPath(path));
     if (d.empty()) return 0;
     int w, h, n;
     uint8_t* px = stbi_load_from_memory(d.data(), (int)d.size(), &w, &h, &n, 4);
     if (!px) return 0;
     if (outW) *outW = w;
     if (outH) *outH = h;
-    GLuint t; glGenTextures(1, &t);
+    GLuint t = into; if (!t) glGenTextures(1, &t);   // into: re-upload at a new texture quality, same texture name
     glBindTexture(GL_TEXTURE_2D, t);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
     stbi_image_free(px);
@@ -952,7 +976,7 @@ static void EnsureCloudTarget()
 
 static void EnsureSceneTargets()
 {
-    const float sc = (g.set.resScale == 0 ? 0.5f : g.set.resScale == 1 ? 0.75f : 1.f) * (g.set.dynPerf ? g.perf.scale : 1.f);
+    const float sc = (g.set.resScale == 0 ? 0.5f : g.set.resScale == 1 ? 0.75f : 1.f) * (g.set.dynPerf && g.set.preset != 0 ? g.perf.scale : 1.f);   // 0.12.0: PERFORMANCE keeps the full resolution
     const int w = std::max(16, (int)(g.W * sc)), h = std::max(16, (int)(g.H * sc));
     int samples = g.set.aa == 2 ? 2 : g.set.aa == 3 ? 4 : 0;
     GLint maxS = 0; glGetIntegerv(GL_MAX_SAMPLES, &maxS); samples = std::min(samples, (int)maxS);
@@ -1501,8 +1525,7 @@ static bool FxCut(int lvl) { return g.set.dynPerf && g.perf.level >= lvl; }   //
 static float MistDensity() { return g.env.mist; }
 static void SetWindUniforms(GLuint p)
 {
-    const float st = g.set.windFx && !PerfMode() ? clampf(g.wx.wind, 0.f, 2.5f) : 0.f;
-    glUniform4f(glGetUniformLocation(p, "uWindV"), std::cos(g.wx.windDir), std::sin(g.wx.windDir), st, 0.f);
+    // 0.12.0: no wind in the foliage (the gust waves through grass, plants and trees were removed)
     glUniform1f(glGetUniformLocation(p, "uSnowFlat"), smooth01((g.wx.snow - 0.3f) / 0.5f));
 }
 static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool studio)
@@ -1581,44 +1604,7 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
     glActiveTexture(GL_TEXTURE0);
 }
 
-// colour lookup tables (0.11.0): 16x16x16, laid out as a 256 x 16 strip (blue = slice), built from simple grades
-static void BuildLut(int preset)
-{
-    if (g.lutBuilt == preset && g.lutTex) return;
-    std::vector<uint8_t> px(256 * 16 * 4);
-    for (int bz = 0; bz < 16; ++bz) for (int gy = 0; gy < 16; ++gy) for (int rx = 0; rx < 16; ++rx) {
-        float r = rx / 15.f, gg = gy / 15.f, b = bz / 15.f;
-        const float l = 0.299f * r + 0.587f * gg + 0.114f * b;
-        auto scurve = [](float x, float k) { const float y = x * x * (3.f - 2.f * x); return x + (y - x) * k; };
-        switch (preset) {
-        case 1: r = r * 1.06f + 0.012f; gg = gg * 1.01f + 0.004f; b = b * 0.88f; r = scurve(r, 0.25f); gg = scurve(gg, 0.25f); b = scurve(b, 0.25f); break;   // warm
-        case 2: r = r * 0.92f; gg = gg * 0.99f + 0.005f; b = b * 1.07f + 0.015f; break;                                                                      // cool
-        case 3: {   // teal & orange: teal shadows, orange skin / highlights
-            const float sh = 1.f - smooth01(l / 0.55f), hi = smooth01((l - 0.35f) / 0.6f);
-            r = r * (1.f - 0.14f * sh) * (1.f + 0.10f * hi); gg = gg * (1.f + 0.02f * sh) * (1.f + 0.01f * hi); b = b * (1.f + 0.12f * sh) * (1.f - 0.14f * hi);
-            r = scurve(r, 0.3f); gg = scurve(gg, 0.3f); b = scurve(b, 0.3f); break;
-        }
-        case 4: {   // vintage film: faded blacks, warm mids, softer saturation
-            const float m = l; r = r + (m - r) * 0.22f; gg = gg + (m - gg) * 0.22f; b = b + (m - b) * 0.22f;
-            r = r * 0.86f + 0.075f; gg = gg * 0.84f + 0.065f; b = b * 0.78f + 0.07f; break;
-        }
-        case 5: { const float m = scurve(clampf(l * 1.05f, 0.f, 1.f), 0.6f); r = gg = b = m; break; }                                                       // noir
-        default: break;
-        }
-        uint8_t* o = &px[((size_t)gy * 256 + bz * 16 + rx) * 4];
-        o[0] = (uint8_t)(clampf(r, 0.f, 1.f) * 255.f + 0.5f); o[1] = (uint8_t)(clampf(gg, 0.f, 1.f) * 255.f + 0.5f);
-        o[2] = (uint8_t)(clampf(b, 0.f, 1.f) * 255.f + 0.5f); o[3] = 255;
-    }
-    if (!g.lutTex) glGenTextures(1, &g.lutTex);
-    glBindTexture(GL_TEXTURE_2D, g.lutTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    g.lutBuilt = preset;
-}
-// post uniforms of the 0.11.0 effects (contact shadows, RTGI, volumetric fog, heat haze, LUT)
+// post uniforms of the 0.11.0 effects (contact shadows, RTGI, volumetric fog, heat haze)
 static void PostExtras(const View& v, bool studio)
 {
     const GLuint p = g.progPost;
@@ -1652,13 +1638,6 @@ static void PostExtras(const View& v, bool studio)
     {   // heat haze in summer heat by day
         const float h = fx && g.set.heatHaze ? smooth01((g.wx.heat - 0.35f) / 0.5f) * smooth01(g.env.sun.y / 0.35f) * (1.f - g.wx.rain) : 0.f;
         glUniform1f(glGetUniformLocation(p, "uHeat"), h);
-    }
-    {
-        const bool on = v.world && !studio && !PerfMode() && g.set.lut > 0;
-        if (on) BuildLut(g.set.lut);
-        glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, on ? g.lutTex : 0);
-        glUniform1i(glGetUniformLocation(p, "uLut"), 4);
-        glUniform1f(glGetUniformLocation(p, "uLutAmt"), on ? 1.f : 0.f);
     }
     glActiveTexture(GL_TEXTURE0);
 }
@@ -1827,12 +1806,13 @@ static void EnsureRiverTex()
     if (g.riverTex) return;
     const terrain::MapData& d = terrain::map();
     if (d.w == 0) { g.riverTex = 1; return; }
-    const float cell = 24.f, margin = 4000.f;
-    const float x0 = d.x0 - margin, z0 = d.z0 - margin;
-    const int W = (int)(((d.w - 1) * d.cell + 2 * margin) / cell), H = (int)(((d.h - 1) * d.cell + 2 * margin) / cell);
+    // 0.12.0: the small world: river segments (incl. the run-on channels to the coast) come from terrain, in world metres
+    const float cell = 2.f, margin = 120.f;
+    const float x0 = d.x0 * terrain::kMapK - margin, z0 = d.z0 * terrain::kMapK - margin;
+    const int W = (int)(((d.w - 1) * d.cell * terrain::kMapK + 2 * margin) / cell), H = (int)(((d.h - 1) * d.cell * terrain::kMapK + 2 * margin) / cell);
     std::vector<float> m((size_t)W * H, 0.f);
     auto stamp = [&](float ax, float az, float bx, float bz, float hw) {
-        const float r = hw + 50.f;
+        const float r = hw + 8.f;
         const int i0 = std::max(0, (int)((std::min(ax, bx) - r - x0) / cell)), i1 = std::min(W - 1, (int)((std::max(ax, bx) + r - x0) / cell) + 1);
         const int j0 = std::max(0, (int)((std::min(az, bz) - r - z0) / cell)), j1 = std::min(H - 1, (int)((std::max(az, bz) + r - z0) / cell) + 1);
         const float dx = bx - ax, dz = bz - az, l2 = std::max(dx * dx + dz * dz, 1e-4f);
@@ -1840,21 +1820,11 @@ static void EnsureRiverTex()
             const float px = x0 + i * cell, pz = z0 + j * cell;
             const float t = clampf(((px - ax) * dx + (pz - az) * dz) / l2, 0.f, 1.f);
             const float ex = px - (ax + dx * t), ez = pz - (az + dz * t);
-            const float v = 1.f - smooth01((std::sqrt(ex * ex + ez * ez) - hw - 12.f) / 36.f);   // banks included
+            const float v = 1.f - smooth01((std::sqrt(ex * ex + ez * ez) - hw - 2.f) / 5.f);   // banks included
             float& o = m[(size_t)j * W + i]; o = std::max(o, v);
         }
     };
-    for (const auto& r : scatter::rsegs) stamp(r.ax, r.az, r.bx, r.bz, r.hw);
-    for (const auto& mo : d.mouths) {   // same centre line as the channel carved in terrain::heightAt
-        float px = mo.x, pz = mo.z;
-        for (float t = 0.f; t <= 7000.f; t += 16.f) {
-            const float c = -420.f * terrain::fbm(t * 0.0009f + mo.x * 0.001f, 3.f, 3) * smooth01(t / 800.f);
-            const float cx = mo.x + mo.dx * t + mo.dz * c, cz = mo.z + mo.dz * t - mo.dx * c;
-            if (terrain::mainlandCoast(cx, cz) < -60.f) break;   // reached the open sea
-            if (t > 0.f) stamp(px, pz, cx, cz, mo.hw * (0.8f + t * 0.00012f));
-            px = cx; pz = cz;
-        }
-    }
+    for (const auto& r : terrain::map().rsegs) stamp(r.ax, r.az, r.bx, r.bz, r.hw);
     std::vector<uint8_t> px8(m.size());
     for (size_t k = 0; k < m.size(); ++k) px8[k] = (uint8_t)(clampf(m[k], 0.f, 1.f) * 255.f + 0.5f);
     glGenTextures(1, &g.riverTex);
@@ -3195,6 +3165,7 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "GRAPHICS PRESET", R_DROP, &s.preset, nullptr, { "PERFORMANCE (NO EFFECTS)", "LOW", "MEDIUM", "HIGH", "ULTRA", "CUSTOM" } });
         r.push_back({ "RESOLUTION SCALE", R_CHOICE, &s.resScale, nullptr, { "50%", "75%", "100%" } });
         r.push_back({ "LEVEL OF DETAIL", R_CHOICE, &s.lod, nullptr, { "LOW", "HIGH", "ULTRA" } });
+        r.push_back({ "TEXTURE QUALITY", R_CHOICE, &s.texQ, nullptr, { "64", "128", "256", "512", "1024" } });
         r.push_back({ "SHADOWS", R_CHOICE, &s.shadows, nullptr, { "OFF", "LOW", "HIGH", "ULTRA" } });
         r.push_back({ "ANTI-ALIASING", R_DROP, &s.aa, nullptr, { "OFF", "FXAA", "MSAA 2X", "MSAA 4X", "SMAA" } });
         r.push_back({ "UPSCALER (BELOW 100%)", R_CHOICE, &s.upscale, nullptr, { "BILINEAR", "FSR 1.0" } });
@@ -3215,10 +3186,8 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "VOLUMETRIC FOG", R_CHOICE, &s.volFog, nullptr, { "OFF", "LOW", "HIGH" } });
         r.push_back({ "ATMOSPHERIC SCATTERING", R_TOGGLE, &s.scatterAtm, nullptr, {} });
         r.push_back({ "HEAT HAZE", R_TOGGLE, &s.heatHaze, nullptr, {} });
-        r.push_back({ "WIND IN FOLIAGE", R_TOGGLE, &s.windFx, nullptr, {} });
         r.push_back({ "CAMERA DITHER FADE", R_TOGGLE, &s.dither, nullptr, {} });
         r.push_back({ "TONE MAPPING", R_CHOICE, &s.tonemap, nullptr, { "ACES", "FILMIC", "REINHARD" } });
-        r.push_back({ "COLOR LUT", R_DROP, &s.lut, nullptr, { "NONE", "WARM", "COOL", "TEAL & ORANGE", "VINTAGE FILM", "NOIR" } });
         r.push_back({ "VIGNETTE", R_CHOICE, &s.vignette, nullptr, { "OFF", "SUBTLE", "MEDIUM" } });
         r.push_back({ "FILTER LOOK", R_DROP, &s.look, nullptr, { "NATURAL", "CINEMATIC", "HORROR", "OPEN WORLD" } });
         r.push_back({ "SHARPEN", R_TOGGLE, &s.sharpen, nullptr, {} });
@@ -3264,12 +3233,12 @@ static void ApplyPresetExtras(Settings& s, int p)
     if (p < 0 || p > 4) return;
     const E& q = k[p];
     s.ssr = q.ssr; s.farShadows = q.far; s.contactSh = q.contact; s.rtgi = q.rtgi; s.heatHaze = q.haze; s.volFog = q.vol;
-    s.scatterAtm = q.scat; s.windFx = q.wind; s.upscale = q.up;
+    s.scatterAtm = q.scat; s.upscale = q.up;
 }
 static void ApplyPreset(Settings& s, int p)
 {
     struct P { int res, lod, sh, aa, view, grass, gd, rays, clouds, dof; };
-    static const P k[5] = { { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0 },   // performance
+    static const P k[5] = { { 2, 0, 0, 0, 0, 1, 0, 0, 0, 0 },   // performance (0.12.0: stays at 100 % resolution)
                             { 1, 0, 1, 1, 0, 1, 0, 1, 1, 0 },   // low
                             { 2, 1, 1, 1, 1, 2, 1, 1, 2, 1 },   // medium
                             { 2, 2, 2, 1, 1, 3, 1, 2, 2, 1 },   // high
@@ -3278,10 +3247,23 @@ static void ApplyPreset(Settings& s, int p)
     const P& q = k[p];
     s.resScale = q.res; s.lod = q.lod; s.shadows = q.sh; s.aa = q.aa; s.view = q.view; s.grassQ = q.grass; s.grassDist = q.gd;
     s.rays = q.rays; s.clouds = q.clouds; s.dof = q.dof;
+    s.texQ = p;   // 0.12.0: PERFORMANCE 64, LOW 128, MEDIUM 256, HIGH 512, ULTRA 1024 px textures
     ApplyPresetExtras(s, p);
+}
+// 0.12.0: the TEXTURE QUALITY setting changed: reload every tiered texture at the new size
+static void ReloadTextures()
+{
+    static const char* tn[4] = { "terrain/grass.jpg", "terrain/meadow.jpg", "terrain/dirt.jpg", "terrain/rock.jpg" };
+    for (int i = 0; i < 4; ++i) if (g.terrTex[i]) LoadTextureAsset(tn[i], nullptr, nullptr, g.terrTex[i]);
+    if (g.moonTex) LoadTextureAsset("sky/moon.jpg", nullptr, nullptr, g.moonTex);
+    if (g.fogNoiseTex) LoadTextureAsset("fx/fognoise.jpg", nullptr, nullptr, g.fogNoiseTex);
+    if (g.character) for (auto& t : g.character->textures) if (t.second) LoadTextureAsset("characters/textures/" + t.first, nullptr, nullptr, t.second);
+    scatter::ReloadTextures();
+    ZLOG("textures reloaded at %d px", TexTierPx(g.set.texQ));
 }
 static void ApplySettings(const Settings& old)
 {
+    if (old.texQ != g.set.texQ) ReloadTextures();
     if (old.shadows != g.set.shadows) CreateShadowMap();
     if (old.vsync != g.set.vsync || old.fps != g.set.fps) ApplySwapInterval();
     if (old.view != g.set.view && (g.settingsReturn == Screen::Pause)) StreamTerrain(g.pos, -1.f);
@@ -3431,7 +3413,7 @@ static void DrawSettings(App& a)
                               e.view != lastEdit.view || e.grassQ != lastEdit.grassQ || e.grassDist != lastEdit.grassDist || e.rays != lastEdit.rays ||
                               e.clouds != lastEdit.clouds || e.dof != lastEdit.dof || e.ssr != lastEdit.ssr || e.farShadows != lastEdit.farShadows ||
                               e.contactSh != lastEdit.contactSh || e.rtgi != lastEdit.rtgi || e.heatHaze != lastEdit.heatHaze || e.volFog != lastEdit.volFog ||
-                              e.scatterAtm != lastEdit.scatterAtm || e.windFx != lastEdit.windFx || e.upscale != lastEdit.upscale;
+                              e.scatterAtm != lastEdit.scatterAtm || e.upscale != lastEdit.upscale || e.texQ != lastEdit.texQ;
             if (hand) e.preset = 5;
         }
         lastPreset = e.preset; lastEdit = e;
@@ -3623,7 +3605,7 @@ static void LoadWaypoint()
 static void OpenMap()
 {
     g.screen = Screen::Map; g.mapCX = g.pos.x; g.mapCZ = g.pos.z; g.joyId = -1; g.joyX = g.joyY = 0;
-    if (g.mapMpp <= 0.f) g.mapMpp = 1.2f;
+    if (g.mapMpp <= 0.f) g.mapMpp = 0.8f;
 }
 // waypoint in the 3D view: a diamond over the spot with the distance, held at the screen edge when it is off screen
 static void DrawWaypointHud(App& a)
@@ -3679,7 +3661,7 @@ static void DrawMap(App& a)
             if (on.size() == 1) { a.mapCX -= a.dragDX * a.mapMpp; a.mapCZ -= a.dragDY * a.mapMpp; }
         }
     }
-    a.mapMpp = clampf(a.mapMpp, 0.25f, 14.f);
+    a.mapMpp = clampf(a.mapMpp, 0.1f, 3.f);   // 0.12.0: the small world fits the screen at ~2 m per pixel
     const float mpp = a.mapMpp;
     const float wx0 = a.mapCX - (pcx - P.x) * mpp, wz0 = a.mapCZ - (pcy - P.y) * mpp, ww = P.w * mpp, wh = P.h * mpp;
     // build the tiles that are on screen (region tiles first, then the close-up ones when zoomed in)
@@ -4378,9 +4360,9 @@ void android_main(android_app* app)
                     pf.missT = 0;
                     if (t0 - pf.lastRaise < 12.0) pf.holdUntil = t0 + 60.0; // just raised and it failed: stay lower
                     if (pf.scale >= 0.999f && pf.level == 0) pf.avgStart = pf.avg;
-                    if (pf.scale <= 0.55f && pf.level >= 3 && pf.avgStart > 0 && pf.avg > pf.avgStart * 0.9) {
+                    if ((pf.scale <= 0.55f || g.set.preset == 0) && pf.level >= 3 && pf.avgStart > 0 && pf.avg > pf.avgStart * 0.9) {
                         pf.ceil = 1.0 / pf.avg * 1.03; pf.scale = 1.f; pf.level = 0;   // display-limited, not GPU-limited
-                    } else if (pf.scale > 0.55f) pf.scale = std::max(0.5f, pf.scale - (pf.avg > T * 1.5 ? 0.2f : 0.1f));
+                    } else if (pf.scale > 0.55f && g.set.preset != 0) pf.scale = std::max(0.5f, pf.scale - (pf.avg > T * 1.5 ? 0.2f : 0.1f));
                     else if (pf.level < 3) pf.level++;
                     pf.lastChange = pf.lastDrop = t0;
                 } else if (pf.busy < T * 0.6 && t0 - pf.lastDrop > 8.0 && t0 - pf.lastChange > 4.0 && t0 > pf.holdUntil) {   // headroom
@@ -4392,10 +4374,11 @@ void android_main(android_app* app)
             if (g.set.dynPerf && inGame) {   // heating up: step the effects down before the clocks get throttled
                 const int th = g.thermal.load();
                 if (th >= 2 && pf.level < th - 1) { pf.level = th - 1; pf.lastChange = pf.lastDrop = t0; pf.holdUntil = t0 + 45.0; }
-                if (th >= 3 && pf.scale > 0.75f) pf.scale = 0.75f;
+                if (th >= 3 && pf.scale > 0.75f && g.set.preset != 0) pf.scale = 0.75f;
                 if (th >= 2) pf.holdUntil = std::max(pf.holdUntil, t0 + 20.0);
             }
             if (!g.set.dynPerf) { pf.scale = 1.f; pf.level = 0; }
+            if (g.set.preset == 0) pf.scale = 1.f;   // 0.12.0: PERFORMANCE never drops the render scale (only effects)
         }
         Frame();
         if (!eglSwapBuffers(g.dpy, g.surf)) {

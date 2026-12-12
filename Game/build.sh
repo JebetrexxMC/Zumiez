@@ -42,7 +42,7 @@ javac --release 8 -nowarn -cp "$PLATFORM_JAR" -d "$OUT/classes" java/com/jebetre
 cat > "$OUT/AndroidManifest.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.jebetrexxmc.zumiez" android:versionCode="12" android:versionName="0.11.0">
+    package="com.jebetrexxmc.zumiez" android:versionCode="13" android:versionName="0.12.0">
     <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="34" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <application android:label="Zumiez" android:hasCode="true" android:resizeableActivity="true" android:allowBackup="false"
@@ -63,7 +63,11 @@ cat > "$OUT/AndroidManifest.xml" <<EOF
 EOF
 
 echo "== package"
-"$BT/aapt2" link -o "$OUT/base.apk" --manifest "$OUT/AndroidManifest.xml" -I "$PLATFORM_JAR" -A assets \
+# 0.12.0: the game loads world / character textures from assets/tex<size>/ (Tools/textures/make_tiers.py), so the
+# full-size originals listed in assets/tiers.txt stay in the repo as the source but are left out of the APK
+rm -rf "$OUT/assets"; cp -r assets "$OUT/assets"
+while IFS= read -r t; do [ -n "$t" ] && rm -f "$OUT/assets/$t"; done < assets/tiers.txt
+"$BT/aapt2" link -o "$OUT/base.apk" --manifest "$OUT/AndroidManifest.xml" -I "$PLATFORM_JAR" -A "$OUT/assets" \
     --min-sdk-version $MIN_SDK --target-sdk-version 34 -0 zmesh
 ( cd "$OUT/apk" && zip -q -r -0 ../base.apk lib )
 ( cd "$OUT/dex" && zip -q ../base.apk classes.dex )

@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.11.0** (versionCode 12). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.12.0** (versionCode 13). Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -282,3 +282,11 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - All high-precision shaders declare `precision highp int` (mediump int broke the integer hash h21 on 16-bit int drivers).
 - Contact shadows skip the character (skin FS writes alpha uMark=0.2 in the world pass) and fade when the sun is behind the camera.
 - Harness v11 shots: swash, river, fgen; `profile` mode prints shore height profiles. gaud::g_beachT overrides the wave clock.
+
+## 0.12.0 (small map, texture tiers, no LUT / foliage wind)
+- Map: terrain.h `kMapK = 1/13` (world = source x K), `kLandV = 0.16` / `kSeaV = 0.40` height scales (`vScale`), `kCoastX/kCoastZ` tighten mainlandCoast to a ~1.54 x 1.40 km mainland. `srcHeight` is the old source-metre field; `heightAt` adds world-scale detail, river carving from `rsegs` (world segments, 16 m grid `rgrid`, `riverDist`), trenches and beach flattening. All altitude thresholds (scatter, map, birds, audio, terrain shader bands, kLapse) were scaled by 0.16. Save marker M6; M5 saves are rescaled by kMapK.
+- Textures: `Tools/textures/make_tiers.py` writes `Game/assets/tex{64,128,256,512,1024}/...` plus `assets/tiers.txt` (list of tiered files). `TierPath()` in main.cpp maps an asset path to the tier for `g.set.texQ` (0..4); `ReloadTextures()` re-uploads in place on change. build.sh stages assets to build/assets and drops the untiered originals listed in tiers.txt.
+- PERFORMANCE preset: res 100%, perf.scale ignored and adaptive/thermal scale drops skipped for preset 0.
+- Removed: color LUT (BuildLut, applyLut, uLut), wind sway on trees/bushes/flowers (uWindV). Settings file version 6 adds texQ.
+- Harness: `settings`, `game` modes verified; /tmp/mt map test tool (see session) for the preview.
+

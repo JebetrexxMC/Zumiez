@@ -42,54 +42,14 @@ static std::unordered_map<int64_t, std::vector<int>> rcells;   // 128 m cells ->
 static int64_t CellKey(int x, int z) { return ((int64_t)x << 32) ^ (uint32_t)z; }
 static void LoadRivers()
 {
+    // 0.12.0: the river channels come from terrain (map/rivers.txt scaled to the small world + the run-on
+    // channels to the coast), the same segments the ground is carved with
     rsegs.clear(); rcells.clear();
-    const std::vector<uint8_t> d = LoadAsset("map/rivers.txt");
-    if (d.empty()) return;
-    std::string s(d.begin(), d.end());
-    const char* p = s.c_str(); char* e = nullptr;
-    while (*p) {
-        while (*p && *p != 'R') ++p;
-        if (!*p) break;
-        ++p;
-        const float hw = std::strtof(p, &e); p = e;
-        std::strtof(p, &e); p = e;   // bed depth (unused here)
-        const int n = (int)std::strtol(p, &e, 10); p = e;
-        float px = 0, pz = 0;
-        // points: x z [half width] (the width changes along the river)
-        float pw = hw;
-        for (int k = 0; k < n; ++k) {
-            const float x = std::strtof(p, &e); p = e; const float z = std::strtof(p, &e); p = e;
-            const char* q = p; while (*q == ' ' || *q == '\t') ++q;
-            float w = hw;
-            if (*q && *q != '\n' && *q != '\r') { w = std::strtof(q, &e); p = e; }
-            if (k) rsegs.push_back({ px, pz, x, z, std::max(w, pw) });
-            px = x; pz = z; pw = w;
-        }
-    }
-    for (int i = 0; i < (int)rsegs.size(); ++i) {
-        const RiverSeg& r = rsegs[i];
-        const float m = r.hw + 60.f;
-        const int x0 = (int)std::floor((std::min(r.ax, r.bx) - m) / 128.f), x1 = (int)std::floor((std::max(r.ax, r.bx) + m) / 128.f);
-        const int z0 = (int)std::floor((std::min(r.az, r.bz) - m) / 128.f), z1 = (int)std::floor((std::max(r.az, r.bz) + m) / 128.f);
-        for (int z = z0; z <= z1; ++z) for (int x = x0; x <= x1; ++x) rcells[CellKey(x, z)].push_back(i);
-    }
+    for (const auto& r : terrain::map().rsegs) rsegs.push_back({ r.ax, r.az, r.bx, r.bz, r.hw });
     ZLOG("rivers: %d segments", (int)rsegs.size());
 }
 // distance to the nearest river bank (negative inside the water channel); 99 when no river is within ~60 m
-static float RiverDist(float x, float z)
-{
-    auto it = rcells.find(CellKey((int)std::floor(x / 128.f), (int)std::floor(z / 128.f)));
-    if (it == rcells.end()) return 99.f;
-    float best = 99.f;
-    for (int i : it->second) {
-        const RiverSeg& r = rsegs[i];
-        const float dx = r.bx - r.ax, dz = r.bz - r.az, l2 = dx * dx + dz * dz;
-        const float t = l2 > 0 ? clampf(((x - r.ax) * dx + (z - r.az) * dz) / l2, 0.f, 1.f) : 0.f;
-        const float ex = r.ax + dx * t - x, ez = r.az + dz * t - z;
-        best = std::min(best, std::sqrt(ex * ex + ez * ez) - r.hw);
-    }
-    return best;
-}
+static float RiverDist(float x, float z) { return terrain::riverDist(x, z); }
 
 // ---- models ------------------------------------------------------------------------------------------------------
 // vertex colour alpha > 0.9 marks parts tinted per instance (foliage, petals, rock, coral); others keep their colour
@@ -506,17 +466,17 @@ static V3 Mix3(V3 a, V3 b, float t) { return a + (b - a) * t; }
 // forest density 0..1 at a spot (also used to keep flowers out of the woods)
 static float ForestAt(float x, float z, float h, float slope)
 {
-    if (h < 5.f) return 0.f;
-    const float tl = 230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);   // tree line
+    if (h < 2.5f) return 0.f;   // 0.12.0: altitudes follow the small world (x kLandV)
+    const float tl = (230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2)) * terrain::kLandV;   // tree line
     if (h > tl) return 0.f;
     const float rough = std::fabs(terrain::heightAt(x + 35.f, z) + terrain::heightAt(x - 35.f, z) + terrain::heightAt(x, z + 35.f) + terrain::heightAt(x, z - 35.f) - 4.f * h) * 0.03f;
-    float f = smooth01((slope - 0.07f) / 0.16f) * 0.9f + smooth01(rough - 0.25f) * 0.5f + smooth01((h - 70.f) / 90.f) * 0.35f;
+    float f = smooth01((slope - 0.07f) / 0.16f) * 0.9f + smooth01(rough - 0.25f) * 0.5f + smooth01((h - 11.f) / 14.f) * 0.35f;
     // groves now and then on the flat fields
     f = std::max(f, smooth01((terrain::fbm(x * 0.006f - 4.f, z * 0.006f + 9.f, 3) - 0.30f) / 0.12f) * 0.75f);
     // clearings and forest edges
     f *= smooth01((terrain::fbm(x * 0.0032f + 2.f, z * 0.0032f - 5.f, 3) + 0.32f) / 0.38f);
     f *= 1.f - smooth01((slope - 0.85f) / 0.3f);          // bare cliffs
-    f *= smooth01((tl - h) / 40.f) * smooth01((h - 5.f) / 10.f);
+    f *= smooth01((tl - h) / 6.4f) * smooth01((h - 2.5f) / 3.f);
     return clampf(f, 0.f, 1.f);
 }
 static float SlopeAt(float x, float z, float h0, float& h)
@@ -541,23 +501,23 @@ static void BuildTile(int L, Tile& t)
     if (L == L_TREE) {
         tile(6.5f, [&](float x, float z) {
             const float pr = r(), h0 = terrain::heightAt(x, z);
-            if (h0 < 4.f || h0 > 300.f) return;
+            if (h0 < 2.2f || h0 > 48.f) return;
             float h; const float s = SlopeAt(x, z, h0, h);
             const float f = ForestAt(x, z, h, s) * 0.52f;   // 0.11.0: lighter forests (was 0.85)
             // oak groves on the low, gentle ground (the groves of the flat fields), single oaks out on the meadows
-            const float grove = smooth01((terrain::fbm(x * 0.006f - 4.f, z * 0.006f + 9.f, 3) - 0.30f) / 0.12f) * smooth01((140.f - h) / 30.f) * (1.f - smooth01((s - 0.12f) / 0.1f));
+            const float grove = smooth01((terrain::fbm(x * 0.006f - 4.f, z * 0.006f + 9.f, 3) - 0.30f) / 0.12f) * smooth01((22.f - h) / 5.f) * (1.f - smooth01((s - 0.12f) / 0.1f));
             const float rd = RiverDist(x, z);
             // trees are seen from far away, where the terrain is drawn with coarser triangles: never above those
             // (no floating trunks on distant hills), and at least as low as the near-ground under the trunk
             const float yNear = terrain::groundUnder(x, z, 0.45f);
             const float y0 = std::min({ yNear, terrain::groundAtStride(x, z, 2) + 0.05f, terrain::groundAtStride(x, z, 4) + 0.10f });
             if (pr >= f) {
-                if (h < 130.f && s < 0.1f && rd > 14.f && pr > 0.994f && ForestAt(x, z, h, s) < 0.2f)
+                if (h < 21.f && s < 0.1f && rd > 6.f && pr > 0.994f && ForestAt(x, z, h, s) < 0.2f)
                     by[OAK].push_back(MakeInst(x, y0 - 0.2f, z, 0.85f + 0.35f * r(), r() * 6.283f, 0.00012f, 0.92f + 0.16f * r(), V3(0.95f + 0.1f * r(), 1.f, 0.9f + 0.1f * r()), OAK));
                 return;
             }
             if (rd < 7.f) return;
-            const float tl = 230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);
+            const float tl = (230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2)) * terrain::kLandV;
             const float sc = (0.55f + 0.7f * r()) * (0.55f + 0.45f * smooth01((tl - h) / 70.f));   // stunted near the tree line
             const float u = r();
             if (u < 0.03f) { by[STUMP].push_back(MakeInst(x, std::min(y0, terrain::groundUnder(x, z, 0.5f)) - 0.06f, z, 0.75f + 0.5f * r(), r() * 6.283f, 0.f, 0.8f + 0.4f * r(), V3(1, 1, 1), STUMP)); return; }
@@ -579,7 +539,7 @@ static void BuildTile(int L, Tile& t)
                 return;
             }
             const float larchP = 0.07f + 0.25f * smooth01((terrain::fbm(x * 0.004f + 30.f, z * 0.004f, 2) - 0.2f) / 0.25f);
-            const float pineP = 0.12f * smooth01((170.f - h) / 60.f) * (1.f - smooth01((s - 0.3f) / 0.2f)) + 0.08f * smooth01((terrain::fbm(x * 0.005f - 17.f, z * 0.005f + 3.f, 2) - 0.25f) / 0.2f);
+            const float pineP = 0.12f * smooth01((27.f - h) / 9.6f) * (1.f - smooth01((s - 0.3f) / 0.2f)) + 0.08f * smooth01((terrain::fbm(x * 0.005f - 17.f, z * 0.005f + 3.f, 2) - 0.25f) / 0.2f);
             const float v = r();
             const float y = y0 - 0.15f;
             if (v < larchP) {
@@ -606,7 +566,7 @@ static void BuildTile(int L, Tile& t)
             const float dens = (smooth01((patch + 0.1f) / 0.35f) * 0.7f + 0.05f) * 0.55f;   // 0.11.0: fewer flowers
             if (pr >= dens) return;
             const float h0 = terrain::heightAt(x, z);
-            if (h0 < 3.2f || h0 > 250.f) return;
+            if (h0 < 2.6f || h0 > 40.f) return;
             float h; const float s = SlopeAt(x, z, h0, h);
             if (s > 0.075f) return;                                    // flat fields only
             if (ForestAt(x, z, h, s) > 0.3f || RiverDist(x, z) < 6.f) return;
@@ -615,7 +575,7 @@ static void BuildTile(int L, Tile& t)
             int sp = (int)(terrain::hash2(cx * 7 + 3, cz * 13 - 1) * kFlowerN);
             if (r() < 0.25f) sp = (int)(r() * kFlowerN);
             sp = std::clamp(sp, 0, kFlowerN - 1);
-            if (h > 160.f && r() < 0.6f) sp = r() < 0.5f ? FL_ARCTIC - FL_POPPY : FL_COTTON - FL_POPPY;   // high up: arctic poppy, cotton grass
+            if (h > 26.f && r() < 0.6f) sp = r() < 0.5f ? FL_ARCTIC - FL_POPPY : FL_COTTON - FL_POPPY;   // high up: arctic poppy, cotton grass
             const float y = terrain::groundUnder(x, z, 0.12f) - 0.02f;
             const float v = 0.86f + 0.26f * r();
             by[FL_POPPY + sp].push_back(MakeInst(x, y, z, 1.45f + 0.6f * r(), r() * 6.283f, 0.12f, 1.f, V3(v, v, v), 0.08f));
@@ -631,10 +591,10 @@ static void BuildTile(int L, Tile& t)
             const float h0 = terrain::heightAt(x, z);
             float h; const float s = SlopeAt(x, z, h0, h);
             if (p == 0.f) {
-                if (h > 235.f) { p = 0.03f; smin = 0.6f; smax = 2.2f; }                        // scree above the tree line
-                else if (s > 0.35f && h > 20.f) { p = 0.012f; smin = 0.8f; smax = 2.8f; }        // boulders on the slopes
+                if (h > 37.6f) { p = 0.03f; smin = 0.6f; smax = 2.2f; }                        // scree above the tree line
+                else if (s > 0.35f && h > 3.2f) { p = 0.012f; smin = 0.8f; smax = 2.8f; }        // boulders on the slopes
                 else if (h > 0.2f && h < 2.4f) { p = 0.004f; smin = 0.3f; smax = 1.2f; }         // beach stones
-                else if (h < -1.f && h > -12.f) { p = 0.004f; smin = 0.5f; smax = 1.8f; }        // sea floor
+                else if (h < -1.f && h > -4.8f) { p = 0.004f; smin = 0.5f; smax = 1.8f; }        // sea floor
             }
             if (pr >= p) return;
             const float sc = smin + (smax - smin) * r() * r();
@@ -649,7 +609,7 @@ static void BuildTile(int L, Tile& t)
             const float g = 0.48f + 0.2f * r();
             V3 tint = V3(g, g * 0.98f, g * 0.95f);
             if (rd < 9.f || h < 2.5f) tint = tint * 0.72f;                                         // wet river stones are darker
-            if (h > 10.f && rd > 9.f && r() < 0.4f) tint = Mix3(tint, V3(0.36f, 0.42f, 0.24f), 0.35f); // mossy
+            if (h > 1.6f && rd > 9.f && r() < 0.4f) tint = Mix3(tint, V3(0.36f, 0.42f, 0.24f), 0.35f); // mossy
             Inst in = MakeInst(x, y, z, sc2, r() * 6.283f, 0.f, 0.8f + 0.35f * r(), tint * 1.25f, rd < 9.f ? 0.35f : 0.08f);
             in.b[3] = (float)var;
             by[ROCK + var].push_back(in);
@@ -661,7 +621,7 @@ static void BuildTile(int L, Tile& t)
             const float dens = smooth01((reef + 0.12f) / 0.3f) * 0.38f;
             if (pr >= dens) return;
             const float h = terrain::heightAt(x, z);
-            if (h > -1.8f || h < -16.f) return;
+            if (h > -1.2f || h < -6.4f) return;
             if (RiverDist(x, z) < 30.f) return;
             static const V3 cols[8] = { { 0.95f, 0.45f, 0.55f }, { 0.97f, 0.56f, 0.22f }, { 0.62f, 0.36f, 0.82f }, { 0.96f, 0.86f, 0.30f },
                                         { 0.30f, 0.80f, 0.74f }, { 0.86f, 0.26f, 0.22f }, { 0.92f, 0.90f, 0.84f }, { 0.40f, 0.55f, 0.95f } };
@@ -787,7 +747,7 @@ static void Collide(V3& pos, float rad)
 // coverage of the full size image (otherwise the branch cards thin out and vanish in the distance)
 static GLuint LoadArray(const char* path, int layers, bool coverage)
 {
-    const std::vector<uint8_t> d = LoadAsset(path);
+    const std::vector<uint8_t> d = LoadAsset(TierPath(path));   // 0.12.0: from the texture quality folder
     if (d.empty()) { ZERR("%s: load failed", path); return 0; }
     int w, h, n;
     uint8_t* px = stbi_load_from_memory(d.data(), (int)d.size(), &w, &h, &n, 4);
@@ -845,6 +805,19 @@ static GLuint shProg = 0, shTreeProg = 0;   // set while drawing into the world 
 static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0, texRock = 0, texRockN = 0;
 static TreeGpu rmesh[kRockN][kLods];   // scanned rocks (drawn with the tree program, rock texture arrays)
 static int treeTris = 0;
+// 0.12.0: texture quality changed: the arrays are immutable storage, so they are made again at the new size
+static GLuint LoadArray(const char* path, int layers, bool coverage);
+static void ReloadTextures()
+{
+    if (!texLeaf && !texRock) return;
+    GLuint* ts[5] = { &texLeaf, &texBark, &texBarkN, &texRock, &texRockN };
+    for (GLuint* p : ts) if (*p) { glDeleteTextures(1, p); *p = 0; }
+    texLeaf = LoadArray("trees/foliage.png", 4, true);
+    texBark = LoadArray("trees/bark.jpg", 5, false);
+    texBarkN = LoadArray("trees/bark_n.jpg", 5, false);
+    texRock = LoadArray("rocks/rocks.jpg", 3, false);
+    texRockN = LoadArray("rocks/rocks_n.jpg", 3, false);
+}
 static void InitGpu(GLuint program, GLuint treeProgram)
 {
     prog = program; treeProg = treeProgram;

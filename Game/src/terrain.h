@@ -54,10 +54,22 @@ inline float ridged(float x, float y, int oct)
 // carry on outward, fall gently toward the sea and break up into a noisy coastline, then the open Bering / Chukchi
 // sea goes on to the horizon.
 constexpr float kSeaLevel = 0.f;
+// 0.12.0: a small world. The whole map (coastline, mountains, valleys, rivers, the big island) is scaled down
+// uniformly, so every shape stays natural: the mainland is about 1.5 x 1.4 km instead of about 20 x 18 km.
+// Heights shrink less than the ground plan (land x0.16, sea floor x0.4), so the hills keep some relief and the sea
+// stays deep enough to swim and dive. Everything inside the map functions below works in "source" metres
+// (the old big map); heightAt() converts.
+constexpr float kMapK = 1.f / 13.f;   // world metres per source metre
+constexpr float kLandV = 0.16f, kSeaV = 0.40f;
+constexpr float kCoastX = 0.975f, kCoastZ = 0.76f;   // the coast drawn a little tighter (north-south most) around the same relief
+inline float vScale(float h) { return h > 0.f ? h * kLandV : h * kSeaV; }
+struct RiverSeg { float ax, az, bx, bz, hw; };   // world metres
 struct MapData {
     int w = 0, h = 0; float cell = 20.f, x0 = 0, z0 = 0;
     struct Mouth { float x, z, dx, dz, hw; };
     std::vector<Mouth> mouths;   // 0.11.0: river mouths on the old coast; their channel runs on to the new coast
+    std::vector<RiverSeg> rsegs;                          // 0.12.0: all river channels in world metres
+    std::vector<std::vector<int>> rgrid; int rgW = 0, rgH = 0; float rgX = 0, rgZ = 0;   // 16 m cells -> segments
     std::vector<float> m, blur, ocean;   // ocean: 0.11.0 blurred open-sea mask of the export   // heights (m); blur = smoothed copy used for the continuation past the edges
 };
 inline MapData& map() { static MapData d; return d; }
@@ -168,11 +180,59 @@ inline float islandHeight(float x, float z, float out, float edgeLand)
     }
     return best;
 }
+inline float mainlandCoast(float x, float z);
+// 0.12.0: the run-on channels of the river mouths (source metres, same centre line as in srcHeight) become world
+// segments too, then every segment goes into a 16 m grid for the distance lookups
+inline void buildRiverGrid()
+{
+    MapData& d = map();
+    for (const auto& mo : d.mouths) {
+        float px = mo.x, pz = mo.z;
+        for (float t = 16.f; t <= 7000.f; t += 16.f) {
+            const float c = -420.f * fbm(t * 0.0009f + mo.x * 0.001f, 3.f, 3) * smooth01(t / 800.f);
+            const float cx = mo.x + mo.dx * t + mo.dz * c, cz = mo.z + mo.dz * t - mo.dx * c;
+            const float w = clampf(mo.hw * (0.8f + t * 0.00012f) * kMapK * 2.2f, 1.6f, 5.5f);
+            d.rsegs.push_back({ px * kMapK, pz * kMapK, cx * kMapK, cz * kMapK, w });
+            px = cx; pz = cz;
+            if (mainlandCoast(cx, cz) < -60.f) break;   // reached the open sea
+        }
+    }
+    if (d.rsegs.empty()) return;
+    float x0 = 1e9f, z0 = 1e9f, x1 = -1e9f, z1 = -1e9f;
+    for (const auto& r : d.rsegs) { x0 = std::min({ x0, r.ax, r.bx }); z0 = std::min({ z0, r.az, r.bz }); x1 = std::max({ x1, r.ax, r.bx }); z1 = std::max({ z1, r.az, r.bz }); }
+    const float C = 16.f, M = 24.f;
+    d.rgX = x0 - M; d.rgZ = z0 - M;
+    d.rgW = (int)((x1 - x0 + 2 * M) / C) + 1; d.rgH = (int)((z1 - z0 + 2 * M) / C) + 1;
+    d.rgrid.assign((size_t)d.rgW * d.rgH, {});
+    for (int i = 0; i < (int)d.rsegs.size(); ++i) {
+        const RiverSeg& r = d.rsegs[i]; const float m = r.hw + 14.f;
+        const int i0 = std::max(0, (int)((std::min(r.ax, r.bx) - m - d.rgX) / C)), i1 = std::min(d.rgW - 1, (int)((std::max(r.ax, r.bx) + m - d.rgX) / C));
+        const int j0 = std::max(0, (int)((std::min(r.az, r.bz) - m - d.rgZ) / C)), j1 = std::min(d.rgH - 1, (int)((std::max(r.az, r.bz) + m - d.rgZ) / C));
+        for (int j = j0; j <= j1; ++j) for (int k = i0; k <= i1; ++k) d.rgrid[(size_t)j * d.rgW + k].push_back(i);
+    }
+}
+// distance (world m) from the nearest river bank, < 0 inside the channel; 99 when none is near
+inline float riverDist(float x, float z)
+{
+    const MapData& d = map();
+    if (d.rgrid.empty()) return 99.f;
+    const int i = (int)((x - d.rgX) / 16.f), j = (int)((z - d.rgZ) / 16.f);
+    if (i < 0 || j < 0 || i >= d.rgW || j >= d.rgH) return 99.f;
+    float best = 99.f;
+    for (int k : d.rgrid[(size_t)j * d.rgW + i]) {
+        const RiverSeg& r = d.rsegs[k];
+        const float dx = r.bx - r.ax, dz = r.bz - r.az, l2 = dx * dx + dz * dz;
+        const float t = l2 > 0 ? clampf(((x - r.ax) * dx + (z - r.az) * dz) / l2, 0.f, 1.f) : 0.f;
+        const float ex = r.ax + dx * t - x, ez = r.az + dz * t - z;
+        best = std::min(best, std::sqrt(ex * ex + ez * ez) - r.hw);
+    }
+    return best;
+}
 // 0.11.0: rivers that met the export's old coast keep a channel through the new land out to the sea.
 // Called with map/rivers.txt after loadMap (R hw depth n, then n lines "x z [hw]"; the last point is the mouth).
 inline void setRiverMouths(const std::string& txt)
 {
-    MapData& d = map(); d.mouths.clear();
+    MapData& d = map(); d.mouths.clear(); d.rsegs.clear(); d.rgrid.clear();
     if (d.w == 0) return;
     const char* p = txt.c_str(); char* e = nullptr;
     while (*p) {
@@ -187,6 +247,11 @@ inline void setRiverMouths(const std::string& txt)
             while (*p == ' ' || *p == '\t') ++p;
             if (*p && *p != '\n' && *p != '\r') { std::strtof(p, &e); p = e; }
         }
+        if (n < 2) continue;
+        {   // 0.12.0: the river in world metres; the channel is widened to a stream the small world can show
+            const float w = clampf(hw * kMapK * 2.2f, 1.6f, 4.5f);
+            for (int k = 1; k < n; ++k) d.rsegs.push_back({ xs[k - 1] * kMapK, zs[k - 1] * kMapK, xs[k] * kMapK, zs[k] * kMapK, w });
+        }
         if (n < 6) continue;
         const float mx = xs[n - 1], mz = zs[n - 1];
         const float oc = sampleGrid(d.ocean, clampf((mx - d.x0) / d.cell, 0.f, d.w - 1.f), clampf((mz - d.z0) / d.cell, 0.f, d.h - 1.f));
@@ -194,13 +259,14 @@ inline void setRiverMouths(const std::string& txt)
         float dx = mx - xs[n - 6], dz = mz - zs[n - 6]; const float l = std::sqrt(dx * dx + dz * dz) + 1e-3f; dx /= l; dz /= l;
         d.mouths.push_back({ mx, mz, dx, dz, hw });
     }
+    buildRiverGrid();
 }
 // Signed distance (m, approx.) inside the mainland coast. Star-shaped around the map centre, so it is one piece.
 inline float mainlandCoast(float x, float z)
 {
     const MapData& d = map();
     // centred on the export's land (it sits in a sea border), about its size
-    const float hx = 9800.f, hz = 9000.f;
+    const float hx = 9800.f * kCoastX, hz = 9000.f * kCoastZ;   // 0.12.0: trimmed to a ~1.5 x 1.4 km mainland
     const float mx = d.x0 + (d.w - 1) * d.cell * 0.56f, mz = d.z0 + (d.h - 1) * d.cell * 0.55f;
     // gentle domain warp for a wiggly (not purely radial) outline
     const float wx = fbm(x * 0.00035f + 4.4f, z * 0.00035f - 1.9f, 3) * 0.10f, wz = fbm(x * 0.00035f - 7.3f, z * 0.00035f + 2.6f, 3) * 0.10f;
@@ -211,12 +277,10 @@ inline float mainlandCoast(float x, float z)
     const float R = 1.02f + 0.6f * fbm(c * 1.3f + 3.1f, sn * 1.3f - 2.2f, 3) + 0.22f * fbm(c * 4.2f + 8.f, sn * 4.2f + 1.f, 3);
     return (R - re) * std::min(hx, hz) + 160.f * fbm(x * 0.0024f - 3.f, z * 0.0024f + 6.f, 3);
 }
-// Height (metres, sea level 0).
-inline float heightAt(float x, float z)
+// Height of the big source map (source metres in and out), before the small-world scaling.
+inline float srcHeight(float x, float z)
 {
     const MapData& d = map();
-    const float detail = fbm(x * 0.035f + 11.f, z * 0.035f - 7.f, 3) * 1.4f + fbm(x * 0.011f - 4.f, z * 0.011f + 2.f, 3) * 3.0f;
-    if (d.w == 0) return wildHeight(x, z) + detail;
     const float gx = (x - d.x0) / d.cell, gz = (z - d.z0) / d.cell;
     const float W = (float)(d.w - 1), Hh = (float)(d.h - 1);
     const float cx = clampf(gx, 0.f, W), cz = clampf(gz, 0.f, Hh);
@@ -250,6 +314,24 @@ inline float heightAt(float x, float z)
     }
     (void)out;
     if (coast < 400.f) h = std::max(h, islandHeight(x, z, 0.f, 0.f));
+    return h;
+}
+// Height (world metres, sea level 0).
+inline float heightAt(float x, float z)
+{
+    const MapData& d = map();
+    // fine detail at world scale (the ground keeps its small bumps and hollows)
+    const float detail = fbm(x * 0.035f + 11.f, z * 0.035f - 7.f, 3) * 1.4f + fbm(x * 0.011f - 4.f, z * 0.011f + 2.f, 3) * 1.6f;
+    if (d.w == 0) return wildHeight(x, z) + detail;
+    float h = vScale(srcHeight(x / kMapK, z / kMapK));
+    {   // 0.12.0: the river channels carved at world scale (stream beds below sea level, soft banks)
+        const float rd = riverDist(x, z);
+        if (rd < 10.f) {
+            const float bed = -0.9f - 0.12f * std::max(0.f, -rd);
+            const float k = smooth01((rd + 0.6f) / 7.f);
+            h = lerpf(std::min(h, bed), h, k);
+        }
+    }
     if (h < -0.8f) {   // 0.11.0: small trenches / runnels in the sandy sea floor and the river beds, here and there
         const float uw = smooth01((-0.8f - h) / 1.8f);
         const float mask = smooth01((fbm(x * 0.0011f - 5.f, z * 0.0011f + 8.f, 2) + 0.02f) / 0.18f);

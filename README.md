@@ -30,6 +30,17 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.0
+
+![The smaller island map](Docs/screenshots/map_0120.jpg)
+![Texture quality setting](Docs/screenshots/settings_0120.jpg)
+![In game on the new map](Docs/screenshots/game_0120.jpg)
+
+- Smaller map: the mainland is now about 1.5 x 1.4 km (it was about 20 km across). The same relief is scaled down evenly with a slightly tighter coastline, so mountains, rivers, beaches and the south island keep their natural shapes. Peaks reach about 65 m. Rivers are re-traced at the new scale, and old saves are moved onto the new map.
+- Texture quality tiers: a new TEXTURE QUALITY setting (64 / 128 / 256 / 512 / 1024). Every asset texture (terrain, trees, grass, rocks, sky, effects, characters) has a copy in `Game/assets/tex64`, `tex128`, `tex256`, `tex512` and `tex1024`, made by `Tools/textures/make_tiers.py`. Presets pick a tier: PERFORMANCE 64, LOW 128, MEDIUM 256, HIGH 512, ULTRA 1024. Changing it reloads textures without a restart.
+- PERFORMANCE keeps 100% resolution: the preset no longer drops the resolution scale to 75%, and adaptive performance never lowers the render scale in PERFORMANCE.
+- Removed the color LUT and the wind in foliage. Trees, bushes and flowers are now still. Grass keeps a tiny flutter and corals still sway.
+
 ## What's new in 0.11.0
 
 ![Sunrise: horizon shadows and volumetric fog](Docs/screenshots/sunrise_0110.jpg)
