@@ -121,6 +121,50 @@ void ditherFade(vec3 wp) {
 float shadowAll(vec4 lp, vec3 wp, float nl) { return min(min(shadowAt(lp, nl), wshadowAt(wp, nl)), fshadowAt(wp, nl)); }
 // snow cover (0.11.0): 0..1 how much fresh snow lies on upward-facing ground, rocks, trees (snowfall builds it)
 uniform float uSnow; uniform float uSnowY;   // amount, altitude of the snow line (colder higher up)
+// 0.12.6 seasons: x autumn, y winter, z spring (weights 0..1, all 0 in summer)
+uniform vec4 uSeason;
+float sLum(vec3 c) { return dot(c, vec3(0.30, 0.55, 0.15)); }
+// grass and meadows: green in summer, fresh in spring, dry straw and russet in autumn, dull dead brown in winter
+vec3 seasonGrass(vec3 c, float n) {
+    float l = sLum(c);
+    vec3 straw = mix(vec3(1.40, 1.08, 0.52), vec3(1.18, 0.86, 0.52), n) * l;
+    c = mix(c, straw, uSeason.x * 0.72);
+    c = mix(c, vec3(1.05, 0.92, 0.72) * l * 0.82, uSeason.y * 0.85);
+    c = mix(c, c * vec3(0.80, 1.32, 0.62) * 1.08, uSeason.z * 0.85);   // spring: fresh bright green
+    return c;
+}
+float sHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float sNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(sHash(i), sHash(i + vec2(1, 0)), f.x), mix(sHash(i + vec2(0, 1)), sHash(i + vec2(1, 1)), f.x), f.y); }
+// leaves of the broadleaf trees, larches and bushes: layer 0 spruce, 1 pine, 2 oak / broadleaf, 3 larch.
+// seed: a random number per tree; bush: oak leaf bushes turn red first. Returns the colour; drop: discard the leaf
+vec3 seasonLeaf(vec3 alb, float layer, float seed, float bush, vec2 uv, out bool drop) {
+    drop = false;
+    float l = sLum(alb);
+    if (layer > 1.5) {   // deciduous
+        float late = clamp(uSeason.x * (1.25 - 0.5 * seed), 0.0, 1.0);   // some trees turn earlier than others
+        vec3 fall;
+        if (layer > 2.5) fall = vec3(1.75, 1.25, 0.30);                 // larch: gold
+        else {
+            float k = fract(seed * 3.7);
+            fall = k < 0.35 ? vec3(1.70, 1.20, 0.28) : k < 0.65 ? vec3(1.85, 0.80, 0.20) : k < 0.85 ? vec3(1.70, 0.42, 0.16) : vec3(1.30, 0.80, 0.40);
+            fall = mix(fall, vec3(1.90, 0.45, 0.18), bush * 0.8);       // red bushes
+        }
+        float var = sNoise(uv * 3.0 + seed * 19.0);
+        alb = mix(alb, fall * l * (0.8 + 0.4 * var), late * (0.75 + 0.25 * var));
+        // falling leaves: thinner crowns late in autumn, bare in winter (a few dead leaves hang on the oaks)
+        float bare = clamp(uSeason.y * (layer > 2.5 ? 1.0 : 0.94) + uSeason.x * 0.22 * seed, 0.0, 1.0);
+        float n = sNoise(uv * 7.0 + seed * 31.0) * 0.7 + sHash(floor(uv * 5.0) + seed * 13.0) * 0.3;
+        if (n < bare * 1.05) drop = true;
+        alb = mix(alb, vec3(1.15, 0.80, 0.50) * l * 0.8, uSeason.y);        // the dead leaves left are brown
+        // spring: fresh, light green
+        alb = mix(alb, alb * vec3(0.95, 1.22, 0.70) + vec3(0.0, 0.006, 0.0), uSeason.z * 0.8);
+    } else {             // evergreen: a little darker and bluer in winter, fresh tips in spring
+        alb = mix(alb, alb * vec3(0.82, 0.88, 0.90), uSeason.y * 0.8);
+        alb = mix(alb, alb * vec3(1.0, 1.10, 0.85), uSeason.z * 0.4);
+    }
+    return alb;
+}
 float snowCover(vec3 n, vec3 wp) {
     if (uSnow <= 0.001) return 0.0;
     float up = smoothstep(0.35, 0.85, n.y) * smoothstep(uSnowY - 6.4, uSnowY + 6.4, wp.y);
@@ -400,8 +444,9 @@ layout(location=4) in vec4 iA;
 layout(location=5) in vec4 iB;
 layout(location=6) in vec4 iC;
 uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar; uniform float uWind;
-out vec3 vWPos; out vec3 vN; out vec2 vUV; out vec4 vM; out vec3 vTint; out vec4 vLPos;
+out vec3 vWPos; out vec3 vN; out vec2 vUV; out vec4 vM; out vec3 vTint; out vec4 vLPos; out float vSeed;
 void main() {
+    vSeed = iC.w;
     vec3 p = aPos; p.y *= iB.z;
     float ph = iA.x * 0.37 + iA.z * 0.21;
     // 0.12.0: no wind in the foliage: trees, branches and needle / leaf cards stand still
@@ -431,12 +476,26 @@ static const char* kTreeShFS = R"(#version 300 es
 precision mediump float;
 precision mediump sampler2DArray;
 uniform sampler2DArray uLeaf;
+uniform vec4 uSeason; in float vSeed;
 in vec2 vUV; in vec4 vM;
-void main() { if (vM.x > 9.5 && texture(uLeaf, vec3(vUV, vM.x - 10.0)).a < 0.42) discard; }
+float sHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float sNoise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(sHash(i), sHash(i + vec2(1, 0)), f.x), mix(sHash(i + vec2(0, 1)), sHash(i + vec2(1, 1)), f.x), f.y); }
+void main() {
+    if (vM.x > 9.5) {
+        if (texture(uLeaf, vec3(vUV, vM.x - 10.0)).a < 0.42) discard;
+        float layer = vM.x - 10.0;
+        if (layer > 1.5) {   // same leaf fall as the colour pass (bare trees cast thin shadows)
+            float bare = clamp(uSeason.y * (layer > 2.5 ? 1.0 : 0.94) + uSeason.x * 0.22 * vSeed, 0.0, 1.0);
+            float n = sNoise(vUV * 7.0 + vSeed * 31.0) * 0.7 + sHash(floor(vUV * 5.0) + vSeed * 13.0) * 0.3;
+            if (n < bare * 1.05) discard;
+        }
+    }
+}
 )";
 static const char* kTreeFS = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision mediump sampler2DArray;\n" ZLIGHT_COMMON R"(
 uniform sampler2DArray uLeaf; uniform sampler2DArray uBark; uniform sampler2DArray uBarkN;
-in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vM; in vec3 vTint; in vec4 vLPos;
+in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vM; in vec3 vTint; in vec4 vLPos; in float vSeed;
 out vec4 oCol;
 void main() {
     ditherFade(vWPos);
@@ -450,6 +509,9 @@ void main() {
         if (t.a < 0.42) discard;
         vec3 N = normalize(vN);
         vec3 alb = pow(t.rgb, vec3(2.2)) * vTint;
+        bool drop;
+        alb = seasonLeaf(alb, vM.x - 10.0, vSeed, step(0.1, vM.w) * step(vM.w, 0.5), vUV, drop);
+        if (drop) discard;
         alb = mix(alb, vec3(0.78, 0.81, 0.87), clamp(uSnow * smoothstep(uSnowY - 6.4, uSnowY + 6.4, vWPos.y) * (0.5 + 0.8 * N.y) * (0.4 + 0.6 * ao), 0.0, 0.85));   // snow on the boughs
         float nl = dot(N, L);
         float diff = max(nl * 0.6 + 0.4, 0.0) * mix(0.35, 1.0, ao);             // wrapped: soft light through the crown
@@ -568,6 +630,7 @@ void main() {
         vec2 gq = vec2(fbm(q + e2.xy) - fbm(q - e2.xy), fbm(q + e2.yx) - fbm(q - e2.yx));
         N = normalize(N + vec3(gq.x, 0.0, gq.y) * 0.5 * farW * smoothstep(0.08, 0.3, slope));
     }
+    grass = seasonGrass(grass, n2);   // 0.12.6: the fields follow the season
     vec3 snow = vec3(0.74, 0.77, 0.83) * (0.9 + 0.1 * n2);
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
@@ -1889,6 +1952,7 @@ void main() {
     vec3 dry = vec3(0.42, 0.34, 0.15) * (0.8 + 0.4 * vRnd);           // seeded tips of the tall meadow grass
     vec3 alb = mix(base, tip, smoothstep(0.0, 0.9, vT));
     alb = mix(alb, dry, smoothstep(0.45, 1.0, vT) * smoothstep(0.45, 1.0, vVar) * (0.55 + 0.45 * vRnd));
+    alb = seasonGrass(alb, vRnd);
     float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
     alb = mix(alb, vec3(0.78, 0.81, 0.86), clamp(uSnow * smoothstep(uSnowY - 6.4, uSnowY + 6.4, vWPos.y) * 1.3 - (1.0 - vT) * 0.5, 0.0, 1.0) * 0.85);
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);

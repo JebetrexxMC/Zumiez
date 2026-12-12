@@ -205,6 +205,57 @@ int main(int argc, char** argv)
             g.camYaw += PI; Frames(4, 0.033f); Shot("/tmp/z_under_sun2.png");
         }
     }
+    if (want("yr126")) {   // 0.12.6: the four seasons (grass, trees, bushes, sky), the compass strip, shadows under cloud
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.set.clouds = std::max(g.set.clouds, 2);
+        // a spot near the spawn with trees around (most forest within 60 m)
+        const V3 sp = g.pos; V3 best = sp; float bf = -1;
+        for (int j = -12; j <= 12; ++j) for (int i = -12; i <= 12; ++i) {
+            const float x = sp.x + i * 25.f, z = sp.z + j * 25.f, h0 = terrain::heightAt(x, z);
+            if (h0 < 4.f || h0 > 30.f) continue;
+            float h; const float sl = scatter::SlopeAt(x, z, h0, h);
+            if (sl > 0.15f || scatter::ForestAt(x, z, h, sl) > 0.35f) continue;   // a clearing / edge
+            float f = 0; for (int q = 0; q < 12; ++q) { const float a = q * 0.5236f; float hh; const float xx = x + std::sin(a) * 40.f, zz = z + std::cos(a) * 40.f; const float s2 = scatter::SlopeAt(xx, zz, terrain::heightAt(xx, zz), hh); f += scatter::ForestAt(xx, zz, hh, s2); }
+            if (f > bf) { bf = f; best = V3(x, 0, z); }
+        }
+        if (argc > 4) best = V3((float)std::atof(argv[3]), 0, (float)std::atof(argv[4]));
+        g.pos = V3(best.x, terrain::groundAt(best.x, best.z), best.z);
+        std::fprintf(stderr, "season126 at %.0f %.0f forest %.2f\n", best.x, best.z, bf);
+        g.tod = 10.5f; g.yaw = 0.3f;
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        char nm[64];
+        for (int se = 0; se < 4; ++se) {
+            g_seasonOverride = se; g_covOverride = se == 2 ? 0.72f : 0.35f;
+            UpdateWeather(1.f);
+            for (int v = 0; v < 3; ++v) {
+                g.camYaw = g.yaw + v * 2.1f; g.camPitch = rad(v == 2 ? -4.f : -10.f); g.camDist = 3.4f;
+                Frames(8, 0.033f);
+                std::snprintf(nm, sizeof nm, "/tmp/z_season_%d_%d.png", se, v); Shot(nm);
+            }
+        }
+        g_seasonOverride = -1; g_covOverride = -1.f;
+    }
+    if (want("bush126")) {   // 0.12.6: close look at the nearest bushes and tree variants, summer and autumn
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.tod = 10.5f; StreamTerrain(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+        char nm[64];
+        for (int k : { (int)scatter::BUSH, (int)scatter::BUSH2, (int)scatter::JUNIPER, (int)scatter::OAK2, (int)scatter::LINDEN }) {
+            const scatter::Inst* bi = nullptr; float bd = 1e18f;
+            for (auto& kv : scatter::layers[scatter::L_TREE].tiles) for (const scatter::Inst& i : kv.second.cpu)
+                if ((int)i.b[3] == k) { const float d = (i.a[0] - g.pos.x) * (i.a[0] - g.pos.x) + (i.a[2] - g.pos.z) * (i.a[2] - g.pos.z); if (d < bd) { bd = d; bi = &i; } }
+            if (!bi) { std::fprintf(stderr, "kind %d: none\n", k); continue; }
+            const float far = k == scatter::OAK2 || k == scatter::LINDEN ? 14.f : 5.f;
+            const V3 c(bi->a[0], bi->a[1], bi->a[2]);
+            g.pos = V3(c.x - far, terrain::groundAt(c.x - far, c.z), c.z); g.yaw = PI * 0.5f;
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+            for (int se : { 1, 2, 3 }) {
+                g_seasonOverride = se; UpdateWeather(1.f);
+                g.camYaw = PI * 0.5f + 0.35f; g.camPitch = rad(k == scatter::OAK2 || k == scatter::LINDEN ? -16.f : -6.f); g.camDist = 3.f; Frames(6, 0.033f);
+                std::snprintf(nm, sizeof nm, "/tmp/z_bush_%d_%d.png", k, se); Shot(nm);
+            }
+        }
+        g_seasonOverride = -1;
+    }
     if (want("packw125")) {   // 0.12.5: the backpack in the world (sun, shadows), third person around the player, first person
         const int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);

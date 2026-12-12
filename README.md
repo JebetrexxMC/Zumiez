@@ -30,6 +30,29 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.6
+
+![The four seasons from the same spot: spring, summer, autumn, winter](Docs/screenshots/seasons_0126.jpg)
+![A broadleaf tree and bush in summer, autumn and winter](Docs/screenshots/trees_bushes_0126.jpg)
+![The compass strip at the top of the screen](Docs/screenshots/compass_0126.jpg)
+
+- A compass strip at the top of the screen, like DayZ. It shows bearings every 15 degrees, the letters N, NE, E, SE, S, SW, W and NW, small ticks every 5 degrees, and a red mark at the centre for where you are looking. It is semi-transparent white and fades toward its ends. It sits a little below the top edge, not in the corner.
+- The minimap now shows E, S and W on its rim as well as N.
+- Seasons: a new world starts in summer, then the year turns to autumn, winter and spring, 7 game days each by default, blending over the last day of each season.
+  - Autumn: dry straw and russet grass. Oaks and broadleaf trees turn gold, orange, red or brown, each tree a little differently, and larches turn gold. Bushes go red, leaves start to fall, the haze turns warm grey-brown and the sky is greyer.
+  - Winter: the broadleaf trees, larches and bushes are bare, and the spruces and pines turn darker. The grass is dead and brown, and it is cold enough for snow, so an old snow cover lies on the ground. The sun stays low and the air is pale blue-grey.
+  - Spring: fresh, bright green grass and leaves.
+  - Hot summer spells only come in summer. The temperature, snow line and cloudiness follow the season. Flowers are gone in late autumn and winter.
+  - Settings > Game has new SEASON (CHANGING / SPRING / SUMMER / AUTUMN / WINTER) and SEASON LENGTH (3 / 7 / 14 DAYS) options. The pause screen shows the season next to the day.
+- Shadows fade when the sun is covered. They get weaker as the sky clouds over, and when a cloud passes in front of the sun where you stand, they fade out over a second or two and come back when it has gone.
+- Bushes: leafy shrubs, a big hazel-like shrub and juniper. They grow along the forest edges, in the clearings and under the trees, with a few out on the meadows. You walk through them.
+- More tree variety: every kind now has several shapes, each with its own branching, height and crown.
+  - Spruce: a classic spruce, a tall narrow one with hanging boughs, and a young spruce that is bushy down to the ground.
+  - Pine: the tall Scots pine, and a shorter one with a lower, fuller crown.
+  - Larch: a tall larch and a shorter, broad one.
+  - Broadleaf: the oak, a broad, low, spreading oak, and a tall, slender linden with a narrow crown.
+  - All crowns are fuller and bushier, with more branch sprays.
+
 ## What's new in 0.12.5
 
 ![The backpack fitted to Marcus, Aiko, Dante and Elena](Docs/screenshots/pack_fit_0125.jpg)

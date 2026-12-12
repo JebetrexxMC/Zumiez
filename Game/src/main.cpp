@@ -50,7 +50,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.5";
+static const char* kVersion = "v0.12.6";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -78,6 +78,8 @@ struct Settings {
     int headBob = 1;
     int dayLen = 1;        // 0: 12 min, 1: 24 min, 2: 48 min, 3: 96 min per full day
     int startTime = 0;     // new game: 0 morning, 1 noon, 2 evening, 3 night
+    int season = 0;        // 0.12.6: 0 follows the calendar, 1 always spring, 2 summer, 3 autumn, 4 winter
+    int seasonLen = 1;     // game days per season: 0: 3, 1: 7, 2: 14
     int clouds = 2;                   // 0 off, 1 low (16 steps, 1/3 res), 2 high (32 steps, 1/2 res), 3 ultra (64 steps, 6 light steps)
     int preset = 3;        // graphics preset: 0 performance (shader effects off), 1 low, 2 medium, 3 high, 4 ultra, 5 custom
     int dof = 1;           // depth of field: 0 off, 1 low, 2 high
@@ -157,6 +159,7 @@ struct App {
     GLuint cloudFbo = 0, cloudTex = 0, noiseTex = 0; int cloudW = 0, cloudH = 0;
     // cloud shadow map: how much sunlight the clouds let through, on a 256 x 256 grid of sun rays around the camera
     GLuint progCloudSh = 0, cloudShFbo = 0, cloudShTex = 0; float cloudShX = 0, cloudShZ = 0; bool cloudShOk = false;
+    unsigned cloudShReads = 0; float sunLitT = 1.f, sunLit = 1.f;   // 0.12.6: sunlight through the clouds at the player (for the shadow fade)
     GLuint grassVao = 0, grassMesh = 0, grassIbo = 0; GLsizei grassIdx = 0;
     std::unordered_map<long long, grass::Tile> grassTiles;
     GLuint radarTex = 0; float radarX = 1e9f, radarZ = 1e9f;
@@ -338,12 +341,33 @@ static const char* WxName(int k)
     return n[std::max(0, std::min(4, k))];
 }
 // air temperature in C at a place and time (for the forecast)
+// ---- seasons (0.12.6). The year turns with the game days: summer (a new world starts in early summer), autumn, winter,
+// spring, `seasonLen` days each; over the last day of a season it blends into the next one. The settings can hold
+// one season. Weights: w[0] spring, w[1] summer, w[2] autumn, w[3] winter (they add up to 1).
+static int g_seasonOverride = -1;   // test harness: 0 spring .. 3 winter
+static void SeasonWeights(double hours, float w[4])
+{
+    w[0] = w[1] = w[2] = w[3] = 0.f;
+    const int fixed = g_seasonOverride >= 0 ? g_seasonOverride : g.set.season > 0 ? g.set.season - 1 : -1;
+    if (fixed >= 0) { w[std::clamp(fixed, 0, 3)] = 1.f; return; }
+    static const float kLen[3] = { 3.f, 7.f, 14.f };
+    const float L = kLen[std::clamp(g.set.seasonLen, 0, 2)];
+    const double pos = std::max(0.0, hours / 24.0 - 1.0) / L;     // seasons since day 1
+    const int i = (int)std::floor(pos);
+    const float f = (float)(pos - i);
+    const int cur = (1 + i) % 4, nxt = (2 + i) % 4;                 // 1 summer -> 2 autumn -> 3 winter -> 0 spring
+    const float b = smooth01((f - (1.f - 1.f / L)) * L);            // blend over the last day
+    w[cur] += 1.f - b; w[nxt] += b;
+}
+static int SeasonNow(double hours) { float w[4]; SeasonWeights(hours, w); int k = 0; for (int i = 1; i < 4; ++i) if (w[i] > w[k]) k = i; return k; }
 static float WxTemp(const WxSample& s, double hours)
 {
+    float sw[4]; SeasonWeights(hours, sw);
+    const float seasonT = -2.5f * sw[0] + 2.f * sw[1] - 5.f * sw[2] - 19.f * sw[3];   // winter: freezing most days
     const float th = (float)std::fmod(hours, 24.0);
     // cold spells (0.11.0): a slow ~2 day noise; on the coldest days showers fall as snow (first on the mountains)
     const float cold = smooth01((WxSmoothNoise(hours, 44.0, 36u) - 0.58f) / 0.24f) * (hours < 24.0 * 3 ? 0.f : 1.f);
-    return 15.f + 9.f * s.heat * (1.f - cold) + 5.f * std::cos((th - 15.f) / 24.f * 2.f * PI) - 4.f * s.rain - 2.5f * s.fog - 2.f * s.cover - 17.f * cold;
+    return seasonT + 15.f + 9.f * s.heat * (1.f - cold) * (sw[1] + 0.3f * sw[0]) + 5.f * std::cos((th - 15.f) / 24.f * 2.f * PI) - 4.f * s.rain - 2.5f * s.fog - 2.f * s.cover - 17.f * cold;
 }
 static const float kLapse = 0.012f / terrain::kLandV;   // C per metre (0.12.0: the small world's hills are ~6x lower, so the lapse is ~6x stronger)
 static float g_snowOverride = -1.f;   // test harness: fixed snow cover (and snowfall)
@@ -381,7 +405,12 @@ static void UpdateWeather(float dh)
     if (std::fabs(std::fmod(w.hours, 24.0) - g.tod) > 0.01) w.hours = day * 24.0 + g.tod;
     w.rolledDay = day;
     // the weather here, from the regional field: walking (or the wind) carries you into and out of showers
-    const WxSample here = WxField(g.pos.x, g.pos.z, w.hours);
+    WxSample here = WxField(g.pos.x, g.pos.z, w.hours);
+    {   // 0.12.6 seasons: hot spells only in summer; greyer skies in autumn and winter
+        float sw[4]; SeasonWeights(w.hours, sw);
+        here.heat *= sw[1] + 0.3f * sw[0];
+        here.cover = clampf(here.cover + 0.22f * sw[2] + 0.16f * sw[3], 0.f, 1.f);
+    }
     float want = g.set.dusk || g_covOverride >= 0.f ? 0.f : here.rain * (0.55f + 0.45f * here.rain);
     if (g_rainOverride >= 0.f) want = g_rainOverride;
     w.rain += clampf(want - w.rain, -dh * 6.f, dh * 6.f);
@@ -415,6 +444,11 @@ static void UpdateWeather(float dh)
     if (dh > 0.5f) w.snowFall = fallWant;
     if (w.snowFall > 0.02f) w.snow = std::min(1.f, w.snow + dh * 1.4f * w.snowFall);   // a white cover in ~45 game minutes
     else w.snow = std::max(0.f, w.snow - dh * (0.04f + 0.06f * std::max(0.f, w.temp)));  // melts slowly above freezing
+    {   // 0.12.6: in winter an old snow cover lies on the cold ground all season (melts in a thaw and in spring)
+        float sw[4]; SeasonWeights(w.hours, sw);
+        const float floorS = sw[3] * 0.55f * smooth01((3.f - w.temp) / 4.f);
+        if (w.snow < floorS) w.snow = std::min(floorS, w.snow + std::max(dh, 0.f) * 0.5f + (dh > 0.5f ? 1.f : 0.f));
+    }
     if (g_snowOverride >= 0.f) { w.snow = std::min(1.f, g_snowOverride * 1.5f); w.snowFall = g_snowOverride; }
     // harsh snow: now and then in a heavy snowfall the wind picks up into a blizzard
     const float bz = smooth01((WxSmoothNoise(w.hours, 1.3, 37u) - 0.55f) / 0.2f) * smooth01((w.snowFall - 0.45f) / 0.3f);
@@ -484,7 +518,7 @@ static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
-    X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
+    X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(season, i) X(seasonLen, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
     X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i) X(volMaster, f) X(volAmb, f) X(volSfx, f) X(volVoice, f) X(preset, i) X(dof, i) X(dusk, i) X(look, i) X(sharpen, i) X(grain, i) \
     X(vignette, i) X(upscale, i) X(ssr, i) X(tonemap, i) X(farShadows, i) X(contactSh, i) X(rtgi, i) X(heatHaze, i) X(dither, i) X(volFog, i) X(scatterAtm, i) X(frameGen, i) X(texQ, i)
 static void ApplyPresetExtras(Settings& s, int p);
@@ -580,7 +614,7 @@ static void LoadSettings()
     std::fclose(f);
     if (!v2) return;   // old 0.1.x file: start from the new defaults
     s.resScale = std::clamp(s.resScale, 0, 2); s.lod = std::clamp(s.lod, 0, 2); s.shadows = std::clamp(s.shadows, 0, 3); s.aa = std::clamp(s.aa, 0, 4);
-    s.fps = std::clamp(s.fps, 0, 2); s.view = std::clamp(s.view, 0, 3); s.dayLen = std::clamp(s.dayLen, 0, 3); s.startTime = std::clamp(s.startTime, 0, 3);
+    s.fps = std::clamp(s.fps, 0, 2); s.view = std::clamp(s.view, 0, 3); s.dayLen = std::clamp(s.dayLen, 0, 3); s.startTime = std::clamp(s.startTime, 0, 3); s.season = std::clamp(s.season, 0, 4); s.seasonLen = std::clamp(s.seasonLen, 0, 2);
     s.anim = std::clamp(s.anim, 0, 1); s.grassQ = std::clamp(s.grassQ, 0, 4); s.grassDist = std::clamp(s.grassDist, 0, 3); s.rays = std::clamp(s.rays, 0, 2);
     if (ver < 3 && s.clouds == 1) s.clouds = 2;   // 0.3.0 had an on/off toggle; "on" becomes HIGH volumetric
     s.clouds = std::clamp(s.clouds, 0, 3); s.preset = std::clamp(s.preset, 0, 5); s.dof = std::clamp(s.dof, 0, 2); s.dusk = std::clamp(s.dusk, 0, 1); s.look = std::clamp(s.look, 0, 3); s.sharpen = std::clamp(s.sharpen, 0, 1); s.grain = std::clamp(s.grain, 0, 1);
@@ -973,6 +1007,19 @@ static void DrawCloudShadow(const V3& eye)
     glBindVertexArray(0);
     glActiveTexture(GL_TEXTURE0);
     g.cloudShOk = true;
+    // 0.12.6: is the sun behind a cloud where the player stands? Read that one texel back now and then (about once a
+    // second); the shadows fade out smoothly while a cloud covers the sun and come back when it passes
+    if ((g.cloudShReads++ & 15) == 0) {
+        const V3 L = norm(g.env.sun);
+        const float ly = std::max(L.y, 0.08f);
+        const float qx = g.pos.x + L.x * (1000.f - g.pos.y) / ly, qz = g.pos.z + L.z * (1000.f - g.pos.y) / ly;
+        const int px = (int)(((qx - g.cloudShX) / kCloudShSize + 0.5f) * kCloudShRes), py = (int)(((qz - g.cloudShZ) / kCloudShSize + 0.5f) * kCloudShRes);
+        if (px >= 0 && py >= 0 && px < kCloudShRes && py < kCloudShRes) {
+            uint8_t pix[4] = { 255, 255, 255, 255 };
+            glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+            g.sunLitT = pix[0] / 255.f;
+        }
+    }
 }
 // reduced-resolution target for the volumetric cloud pass (1/2 of the scene on HIGH, 1/3 on LOW)
 static void EnsureCloudTarget()
@@ -1453,7 +1500,8 @@ static void ComputeEnv(float tod)
 {
     App::Env& e = g.env;
     const float h = (tod / 24.f) * 2.f * PI - PI;        // 0 at noon
-    const float tilt = rad(32.f);
+    float sw[4]; SeasonWeights(g.wx.hours, sw);   // 0.12.6: low winter sun, high summer sun
+    const float tilt = rad(32.f - 4.f * sw[1] + 7.f * sw[2] + 16.f * sw[3] + 3.f * sw[0]);
     e.sun = norm(V3(-std::sin(h), std::cos(h) * std::cos(tilt), std::cos(h) * std::sin(tilt)) + V3(0, 0.04f, 0));
     e.moon = norm(V3(std::sin(h) * 0.9f, -std::cos(h) * std::cos(tilt) + 0.08f, -std::cos(h) * std::sin(tilt) + 0.2f));
     const float el = e.sun.y;
@@ -1491,6 +1539,24 @@ static void ComputeEnv(float tod)
         e.fog = mixc(e.fog, grey * 1.2f, r * 0.85f);
         e.zenith = mixc(e.zenith, grey * 0.8f, r * 0.85f);
     }
+    // 0.12.6 seasons: autumn haze is warm and brownish (Docs reference: the grey-gold autumn horizon), winter air
+    // is cold, pale and blue-grey, spring is clear and fresh
+    if (sw[2] > 0.f || sw[3] > 0.f || sw[0] > 0.f) {
+        const float b = 0.25f + 0.75f * e.day;
+        const float lum = (e.fog.x + e.fog.y + e.fog.z) / 3.f;
+        e.fog = mixc(e.fog, V3(1.06f, 0.98f, 0.84f) * lum, 0.45f * sw[2] * b);
+        e.fog = mixc(e.fog, V3(0.94f, 0.99f, 1.08f) * lum * 1.08f, 0.55f * sw[3] * b);
+        e.sky = mixc(e.sky, V3(e.sky.x * 1.04f, e.sky.y * 0.99f, e.sky.z * 0.90f), 0.6f * sw[2]);
+        e.sky = mixc(e.sky, V3((e.sky.x + e.sky.y + e.sky.z) / 3.f * 0.95f, (e.sky.x + e.sky.y + e.sky.z) / 3.f, (e.sky.x + e.sky.y + e.sky.z) / 3.f * 1.08f), 0.4f * sw[3]);
+        e.gnd = mixc(e.gnd, V3(0.17f, 0.13f, 0.08f) * e.day, 0.5f * sw[2]);
+        e.gnd = mixc(e.gnd, V3(0.18f, 0.18f, 0.19f) * e.day, 0.45f * sw[3]);
+        const V3 lt = V3(1, 1, 1) + (V3(1.04f, 0.97f, 0.86f) - V3(1, 1, 1)) * sw[2] + (V3(0.95f, 0.98f, 1.06f) - V3(1, 1, 1)) * sw[3];
+        e.lightCol = V3(e.lightCol.x * lt.x, e.lightCol.y * lt.y, e.lightCol.z * lt.z);
+    }
+    // 0.12.6: shadows weaken as the sky clouds over (soft and faint under a grey sky, Docs reference
+    // what-does-the-exclamation-on-the-hud-mean-*.jpg) and fade while a passing cloud hides the sun
+    e.shadowW *= 1.f - 0.75f * smooth01((g.wx.cov - 0.30f) / 0.55f);
+    e.shadowW *= 0.18f + 0.82f * clampf(g.sunLit, 0.f, 1.f);
     // foggy day (0.10.0, Docs reference photo i-spent-the-day-updating-the-fog-in-my-horror-road-trip-v0-*.png): by
     // day the air keeps a soft warm grey-mauve haze (sRGB ~172,164,164 sky, ~163,154,154 fog over the fields), the light
     // is muted and the colours of the land wash out with distance. A light haze always, a thick bank in FOG weather,
@@ -1597,6 +1663,12 @@ static void SetLightUniforms(GLuint p, const View& v, const M4& lightVP, bool st
     glUniformMatrix4fv(glGetUniformLocation(p, "uVP"), 1, GL_FALSE, v.vp.m);
     glUniform1f(glGetUniformLocation(p, "uShadowOn"), g.shadowSize ? 1.f : 0.f);
     glUniform1f(glGetUniformLocation(p, "uShadowW"), studio ? 1.f : e.shadowW);
+    {   // 0.12.6 seasons (autumn, winter, spring)
+        float sw[4]; SeasonWeights(g.wx.hours, sw);
+        if (studio || !v.world) sw[2] = sw[3] = sw[0] = 0.f;
+        glUniform4f(glGetUniformLocation(p, "uSeason"), sw[2], sw[3], sw[0], 0.f);
+        scatter::seasonU[0] = sw[2]; scatter::seasonU[1] = sw[3]; scatter::seasonU[2] = sw[0];
+    }
     glUniform1f(glGetUniformLocation(p, "uShadowTexel"), g.shadowSize ? 1.f / g.shadowSize : 0.f);
     glUniform1i(glGetUniformLocation(p, "uShadowTaps"), g.set.shadows >= 2 ? 9 : 1);
     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g.shadowTex);
@@ -2928,6 +3000,7 @@ static void UpdateGame(float dt)
     BuildWxTex(false);
     g.skyTime += dt;
     g.cloudClock += dt * (5.0 + 2.2 * g.wx.wind + 3.0 * g.wx.blizzard);
+    g.sunLit += (g.sunLitT - g.sunLit) * std::min(1.f, dt * 0.9f);   // shadows fade over ~1-2 s as a cloud crosses the sun
     ComputeEnv(g.tod);
     // joystick value (screen up = forward)
     float jx = g.joyX, jy = -g.joyY;
@@ -3395,6 +3468,8 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "SHOW FPS", R_TOGGLE, &s.showFps, nullptr, {} });
         r.push_back({ "ALWAYS DUSK (MISTY MOON)", R_TOGGLE, &s.dusk, nullptr, {} });
         r.push_back({ "DAY LENGTH", R_CHOICE, &s.dayLen, nullptr, { "12 MIN", "24 MIN", "48 MIN", "96 MIN" } });
+        r.push_back({ "SEASON", R_CHOICE, &s.season, nullptr, { "CHANGING", "SPRING", "SUMMER", "AUTUMN", "WINTER" } });
+        r.push_back({ "SEASON LENGTH", R_CHOICE, &s.seasonLen, nullptr, { "3 DAYS", "7 DAYS", "14 DAYS" } });
         r.push_back({ "NEW GAME STARTS AT", R_CHOICE, &s.startTime, nullptr, { "MORNING", "NOON", "EVENING", "NIGHT" } });
         r.push_back({ "RUN ANIMATION", R_CHOICE, &s.anim, nullptr, { "PROCEDURAL", "MOCAP" } });
     }
@@ -3651,7 +3726,8 @@ static void DrawPause(App& a)
         char b[160];
         const int day = (int)(a.wx.hours / 24.0) + 1;
         const int hh = (int)a.tod, mm = (int)((a.tod - hh) * 60.f);
-        std::snprintf(b, sizeof b, "DAY %d   |   %02d:%02d   |   %s", day, hh, mm, kRoster[a.charIndex].name);
+        static const char* kSeasonName[4] = { "SPRING", "SUMMER", "AUTUMN", "WINTER" };
+        std::snprintf(b, sizeof b, "DAY %d   |   %s   |   %02d:%02d   |   %s", day, kSeasonName[SeasonNow(a.wx.hours)], hh, mm, kRoster[a.charIndex].name);
         u.RectF({ 0, u.H - 92 * S, u.W, 1 * S }, rgba(255, 255, 255, 40));
         u.Text(60 * S, u.H - 66 * S, 28 * S, b, rgba(225, 225, 225, 235));
     }
@@ -3766,9 +3842,50 @@ static void DrawRadar(App& a)
         const float px = a.radarCx + mx, py = a.radarCy + my, r = 11 * S;
         u.Tri(px, py - r, px + r, py, px, py + r, kAccent); u.Tri(px, py - r, px, py + r, px - r, py, kAccent);
     }
-    // north marker (world -Z) on the rim
-    auto n = toScr(V3(0, 0, -1));
-    u.Text(a.radarCx + n.first * a.radarR * 0.80f, a.radarCy + n.second * a.radarR * 0.80f - 15 * S, 26 * S, "N", kWhite, 1);
+    // compass letters on the rim: north (world -Z), east (+X), south (+Z), west (-X)
+    static const struct { V3 d; const char* t; } kCard[4] = { { V3(0, 0, -1), "N" }, { V3(1, 0, 0), "E" }, { V3(0, 0, 1), "S" }, { V3(-1, 0, 0), "W" } };
+    for (const auto& c : kCard) {
+        auto n = toScr(c.d);
+        u.Text(a.radarCx + n.first * a.radarR * 0.80f, a.radarCy + n.second * a.radarR * 0.80f - 15 * S, 26 * S, c.t, c.t[0] == 'N' ? kWhite : rgba(235, 235, 235, 200), 1);
+    }
+}
+
+// 0.12.6: compass strip at the top of the screen (DayZ style): bearings every 15 degrees, the cardinal and
+// intercardinal letters, small ticks every 5 degrees, a red mark at the centre for where the camera looks.
+// Semi-transparent white like the rest of the HUD, a little below the top edge, fading out toward its ends.
+static void DrawCompass(App& a)
+{
+    UI& u = a.ui; const float S = u.S;
+    const V3 f(std::sin(a.camYaw), 0, std::cos(a.camYaw));
+    float head = std::atan2(f.x, -f.z) * 180.f / PI;   // 0 = north (-Z), 90 = east (+X)
+    if (head < 0) head += 360.f;
+    const float cx = u.W * 0.5f, top = 58 * S;
+    const float halfW = std::min(u.W * 0.24f, 430 * S), span = 75.f;   // degrees each side
+    const float ppd = halfW / span;
+    auto alphaAt = [&](float x) { const float t = std::fabs(x - cx) / halfW; return clampf((1.f - t) / 0.35f, 0.f, 1.f); };
+    for (int d = -90; d <= 450; d += 5) {
+        float rel = (float)d - head;
+        while (rel > 180.f) rel -= 360.f;
+        while (rel < -180.f) rel += 360.f;
+        if (std::fabs(rel) > span) continue;
+        const int b = ((d % 360) + 360) % 360;
+        if (d < 0 || d >= 360) continue;   // each bearing once
+        const float x = cx + rel * ppd;
+        const float al = alphaAt(x);
+        if (al <= 0.01f) continue;
+        const char* card = b == 0 ? "N" : b == 45 ? "NE" : b == 90 ? "E" : b == 135 ? "SE" : b == 180 ? "S" : b == 225 ? "SW" : b == 270 ? "W" : b == 315 ? "NW" : nullptr;
+        if (card) {
+            const float sz = (b % 90 == 0 ? 42.f : 34.f) * S;
+            u.Text(x, top - sz * 0.10f, sz, card, rgba(255, 255, 255, (uint8_t)(235 * al)), 1);
+        } else if (b % 15 == 0) {
+            char t[8]; std::snprintf(t, sizeof t, "%d", b);
+            u.Text(x, top + 4 * S, 27 * S, t, rgba(255, 255, 255, (uint8_t)(200 * al)), 1);
+        } else {
+            u.RectF({ x - 1.2f * S, top + 12 * S, 2.4f * S, 12 * S }, rgba(255, 255, 255, (uint8_t)(150 * al)));
+        }
+    }
+    // centre mark (red) just above the numbers
+    u.RectF({ cx - 2 * S, top - 12 * S, 4 * S, 16 * S }, rgba(225, 40, 32, 235));
 }
 
 // ---- waypoint
@@ -3987,6 +4104,7 @@ static void DrawHud(App& a)
         else { a.camPitch = clampf(a.camPitch + rad(8.f), a.dive ? rad(-68.f) : rad(-30.f), rad(65.f)); }
     }
     DrawRadar(a);
+    DrawCompass(a);
     if (!a.dead && u.Tapped({ a.radarCx - a.radarR, a.radarCy - a.radarR, 2 * a.radarR, 2 * a.radarR })) OpenMap();
     DrawWaypointHud(a);
 
