@@ -49,7 +49,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.0";
+static const char* kVersion = "v0.12.1";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -2290,6 +2290,23 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE); glDisable(GL_BLEND);
     }
+    if (v.world && underCam && g.waterIdx) {   // 0.12.1: diving: the sea surface seen from below (Snell's window with the sun)
+        glDisable(GL_CULL_FACE); glDepthMask(GL_FALSE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+        glUseProgram(g.progWater);
+        SetLightUniforms(g.progWater, v, lightVP, false);
+        const App::Env& e = g.env;
+        glUniform3f(glGetUniformLocation(g.progWater, "uZenith"), e.zenith.x, e.zenith.y, e.zenith.z);
+        glUniform3f(glGetUniformLocation(g.progWater, "uSunDir"), e.sun.x, e.sun.y, e.sun.z);   // the sun itself (not the moon light)
+        glUniform1f(glGetUniformLocation(g.progWater, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
+        glUniform1f(glGetUniformLocation(g.progWater, "uRain"), g.wx.rain);
+        BindRiverTex(g.progWater);
+        glUniform1f(glGetUniformLocation(g.progWater, "uRadius"), v.farZ * 0.97f);
+        glBindVertexArray(g.waterVao);
+        glDrawElements(GL_TRIANGLES, g.waterIdx, GL_UNSIGNED_INT, nullptr);
+        glBindVertexArray(0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); glDepthMask(GL_TRUE);
+    }
 
     if (g.sceneSamples) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g.msFbo);
@@ -2759,7 +2776,12 @@ static void UpdateGame(float dt)
     AnimState& as = g.animState;
 
     g.camYaw -= g.lookDX * sens;
-    g.camPitch = clampf(g.camPitch + g.lookDY * sens * invY, g.fpp ? rad(-70.f) : rad(-30.f), g.fpp ? rad(75.f) : rad(65.f));
+    {   // 0.12.1: while diving the camera can look far up (the surface, Snell's window, the sun); eases back after
+        static float lo = rad(-30.f);
+        const float want = g.dive ? rad(-68.f) : rad(-30.f);
+        lo = want < lo ? want : lo + (want - lo) * clampf(dt * 3.f, 0.f, 1.f);
+        g.camPitch = clampf(g.camPitch + g.lookDY * sens * invY, g.fpp ? rad(-70.f) : lo, g.fpp ? rad(75.f) : rad(65.f));
+    }
     const V3 fg(std::sin(g.camYaw), 0, std::cos(g.camYaw));
     const V3 rg(-fg.z, 0, fg.x);
     V3 dir = fg * jy + rg * jx;
@@ -3802,7 +3824,7 @@ static void DrawHud(App& a)
     if (iconBtn(a.hudCam, a.fpp ? 16 : 17)) {   // switch first / third person
         a.fpp = !a.fpp;
         if (a.fpp) a.camPitch = clampf(a.camPitch - rad(8.f), rad(-70.f), rad(75.f));
-        else { a.camPitch = clampf(a.camPitch + rad(8.f), rad(-30.f), rad(65.f)); }
+        else { a.camPitch = clampf(a.camPitch + rad(8.f), a.dive ? rad(-68.f) : rad(-30.f), rad(65.f)); }
     }
     DrawRadar(a);
     if (!a.dead && u.Tapped({ a.radarCx - a.radarR, a.radarCy - a.radarR, 2 * a.radarR, 2 * a.radarR })) OpenMap();

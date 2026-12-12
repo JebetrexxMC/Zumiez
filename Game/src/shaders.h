@@ -373,6 +373,12 @@ void main() {
     float c = cos(iB.x), s = sin(iB.x);
     p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
     vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y, -s * aNrm.x + c * aNrm.z);
+    if (iB.y > 500.0) {   // 0.12.1 rocks: leaned along the slope (a shear by the packed ground gradient), so they lie on the mountain side
+        float v = iB.y - 1000.0, qx = floor(v / 256.0), qz = v - qx * 256.0;
+        vec2 gr = (vec2(qx, qz) / 255.0 - 0.5) * 2.0;
+        p.y += dot(gr, p.xz);
+        n = normalize(vec3(n.x - gr.x * n.y, n.y, n.z - gr.y * n.y));
+    }
     float d = length(iA.xz - uEye.xz);
     float f = 1.0 - smoothstep(uFar * 0.82, uFar, d);
     vec3 wp = iA.xyz + p * (iA.w * f);
@@ -723,17 +729,24 @@ void main() {
         // seen from below: Snell's window - straight up you see the bright sky and the sun through the rippled
         // surface, beyond the critical angle (48.6 deg) the surface is a mirror of the dark water below
         vec3 I = -V;                                   // camera -> surface, pointing up
-        vec3 Nd = -N;                                  // normal facing the camera
-        vec3 T = refract(I, -Nd, 1.0 / 1.333);         // water -> air
-        float win = smoothstep(0.62, 0.70, I.y + dot(sl, sl) * 0.0);
-        vec3 col;
+        vec3 Nd = -normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.7));   // normal facing the camera (ripples softened: no holes in the window)
+        vec3 T = refract(I, Nd, 1.333);               // water -> air (0.12.1: normal facing the ray, n1/n2 = 1.333)
+        float win = smoothstep(0.62, 0.72, I.y) * (dot(T, T) > 0.0 ? smoothstep(0.0, 0.12, T.y) : 0.0);
+        vec3 col; vec3 sunC = vec3(0.0);
         if (dot(T, T) > 0.0 && win > 0.0) {
             vec3 skyU = mix(uFogCol, uZenith, smoothstep(0.0, 0.5, T.y)) * 1.6;
-            float sunU = pow(max(dot(normalize(T), L), 0.0), 300.0) * 25.0 + pow(max(dot(normalize(T), L), 0.0), 12.0) * 0.6;
-            col = (skyU + uSunCol * sunU * step(0.0, L.y)) * win + uUnderCol * (1.0 - win);
+            col = skyU * win + uUnderCol * (1.0 - win);
+            // 0.12.1: the sun seen through the surface: a bright disk (wobbling with the ripples), a wide glow around it
+            float sd = max(dot(normalize(T), L), 0.0);
+            float sunU = smoothstep(0.99955, 0.99985, sd) * 30.0 + pow(sd, 400.0) * 5.0 + pow(sd, 60.0) * 0.9 + pow(sd, 8.0) * 0.15;
+            float up = smoothstep(-0.02, 0.06, L.y);
+            sunC = uSunCol * sunU * up * win;
         } else col = uUnderCol * 0.8;
         col += uUnderCol * 0.6 * (1.0 - win);
-        oCol = vec4(finish(col, vWPos), 1.0);
+        vec3 o = finish(col, vWPos);
+        // the sun shines through the murk: dimmed by the water between you and the surface, but far less than the sky
+        o = 1.0 - (1.0 - o) * exp(-sunC * exp(-length(vWPos - uCamPos) * 0.03));   // soft add in display space
+        oCol = vec4(o, 1.0);
         return;
     }
     vec3 R = reflect(-V, N); R.y = abs(R.y);
@@ -1589,16 +1602,16 @@ void main() {
         c += uRayCol * acc * uRays * (0.6 + 0.4 / (1.0 + r * 6.0));
     }
     if (uFlare > 0.001) c += lensFlare(vUV, uSunUV, uTexel.y / uTexel.x) * uRayCol * uFlare;
-    if (uBlur > 0.001) {   // pause menu background: wide, soft blur from the mip chain, darkened
+    if (uBlur > 0.001) {   // pause menu background: 0.12.1 just a light blur (was a wide mip-4 smear), a little darker
         vec3 bl = vec3(0.0); float wsum = 0.0;
-        for (int i = 0; i < 16; ++i) {
-            float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 16.0) * 0.035;
+        for (int i = 0; i < 12; ++i) {
+            float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 12.0) * 0.0045;
             vec2 o = vec2(cos(a) * uTexel.x / uTexel.y, sin(a)) * r;
-            float wt = 1.0 - r / 0.04;
-            bl += textureLod(uScene, vUV + o, 4.0).rgb * wt; wsum += wt;
+            float wt = 1.0 - r / 0.006;
+            bl += textureLod(uScene, vUV + o, 1.0).rgb * wt; wsum += wt;
         }
         bl /= wsum;
-        c = mix(c, bl * 0.42, uBlur);
+        c = mix(c, bl * 0.62, uBlur);
     }
     if (uGrade > 0.0) {   // moody misty dusk (Docs reference photo): almost colourless, cold grey-green, lifted blacks
         float l = lum(c);

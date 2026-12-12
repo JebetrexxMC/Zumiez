@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.12.0** (versionCode 13). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.12.1** (versionCode 14). Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -289,4 +289,10 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - PERFORMANCE preset: res 100%, perf.scale ignored and adaptive/thermal scale drops skipped for preset 0.
 - Removed: color LUT (BuildLut, applyLut, uLut), wind sway on trees/bushes/flowers (uWindV). Settings file version 6 adds texQ.
 - Harness: `settings`, `game` modes verified; /tmp/mt map test tool (see session) for the preview.
+
+## 0.12.1 (underwater sun, rocks on slopes, light pause blur)
+- The sea surface is drawn from below too (it used to sit inside the above-water sky block). kWaterFS under-path: refract(I, Nd, 1.333) with Nd facing the ray (the old call had the normal and the index ratio inverted, so the sun never showed); ripples softened for the refraction; sun disk + glow added in display space. Third-person pitch can reach -68 deg while g.dive (eases back to -30 after).
+- Rocks: kTreeVS treats iB.y > 500 as a packed ground gradient (1000 + qx*256 + qz, 0..255 -> -1..1) and shears the rock along it (75% of the slope, max 0.95). scatter.inl places the base plane on the lowest ground under two rings of samples. Trees still pass their (now unused) sway < 1 in iB.y.
+- Pause blur: 12 taps, radius 0.0045, mip 1, darken 0.62 (was mip 4, radius 0.035, 0.42).
+- Harness: `rocks121` (steep slope rocks + pause), `under` now also shoots toward the refracted sun.
 

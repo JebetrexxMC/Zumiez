@@ -42,7 +42,7 @@ javac --release 8 -nowarn -cp "$PLATFORM_JAR" -d "$OUT/classes" java/com/jebetre
 cat > "$OUT/AndroidManifest.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.jebetrexxmc.zumiez" android:versionCode="13" android:versionName="0.12.0">
+    package="com.jebetrexxmc.zumiez" android:versionCode="14" android:versionName="0.12.1">
     <uses-sdk android:minSdkVersion="$MIN_SDK" android:targetSdkVersion="34" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <application android:label="Zumiez" android:hasCode="true" android:resizeableActivity="true" android:allowBackup="false"

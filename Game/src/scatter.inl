@@ -601,17 +601,36 @@ static void BuildTile(int L, Tile& t)
             float sc2 = sc;
             int var = std::min(11, (int)(r() * 12.f));   // stones / rocks (3 scans x 4 shapes)
             if (smax > 1.5f && r() < 0.22f) { var = 12 + std::min(3, (int)(r() * 4.f)); sc2 = sc * (1.6f + 0.9f * r()); }   // big boulders
-            // sunk in a little, and settled on the lowest ground under its footprint (no gap on the downhill side)
-            static const float kRad[3] = { 0.62f, 0.50f, 0.49f };
+            // 0.12.1: rocks lean with the slope (the shader shears them by the ground gradient, up to 75% of it) and sit
+            // on the LOWEST ground under that tilted base (two rings of samples, full radius and half way in), so on
+            // steep mountain sides no edge hangs in the air; very big boulders stay off the steepest faces
+            static const float kRad[3] = { 0.66f, 0.52f, 0.52f };
+            if (var >= 12 && s > 1.0f) { var = std::min(11, (int)(r() * 12.f)); sc2 = sc; }
             const RockType& rt = kRockT[var];
-            const float yc = terrain::groundAt(x, z), yf = terrain::groundUnder(x, z, kRad[var % 3] * sc2 * std::max(rt.sx, rt.sz) * 0.8f);
-            const float y = std::min(yc, lerpf(yc, yf, 0.8f)) - sc2 * rt.sy * (0.06f + 0.04f * s);
+            const float R = kRad[var % 3] * sc2 * std::max(rt.sx, rt.sz);
+            const float yc = terrain::groundAt(x, z);
+            float gx = (terrain::groundAt(x + R, z) - terrain::groundAt(x - R, z)) / (2.f * R);
+            float gz = (terrain::groundAt(x, z + R) - terrain::groundAt(x, z - R)) / (2.f * R);
+            gx *= 0.75f; gz *= 0.75f;
+            { const float gl = std::sqrt(gx * gx + gz * gz); if (gl > 0.95f) { gx *= 0.95f / gl; gz *= 0.95f / gl; } }
+            const int qx = std::clamp((int)std::lround((gx * 0.5f + 0.5f) * 255.f), 0, 255), qz = std::clamp((int)std::lround((gz * 0.5f + 0.5f) * 255.f), 0, 255);
+            gx = ((float)qx / 255.f - 0.5f) * 2.f; gz = ((float)qz / 255.f - 0.5f) * 2.f;   // exactly what the shader decodes
+            float y = yc;
+            for (int k = 0; k < 16; ++k) {
+                const float a = (float)k * 0.392699f, ca = std::cos(a), sa = std::sin(a);
+                for (float f : { 1.f, 0.55f }) {
+                    const float dx = ca * R * f, dz = sa * R * f;
+                    y = std::min(y, terrain::groundAt(x + dx, z + dz) - (gx * dx + gz * dz));   // base plane through (x, y, z)
+                }
+            }
+            y -= sc2 * rt.sy * (0.05f + 0.03f * std::min(s, 1.f));
+            const float tiltCode = 1000.f + (float)(qx * 256 + qz);
             const float g = 0.48f + 0.2f * r();
             V3 tint = V3(g, g * 0.98f, g * 0.95f);
             if (rd < 9.f || h < 2.5f) tint = tint * 0.72f;                                         // wet river stones are darker
             if (h > 1.6f && rd > 9.f && r() < 0.4f) tint = Mix3(tint, V3(0.36f, 0.42f, 0.24f), 0.35f); // mossy
             Inst in = MakeInst(x, y, z, sc2, r() * 6.283f, 0.f, 0.8f + 0.35f * r(), tint * 1.25f, rd < 9.f ? 0.35f : 0.08f);
-            in.b[3] = (float)var;
+            in.b[3] = (float)var; in.b[1] = tiltCode;
             by[ROCK + var].push_back(in);
         });
     } else if (L == L_CORAL) {

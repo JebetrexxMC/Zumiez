@@ -169,6 +169,59 @@ int main(int argc, char** argv)
         g.camYaw = g.yaw + 0.8f; g.camPitch = rad(-2.f); g.camDist = 4.f; Frames(8, 0.033f); Shot("/tmp/z_under.png");
         g.camPitch = rad(-35.f); Frames(4, 0.033f); Shot("/tmp/z_under_up.png");
         g.camPitch = rad(25.f); Frames(4, 0.033f); Shot("/tmp/z_under_down.png");
+        {   // 0.12.1: look toward the sun from under the surface (the sun disk through Snell's window)
+            g.tod = 7.6f; Frames(4, 0.033f);
+            const V3 s = g.env.sun; const float hx = s.x / 1.33f, hz = s.z / 1.33f, ly = std::sqrt(std::max(0.05f, 1.f - hx * hx - hz * hz));
+            g.camYaw = std::atan2(-s.x, -s.z); g.camPitch = -std::min(rad(66.f), std::asin(ly) * 0.9f);   // toward the refracted sun
+            std::fprintf(stderr, "sun y %.2f refracted elev %.0f deg\n", s.y, std::asin(ly) * 57.3f);
+            Frames(6, 0.033f); Shot("/tmp/z_under_sun.png");
+            g.camYaw += PI; Frames(4, 0.033f); Shot("/tmp/z_under_sun2.png");
+        }
+    }
+    if (want("rocks121")) {   // 0.12.1: rocks on steep mountain sides (lean with the slope, no gaps) + light pause blur
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        // a steep scree slope: high and steep, nearest to the spawn
+        V3 best(0, 0, 0); float bs = -1;
+        for (float z = -600; z < 900; z += 6) for (float x = -150; x < 1300; x += 6) {
+            const float h = terrain::heightAt(x, z); if (h < 36.f || h > 55.f) continue;
+            const float sx = (terrain::heightAt(x + 4, z) - terrain::heightAt(x - 4, z)) / 8.f, sz = (terrain::heightAt(x, z + 4) - terrain::heightAt(x, z - 4)) / 8.f;
+            const float sl = std::sqrt(sx * sx + sz * sz); if (sl > 0.7f && sl < 1.1f && sl > bs) { bs = sl; best = V3(x, h, z); }
+        }
+        const float sx = terrain::heightAt(best.x + 4, best.z) - terrain::heightAt(best.x - 4, best.z), sz = terrain::heightAt(best.x, best.z + 4) - terrain::heightAt(best.x, best.z - 4);
+        const V3 down = norm(V3(-sx, 0, -sz));
+        const V3 p = best + down * 14.f;
+        std::fprintf(stderr, "rock slope at %.0f %.0f h %.1f slope %.2f\n", best.x, best.z, best.y, bs);
+        g.pos = V3(p.x, terrain::groundAt(p.x, p.z), p.z); g.tod = 10.5f;
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        const V3 side = V3(down.z, 0, -down.x);
+        g.yaw = std::atan2(-down.x, -down.z);
+        g.camYaw = std::atan2(side.x, side.z); g.camPitch = rad(4.f); g.camDist = 5.f; Frames(10, 0.033f); Shot("/tmp/z_rocks_side.png");
+        g.camYaw = std::atan2(-down.x, -down.z); g.camPitch = rad(-8.f); Frames(6, 0.033f); Shot("/tmp/z_rocks_up.png");
+        g.camYaw = std::atan2(-side.x, -side.z); g.camPitch = rad(4.f); Frames(6, 0.033f); Shot("/tmp/z_rocks_side2.png");
+        {   // the biggest tilted rock nearby: stand next to it and look at it across the slope
+            const scatter::Inst* bi = nullptr; float bsc = 0;
+            for (auto& kv : scatter::layers[scatter::L_ROCK].tiles) for (const scatter::Inst& i : kv.second.cpu) {
+                if (i.b[1] < 500.f) continue;
+                const float v = i.b[1] - 1000.f, qx = std::floor(v / 256.f), qz = v - qx * 256.f;
+                const float gl = std::hypot((qx / 255.f - 0.5f) * 2.f, (qz / 255.f - 0.5f) * 2.f);
+                const float d = std::hypot(i.a[0] - g.pos.x, i.a[2] - g.pos.z);
+                if (gl > 0.45f && d < 250.f && i.a[3] > bsc) { bsc = i.a[3]; bi = &i; }
+            }
+            if (bi) {
+                const float v = bi->b[1] - 1000.f, qx = std::floor(v / 256.f), qz = v - qx * 256.f;
+                const V3 gr = norm(V3((qx / 255.f - 0.5f) * 2.f, 0, (qz / 255.f - 0.5f) * 2.f));   // uphill
+                const V3 sd = V3(gr.z, 0, -gr.x);
+                std::fprintf(stderr, "tilted rock at %.0f %.0f scale %.2f kind %d\n", bi->a[0], bi->a[2], bi->a[3], (int)bi->b[3]);
+                const V3 q = V3(bi->a[0], 0, bi->a[2]) + sd * (bi->a[3] * 1.6f + 2.f);
+                g.pos = V3(q.x, terrain::groundAt(q.x, q.z), q.z);
+                StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ());
+                g.yaw = std::atan2(-sd.x, -sd.z); g.camYaw = std::atan2(-sd.x, -sd.z) + 0.5f; g.camPitch = rad(6.f); g.camDist = 5.f;
+                Frames(8, 0.033f); Shot("/tmp/z_rocks_close.png");
+                g.camYaw = std::atan2(-sd.x, -sd.z) - 0.5f; Frames(4, 0.033f); Shot("/tmp/z_rocks_close2.png");
+            }
+        }
+        g.screen = Screen::Pause; g.pauseSel = 0; Frames(12, 0.033f); Shot("/tmp/z_pause_121.png");
+        g.screen = Screen::Game;
     }
     if (want("hud")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;

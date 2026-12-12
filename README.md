@@ -30,6 +30,16 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.1
+
+![The sun seen from under the sea](Docs/screenshots/under_sun_0121.jpg)
+![A boulder lying on a steep mountain side](Docs/screenshots/rocks_slope_0121.jpg)
+![Pause menu with the lighter blur](Docs/screenshots/pause_0121.jpg)
+
+- Underwater sun: the sea surface is now drawn when you dive, so you see Snell's window with the sun shining through it (the light shafts are still there). The refraction maths was fixed, and while diving the camera can look much further up (68 degrees instead of 30).
+- Rocks on mountains no longer float: they lean with the slope and sit on the lowest ground under their whole footprint, so no side hangs in the air. Very big boulders stay off the steepest faces.
+- Pause menu: the background is only lightly blurred now (it used to be a heavy blur).
+
 ## What's new in 0.12.0
 
 ![The smaller island map](Docs/screenshots/map_0120.jpg)
