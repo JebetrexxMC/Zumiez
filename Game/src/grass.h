@@ -66,7 +66,32 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
     uint32_t seed = (uint32_t)tx * 73856093u ^ (uint32_t)tz * 19349663u ^ 0x9e3779b9u;
     auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (seed & 0xffffff) / 16777216.f; };
     for (int k = 0; k < count; ++k) {
-        const float lx = rnd() * kTile, lz = rnd() * kTile, rr = rnd(), rv = rnd(), rg = rnd();
+        // 0.12.8: natural, uneven grass. A spot is drawn, then kept with the local density, up to 4 tries, so the
+        // clumps gather where the ground is lush: big regions (lush meadow / sparse field), 4-6 m patches with gaps,
+        // and tight groups of tufts (part of the spots snap to a group centre in a 2.5 m cell). Hills are tuftier.
+        float lx = 0, lz = 0; bool keep = false;
+        for (int tr = 0; tr < 4 && !keep; ++tr) {
+            lx = rnd() * kTile; lz = rnd() * kTile;
+            const float wx0 = ox + lx, wz0 = oz + lz;
+            const float region = fbm(wx0 * 0.011f + 31.f, wz0 * 0.011f - 17.f, 2) * 0.5f + 0.5f;    // ~90 m
+            const float kind = fbm(wx0 * 0.02f - 53.f, wz0 * 0.02f + 11.f, 2) * 0.5f + 0.5f;      // clumpy or even
+            const float hill = clampf((H((int)(lx / kSpacing + 0.5f), (int)(lz / kSpacing + 0.5f)) - 18.f) / 60.f, 0.f, 1.f);
+            const float clumpy = clampf(0.25f + kind * 0.75f + hill * 0.35f, 0.f, 1.f);
+            if (rnd() < 0.55f * clumpy) {   // into a group: the centre of this 2.5 m cell, within ~0.8 m
+                const int cxI = (int)std::floor(wx0 / 2.5f), czI = (int)std::floor(wz0 / 2.5f);
+                const float gcx = (cxI + 0.2f + 0.6f * hash2(cxI, czI * 7 + 3)) * 2.5f, gcz = (czI + 0.2f + 0.6f * hash2(cxI * 5 + 1, czI)) * 2.5f;
+                const float a = rnd() * 6.2831853f, rad = std::sqrt(rnd()) * (0.35f + 0.5f * (1.f - clumpy));
+                lx = clampf(gcx + std::cos(a) * rad - ox, 0.f, kTile - 0.001f); lz = clampf(gcz + std::sin(a) * rad - oz, 0.f, kTile - 0.001f);
+            }
+            const float wx1 = ox + lx, wz1 = oz + lz;
+            const float blob = fbm(wx1 * 0.17f - 9.f, wz1 * 0.17f + 4.f, 2) * 0.5f + 0.5f;          // ~5 m patches
+            const float grp = hash2((int)std::floor(wx1 / 2.5f) * 3 + 1, (int)std::floor(wz1 / 2.5f) * 3 + 2);   // some groups missing
+            float dens = 0.22f + 0.78f * smooth01((region - 0.25f) / 0.45f);
+            dens *= 1.f - clumpy * 0.85f * (1.f - smooth01((blob - 0.36f) / 0.26f));
+            dens *= grp < 0.18f * clumpy ? 0.15f : 1.f;
+            keep = rnd() < clampf(dens * 1.15f, 0.f, 1.f);
+        }
+        const float rr = rnd(), rv = rnd(), rg = rnd();
         const float gx = lx / kSpacing, gz = lz / kSpacing;
         int i = (int)gx, j = (int)gz; if (i > G - 2) i = G - 2; if (j > G - 2) j = G - 2;
         const float fx = gx - i, fz = gz - j;
@@ -83,11 +108,13 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
                           || y + n1 * 0.8f + (rg - 0.5f) * 0.7f < 2.3f;   // sand beach / sea floor
         // patches: meadow patches grow tall seeded grass, between them short grass and some bare spots
         const float patch = fbm(wx * 0.045f + 7.f, wz * 0.045f - 3.f, 3) * 0.5f + 0.5f;
-        const float tallness = clampf(patch * 1.25f - 0.1f + (rv - 0.5f) * 0.55f, 0.f, 0.999f);
+        // flat fields: mostly short lawn with tall patches; hills and lush regions: taller, mixed tufts
+        const float hillT = clampf((y - 18.f) / 60.f, 0.f, 1.f) * 0.25f + clampf(slope / 0.1f, 0.f, 1.f) * 0.15f;
+        const float tallness = clampf(patch * 1.25f - 0.15f + hillT + (rv - 0.5f) * 0.65f + (keep ? 0.f : -0.3f), 0.f, 0.999f);
         // thinner grass in some spots: a smooth, light thinning (the old hard 70 % cut drew blocky bands / stripes)
         const float gn = fbm(wx * 0.07f - 2.f, wz * 0.07f + 5.f, 3);
         const float thin = clampf((-0.22f - gn) / 0.3f, 0.f, 1.f) * 0.4f;
-        const bool gap = rg < thin;
+        const bool gap = rg < thin || !keep;
         float* o = &out[(size_t)k * 6];
         o[0] = wx; o[1] = y; o[2] = wz;
         o[3] = (bare || gap) ? -1.f : (float)(int)(tallness * kVariants) + rr * 0.999f;

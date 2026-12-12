@@ -264,6 +264,21 @@ int main(int argc, char** argv)
         }
         g_seasonOverride = -1; g_covOverride = -1.f;
     }
+    if (want("fxpost128")) {   // 0.12.8: the same views with every shader FX preset (assets/Shaders), plus the grass spread
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.set.grassQ = 3; g.tod = 10.f; g.yaw = 0.8f;
+        g_seasonOverride = 1; g_covOverride = 0.3f; UpdateWeather(1.f);
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        char nm[64];
+        for (int v = 0; v < 2; ++v)
+            for (int pr = 0; pr <= 3; ++pr) {
+                g.set.fxPreset = pr; g.set.fxMix = 1.f;
+                g.camYaw = g.yaw + v * 2.4f; g.camPitch = rad(v == 0 ? -6.f : -16.f); g.camDist = 3.6f;
+                Frames(6, 0.033f);
+                std::snprintf(nm, sizeof nm, "/tmp/z_fx_%d_%d.png", v, pr); Shot(nm);
+            }
+        g_seasonOverride = -1; g_covOverride = -1.f;
+    }
     if (want("flower127")) {   // 0.12.7: close look at each photo flower kind, summer
         scatter::keepFlowerCpu = true;
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);

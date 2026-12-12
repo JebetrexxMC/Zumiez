@@ -50,7 +50,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.7";
+static const char* kVersion = "v0.12.8";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -97,6 +97,8 @@ struct Settings {
     int vignette = 1;      // 0 off, 1 subtle (natural lens fall-off), 2 medium
     int upscale = 1;       // render scale below 100%: 0 bilinear, 1 FSR 1.0 style (edge-adaptive upscale + sharpening)
     int frameGen = 0;      // 0 off, 1 2x: every other frame re-projected from the last one with depth (lag helper)
+    int fxPreset = 1;      // 0.12.8 shader FX preset (assets/Shaders): 0 off, 1 Zumiez, 2 Once Human, 3 Improved Visual
+    float fxMix = 1.f;     // 0.12.8 strength of the shader FX preset (0..1)
     int texQ = 3;          // 0.12.0 texture quality (all world + character textures): 0 64 px (PERFORMANCE), 1 128 (LOW), 2 256 (MEDIUM), 3 512 (HIGH), 4 1024 (ULTRA)
     int ssr = 1;           // screen-space reflections on water / puddles / wet ground: 0 off, 1 low, 2 high
     int tonemap = 0;       // 0 ACES, 1 filmic (Hable), 2 Reinhard
@@ -514,13 +516,14 @@ static bool LakeAt(float x, float z)
 #include "birds.inl"
 static float ViewDistance();
 #include "scatter.inl"
+#include "fx.inl"
 static std::string DataPath(const char* f) { return g.dataDir + "/" + f; }
 
 // settings.txt: one "key value" per line (unknown keys are ignored, missing keys keep their defaults)
 #define ZSET_FIELDS(X) X(resScale, i) X(lod, i) X(shadows, i) X(aa, i) X(fps, i) X(vsync, i) X(view, i) X(bright, f) X(contrast, f) X(sat, f) \
     X(sens, f) X(invertY, i) X(joySize, f) X(leftHanded, i) X(fppDefault, i) X(shoulder, i) X(headBob, i) X(dayLen, i) X(startTime, i) X(season, i) X(seasonLen, i) X(clouds, i) X(fov, f) X(showFps, i) X(anim, i) \
     X(grassQ, i) X(grassDist, i) X(rays, i) X(dynPerf, i) X(volMaster, f) X(volAmb, f) X(volSfx, f) X(volVoice, f) X(preset, i) X(dof, i) X(dusk, i) X(look, i) X(sharpen, i) X(grain, i) \
-    X(vignette, i) X(upscale, i) X(ssr, i) X(tonemap, i) X(farShadows, i) X(contactSh, i) X(rtgi, i) X(heatHaze, i) X(dither, i) X(volFog, i) X(scatterAtm, i) X(frameGen, i) X(texQ, i)
+    X(vignette, i) X(upscale, i) X(ssr, i) X(tonemap, i) X(farShadows, i) X(contactSh, i) X(rtgi, i) X(heatHaze, i) X(dither, i) X(volFog, i) X(scatterAtm, i) X(frameGen, i) X(texQ, i) X(fxPreset, i) X(fxMix, f)
 static void ApplyPresetExtras(Settings& s, int p);
 static void ApplyPreset(Settings& s, int p);
 static void SaveSettings();
@@ -622,6 +625,7 @@ static void LoadSettings()
     s.farShadows = std::clamp(s.farShadows, 0, 1); s.contactSh = std::clamp(s.contactSh, 0, 1); s.rtgi = std::clamp(s.rtgi, 0, 2);
     s.heatHaze = std::clamp(s.heatHaze, 0, 1); s.dither = std::clamp(s.dither, 0, 1); s.volFog = std::clamp(s.volFog, 0, 2); s.scatterAtm = std::clamp(s.scatterAtm, 0, 1); s.frameGen = std::clamp(s.frameGen, 0, 1);
     s.texQ = std::clamp(s.texQ, 0, 4);
+    s.fxPreset = std::clamp(s.fxPreset, 0, 3); s.fxMix = clampf(s.fxMix, 0.f, 1.f);
     if (ver < 6) s.texQ = s.preset <= 4 ? s.preset : 3;   // 0.12.0: texture tiers follow the preset
     if (ver < 5) {   // 0.11.0 settings: start from the preset's values for the new effects
         ApplyPresetExtras(s, s.preset <= 4 ? s.preset : 3);
@@ -2583,8 +2587,13 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glBindFramebuffer(GL_FRAMEBUFFER, g.postFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.postTex, 0);
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, keepPost ? g.postFbo : 0);
-    if (keepPost) glViewport(0, 0, g.postW, g.postH); else glViewport(0, 0, g.W, g.H);
+    // 0.12.8 FX build: with a shader FX preset the post pass draws into the FX input, then the .fx chain runs
+    const bool fxOn = v.world && !studio && !PerfMode() && g.set.fxMix > 0.01f && !(g.set.dynPerf && g.perf.level >= 2) && zfx::Active(g.set.fxPreset);
+    if (fxOn) { glBindFramebuffer(GL_FRAMEBUFFER, zfx::InputFbo(g.sceneW, g.sceneH)); glViewport(0, 0, g.sceneW, g.sceneH); }
+    else {
+        glBindFramebuffer(GL_FRAMEBUFFER, keepPost ? g.postFbo : 0);
+        if (keepPost) glViewport(0, 0, g.postW, g.postH); else glViewport(0, 0, g.W, g.H);
+    }
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
     glUseProgram(g.progPost);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g.sceneTex);
@@ -2697,6 +2706,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     }
     glBindVertexArray(g.emptyVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (fxOn) zfx::Run(keepPost ? g.postFbo : 0, keepPost ? g.postW : g.W, keepPost ? g.postH : g.H, g.set.fxMix, (float)std::fmod(g.skyTime, 1000.0));
     if (fsrOn) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, g.W, g.H);
@@ -3457,6 +3467,8 @@ static std::vector<Row> SettingsRows(Settings& s, int tab)
         r.push_back({ "TONE MAPPING", R_CHOICE, &s.tonemap, nullptr, { "ACES", "FILMIC", "REINHARD" } });
         r.push_back({ "VIGNETTE", R_CHOICE, &s.vignette, nullptr, { "OFF", "SUBTLE", "MEDIUM" } });
         r.push_back({ "FILTER LOOK", R_DROP, &s.look, nullptr, { "NATURAL", "CINEMATIC", "HORROR", "OPEN WORLD" } });
+        r.push_back({ "SHADER FX PRESET (.FX)", R_DROP, &s.fxPreset, nullptr, { "OFF", "ZUMIEZ", "ONCE HUMAN", "IMPROVED VISUAL" } });
+        r.push_back({ "SHADER FX STRENGTH", R_SLIDER, nullptr, &s.fxMix, {} });
         r.push_back({ "SHARPEN", R_TOGGLE, &s.sharpen, nullptr, {} });
         r.push_back({ "FILM GRAIN", R_TOGGLE, &s.grain, nullptr, {} });
         r.push_back({ "BRIGHTNESS", R_SLIDER, nullptr, &s.bright, {} });
@@ -3867,12 +3879,12 @@ static void DrawRadar(App& a)
 // Semi-transparent white like the rest of the HUD, a little below the top edge, fading out toward its ends.
 static void DrawCompass(App& a)
 {
-    UI& u = a.ui; const float S = u.S;
+    UI& u = a.ui; const float S = u.S * 0.74f;   // 0.12.8: about a quarter smaller
     const V3 f(std::sin(a.camYaw), 0, std::cos(a.camYaw));
     float head = std::atan2(f.x, -f.z) * 180.f / PI;   // 0 = north (-Z), 90 = east (+X)
     if (head < 0) head += 360.f;
-    const float cx = u.W * 0.5f, top = 58 * S;
-    const float halfW = std::min(u.W * 0.24f, 430 * S), span = 75.f;   // degrees each side
+    const float cx = u.W * 0.5f, top = 50 * u.S;
+    const float halfW = std::min(u.W * 0.19f, 430 * S), span = 75.f;   // degrees each side
     const float ppd = halfW / span;
     auto alphaAt = [&](float x) { const float t = std::fabs(x - cx) / halfW; return clampf((1.f - t) / 0.35f, 0.f, 1.f); };
     for (int d = -90; d <= 450; d += 5) {

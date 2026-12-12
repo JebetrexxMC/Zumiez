@@ -30,6 +30,16 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.8
+
+- **FX build: a `Shaders` folder full of .fx effects.** `Game/assets/Shaders/` now holds 50 `.fx` post effects that the game loads at runtime: Vibrance, LumaSharpen, Colourfulness, FilmicPass, DPX, Tint (Sepia), Levels, Tonemap, Clarity / Clarity2, AdaptiveSharpen, CAS, Unsharp, ImageSharpening, LocalContrast, AmbientLight, Bloom, MagicBloom, FakeHDR, Technicolor / Technicolor2, Curves, LiftGammaGain, Vignette, FilmGrain, Deband, Daltonize, ChromaticAberration and more. They are GLSL ES ports of the ReShade effects with the same uniform names (ReShade HLSL and FX11 / Direct3D 11 cannot run on Android OpenGL ES), see `Game/assets/Shaders/README.md`.
+- **ReShade presets load directly.** The uploaded Once Human preset and the "Reshade improved visual" preset are in `Shaders/Presets/` as their original `.ini` files; the game reads their technique list and values. New settings: SHADER FX PRESET (OFF / ZUMIEZ / ONCE HUMAN / IMPROVED VISUAL) and SHADER FX STRENGTH. Per-pixel effects are fused into shared passes (Once Human: 12 effects in 5 passes).
+- **Natural grass spread.** Grass is no longer evenly scattered: big lush and sparse regions, 4-6 m patches with open gaps, tight groups of tufts, mostly short lawn with tall patches on flat fields and taller, tuftier grass on hills.
+- **Smaller compass** strip at the top of the screen (about a quarter smaller).
+
+![Shader FX presets](Docs/screenshots/fx_presets_0128.jpg)
+![Shader FX presets, second view](Docs/screenshots/fx_presets2_0128.jpg)
+
 ## What's new in 0.12.7
 
 ![Photo grass clumps around the player](Docs/screenshots/grass_0127.jpg)
