@@ -178,6 +178,30 @@ int main(int argc, char** argv)
             g.camYaw += PI; Frames(4, 0.033f); Shot("/tmp/z_under_sun2.png");
         }
     }
+    if (want("shore123")) {   // 0.12.3: just under the surface near the shore, looking at the land and up at the sky
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        V3 best; float bd = 1e9f;
+        for (int a = 0; a < 72; ++a) for (float r = 20; r < 3000; r += 10) {
+            const float x = std::sin(a * 0.0873f) * r, z = std::cos(a * 0.0873f) * r;
+            if (terrain::groundAt(x, z) < -0.2f) { if (r < bd) { bd = r; best = V3(x, 0, z); } break; }
+        }
+        const V3 dir = norm(V3(best.x, 0, best.z));
+        V3 q = best + dir * 25.f;
+        for (int i = 0; i < 40 && terrain::groundAt(q.x, q.z) > -4.f; ++i) q = q + dir * 5.f;
+        g.pos = V3(q.x, -1.3f, q.z); g.yaw = std::atan2(dir.x, dir.z); g.swim = true; g.tod = 8.7f;
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        Frames(6, 0.033f);
+        g.dive = true; g.diveY = -2.f; g.pos.y = -2.f; g.breath = 0.5f;
+        std::fprintf(stderr, "shore123 at %.0f %.0f ground %.1f\n", q.x, q.z, terrain::groundAt(q.x, q.z));
+        const float land = std::atan2(-dir.x, -dir.z);
+        const float yaws[3] = { land, land + 1.2f, land + PI };
+        const float pitches[3] = { rad(-10.f), rad(-40.f), rad(-66.f) };
+        char nm[64];
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) {
+            g.camYaw = yaws[a]; g.camPitch = pitches[b]; g.camDist = 4.f; Frames(6, 0.033f);
+            std::snprintf(nm, sizeof nm, "/tmp/z_shore_%d%d.png", a, b); Shot(nm);
+        }
+    }
     if (want("rocks121")) {   // 0.12.1: rocks on steep mountain sides (lean with the slope, no gaps) + light pause blur
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         // a steep scree slope: high and steep, nearest to the spawn

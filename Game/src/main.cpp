@@ -49,7 +49,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.2";
+static const char* kVersion = "v0.12.3";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -2286,7 +2286,11 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glDisable(GL_CULL_FACE);
         glUseProgram(g.progUnderBg);   // full-screen triangle at the far plane: only where nothing was drawn
         glUniform3f(glGetUniformLocation(g.progUnderBg, "uCol"), tm(uc.x), tm(uc.y), tm(uc.z));
-        { const M4 inv = InverseGeneral(v.vp); glUniformMatrix4fv(glGetUniformLocation(g.progUnderBg, "uInvVP"), 1, GL_FALSE, inv.m); }
+        {   // 0.12.3: camera-relative (rotation only) so the ray stays exact at 16-bit precision too
+            M4 rot = v.view; rot.m[12] = rot.m[13] = rot.m[14] = 0.f;
+            const M4 inv = InverseGeneral(v.proj * rot);
+            glUniformMatrix4fv(glGetUniformLocation(g.progUnderBg, "uInvRot"), 1, GL_FALSE, inv.m);
+        }
         glBindVertexArray(g.emptyVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);

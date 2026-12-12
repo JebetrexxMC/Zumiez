@@ -737,16 +737,19 @@ void main() {
         // 0.12.1: inside Snell's window the surface is see-through: the real sky, clouds, sun, the shore and trees
         // (drawn behind it) show through, lightly tinted; beyond the critical angle it mirrors the dark water
         win = max(win * 0.6, smoothstep(0.30, 0.62, I.y));   // a generous window (the scene behind is not bent), up from ~18-38 deg
+        // 0.12.3: low over the horizon the surface no longer turns into a solid dark wall: the shore, hills and sky
+        // behind it stay faintly visible (they were near black / a flat blue-green from some angles)
+        float low = smoothstep(0.04, 0.30, I.y) * 0.55;
         vec3 col = mix(uUnderCol * 0.8, uUnderCol * 1.4 + vec3(0.02, 0.05, 0.06) * win, win);
         float sd = max(dot(I, L), 0.0);                       // the glow sits on the sky's own sun (no second sun)
         float up = smoothstep(-0.02, 0.06, L.y);
         vec3 sunW = mix(uSunCol, vec3(dot(uSunCol, vec3(0.3, 0.5, 0.2))), 0.7);   // a near-white glow (no red ring at a low sun)
         vec3 sunC = sunW * (pow(sd, 300.0) * 2.0 + pow(sd, 40.0) * 0.25) * up * win;
         float dw = length(vWPos - uCamPos);
-        float murk = 1.0 - exp(-dw * 0.025);                                       // far parts of the surface fade into the water
+        float murk = (1.0 - exp(-dw * 0.012)) * 0.80;                              // far parts of the surface fade into the water (0.12.3: lighter)
         vec3 o = finish(col, vWPos);
         o = 1.0 - (1.0 - o) * exp(-sunC * exp(-dw * 0.03));
-        float a = mix(1.0 - 0.68 * win, 1.0, murk);   // a third of the water colour stays on top
+        float a = mix(1.0 - 0.68 * max(win, low), 1.0, murk);   // a third of the water colour stays on top
         oCol = vec4(o, a);
         return;
     }
@@ -778,13 +781,15 @@ void main() {
 )";
 
 static const char* kUnderBgFS = R"(#version 300 es
-precision mediump float;
-uniform vec3 uCol; uniform mat4 uInvVP; in vec2 vNdc; out vec4 oCol;
+precision highp float;
+uniform vec3 uCol; uniform mat4 uInvRot; in vec2 vNdc; out vec4 oCol;
 void main() {
     // 0.12.1: only below the sea surface's horizon: upward the sky (with clouds) is drawn and seen through the surface
-    vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
-    vec3 dir = b.xyz / b.w - a.xyz / a.w;
-    if (dir.y > 0.0) discard;
+    // 0.12.3: highp + a camera-relative ray (inverse of projection * view rotation, no translation). The old mediump
+    // inverse view-projection broke down on phone GPUs (16-bit floats) and painted big dark blocks over the sky.
+    vec4 b = uInvRot * vec4(vNdc, 1.0, 1.0);
+    vec3 dir = normalize(b.xyz / b.w);
+    if (dir.y > 0.012) discard;   // a hair above eye level: no bright sliver of sky past the far edge of the sea surface
     oCol = vec4(uCol * (0.75 + 0.35 * clamp(vNdc.y * 0.5 + 0.5, 0.0, 1.0)), 0.0);
 }
 )";

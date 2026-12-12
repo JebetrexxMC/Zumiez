@@ -30,6 +30,15 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.3
+
+![Looking up from under the sea near the shore: no dark blocks over the sky](Docs/screenshots/under_sky_0123.jpg)
+![The hills on the shore seen from just under the surface](Docs/screenshots/under_shore_0123.jpg)
+
+- Fixed the dark square blocks over the sky when looking up from underwater. The underwater background shader worked out which way each pixel looks at low (16-bit) precision, and on phone GPUs that broke into big blocks of water colour painted over the sky. It now runs at full precision with a camera-relative ray.
+- The shore, hills and trees above the water no longer turn into a dark, near-black wall when seen from underwater at low angles: the sea surface stays a little see-through close to the horizon, and far parts of the surface are less murky.
+- No more thin bright line of sky at the horizon past the far edge of the sea surface while diving.
+
 ## What's new in 0.12.2
 
 ![Looking up from under the sea: sky, clouds and sun through the surface](Docs/screenshots/under_sky_0122.jpg)
