@@ -297,30 +297,63 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNrm;
 layout(location=2) in vec4 aCol;
 uniform mat4 uModel; uniform mat4 uVP; uniform mat4 uLightVP;
-out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos;
+out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos; out vec3 vOPos;
 void main() {
     vec4 wp = uModel * vec4(aPos, 1.0);
-    vWPos = wp.xyz; vN = mat3(uModel) * aNrm; vCol = aCol; vLPos = uLightVP * wp;
+    vWPos = wp.xyz; vN = mat3(uModel) * aNrm; vCol = aCol; vLPos = uLightVP * wp; vOPos = aPos;
     gl_Position = uVP * wp;
 }
 )";
+// 0.12.5: depth only (the backpack casts shadows); kShadowFS reads vUV
+static const char* kPropShadowVS = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uModel; uniform mat4 uVP;
+out vec2 vUV;
+void main() { vUV = vec2(0.0); gl_Position = uVP * (uModel * vec4(aPos, 1.0)); }
+)";
 static const char* kPropFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
-in vec3 vWPos; in vec3 vN; in vec4 vCol; in vec4 vLPos;
+in vec3 vWPos; in vec3 vN; in vec4 vCol; in vec4 vLPos; in vec3 vOPos;
 out vec4 oCol;
+float pHash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float pNoise(vec3 x) {
+    vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(pHash(i), pHash(i + vec3(1, 0, 0)), f.x), mix(pHash(i + vec3(0, 1, 0)), pHash(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(pHash(i + vec3(0, 0, 1)), pHash(i + vec3(1, 0, 1)), f.x), mix(pHash(i + vec3(0, 1, 1)), pHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
 void main() {
     ditherFade(vWPos);
     vec3 N = normalize(vN);
     if (!gl_FrontFacing) N = -N;
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
+    vec3 alb = pow(vCol.rgb, vec3(2.2));
+    float gloss = vCol.a, fab = 0.0;
+    if (gloss > 1.5) {
+        fab = 1.0;
+        // 0.12.5: fabric (backpack canvas / webbing / plush): canvas weave + ripstop grid + fine wear, faded with the
+        // pixel footprint so it never shimmers in the distance; the weave also bumps the normal a little
+        gloss -= 2.0;
+        vec3 q = vOPos * 900.0;
+        float fw = clamp(length(fwidth(q)) * 0.6, 0.0, 1.0);
+        float wv = (sin(q.x + q.z) * sin(q.y * 1.02)) * (1.0 - fw);
+        vec3 r = vOPos * 140.0;
+        float fr = clamp(length(fwidth(r)) * 0.5, 0.0, 1.0);
+        float grid = (smoothstep(0.90, 0.97, abs(sin(r.x + r.z * 0.7))) + smoothstep(0.90, 0.97, abs(sin(r.y)))) * (1.0 - fr);
+        float wear = pNoise(vOPos * 60.0) * 0.6 + pNoise(vOPos * 220.0) * 0.4;
+        alb *= 1.0 + wv * 0.10 - grid * 0.10 + (wear - 0.5) * 0.22;
+        N = normalize(N + cross(N, vec3(0.0, 1.0, 0.0)) * wv * 0.06);
+    }
     float nl = dot(N, L);
     float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
-    vec3 alb = pow(vCol.rgb, vec3(2.2));
-    alb = mix(alb, vec3(0.80, 0.83, 0.88), snowCover(N, vWPos) * 0.9);   // snow settles on rocks / logs / stumps
-    float gloss = vCol.a;
+    alb = mix(alb, vec3(0.80, 0.83, 0.88), snowCover(N, vWPos) * (0.9 - 0.75 * fab));   // snow settles on rocks / logs / stumps (a little on the pack)
     float sp = pow(max(dot(N, H), 0.0), mix(8.0, 120.0, gloss)) * gloss;
     float fres = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
     vec3 amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5);
-    vec3 col = alb * (uSunCol * max(nl, 0.0) * sh + amb) + uSunCol * sp * (0.25 + fres) * sh * 0.5;
+    // 0.12.5: cloth: light wraps around the soft folds, the bounce light fills the shade side and a faint sheen at
+    // grazing angles (canvas / webbing / plush)
+    float dif = mix(max(nl, 0.0), max((nl + 0.45) / 1.45, 0.0), fab);
+    amb *= 1.0 + fab * 0.9;
+    vec3 col = alb * (uSunCol * dif * sh + amb) + uSunCol * sp * (0.25 + fres) * sh * 0.5
+             + fab * alb * pow(1.0 - max(dot(N, V), 0.0), 3.0) * (amb + uSunCol * sh * 0.3) * 0.6;
     oCol = vec4(finish(col, vWPos), 0.0);
 }
 )";
@@ -335,7 +368,7 @@ layout(location=3) in vec4 iA;
 layout(location=4) in vec4 iB;
 layout(location=5) in vec4 iC;
 uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar;
-out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos;
+out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos; out vec3 vOPos;
 void main() {
     vec3 p = aPos; p.y *= iB.z;
     float ph = iA.x * 0.37 + iA.z * 0.21;
@@ -347,7 +380,7 @@ void main() {
     float d = length(iA.xz - uEye.xz);
     float f = 1.0 - smoothstep(uFar * 0.82, uFar, d);   // grow in / out at the edge of the range
     vec3 wp = iA.xyz + p * (iA.w * f);
-    vWPos = wp; vN = n;
+    vWPos = wp; vN = n; vOPos = aPos;
     vCol = aCol;
     if (aCol.a > 0.9) { vCol.rgb = aCol.rgb * iC.rgb; vCol.a = iC.a; }
     vLPos = uLightVP * vec4(wp, 1.0);
@@ -557,7 +590,7 @@ void main() {
     vec3 sand = nearT > 0.0 ? mix(sandF, tex2(uTexDirt, p, 3.0) * vec3(2.3, 2.15, 1.75), nearT * 0.55) : sandF;
     // wave run-up line: the same 8 s wave cycle as the beach sound (uprush with the hiss, slow backwash)
     vec2 rlT = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).rg;
-    float rvM = max(rlT.r, rlT.g), seaM = 1.0 - rvM;   // rivers and (0.12.3) inland lakes: no surf / swash
+    float rvM = max(rlT.r, smoothstep(0.0, 0.35, rlT.g)), seaM = 1.0 - rvM;   // rivers and (0.12.3) inland lakes: no surf / swash
     float swash = mix(0.03, uSwash, seaM) + (n1 - 0.5) * 0.10;   // rivers: a still wet line at the water's edge
     float wetSand = 1.0 - smoothstep(swash - 0.05, swash + 0.25, vWPos.y);
     sand *= mix(1.0, 0.55, wetSand);
@@ -848,7 +881,7 @@ void main() {
     float ly = max(Ld.y, 0.08);
     C = vec3(uCamPos.x, -R, uCamPos.z);
     float od = 0.0;
-    vec4 Ls[2] = vec4[2](vec4(240.0, 560.0, 2.2, 14.0), vec4(1400.0, 2900.0, 1.0, 9.0));
+    vec4 Ls[2] = vec4[2](vec4(240.0, 560.0, 2.2, 5.0), vec4(1400.0, 2900.0, 1.0, 5.5));   // 0.12.4: slower (was 14 / 9)
     float cv[2] = float[2](max(uCoverage * 0.9 - 0.18, 0.0), uCoverage);
     for (int l = 0; l < 2; ++l) {
         vec4 L = Ls[l];
@@ -1014,11 +1047,11 @@ void main() {
     float ph = mix(hg(mu, 0.7), hg(mu, -0.2), 0.35);
     vec3 acc = vec3(0.0); float T = 1.0, tl, tc;
     int lowSteps = max(8, uSteps / 2);
-    march(ro, d, vec4(240.0, 560.0, 2.2, 14.0), max(uCoverage * 0.9 - 0.18, 0.0), lowSteps, jit, ph, acc, T, tl);
-    march(ro, d, vec4(1400.0, 2900.0, 1.0, 9.0), uCoverage, uSteps, jit, ph, acc, T, tc);
+    march(ro, d, vec4(240.0, 560.0, 2.2, 5.0), max(uCoverage * 0.9 - 0.18, 0.0), lowSteps, jit, ph, acc, T, tl);
+    march(ro, d, vec4(1400.0, 2900.0, 1.0, 5.5), uCoverage, uSteps, jit, ph, acc, T, tc);
     // high thin sheets behind the volumetric layers
-    vec4 ac = sheet(ro, d, 4600.0, 0.00009, 18.0, uCoverage * 0.8, 1.0, ph);
-    vec4 ci = sheet(ro, d, 9000.0, 0.00004, 45.0, 0.45 + uCoverage * 0.4, 3.0, ph);
+    vec4 ac = sheet(ro, d, 4600.0, 0.00009, 11.0, uCoverage * 0.8, 1.0, ph);
+    vec4 ci = sheet(ro, d, 9000.0, 0.00004, 28.0, 0.45 + uCoverage * 0.4, 3.0, ph);
     ac.a *= 0.45; ci.a *= 0.4;
     acc += T * ac.rgb * ac.a; T *= 1.0 - ac.a;
     acc += T * ci.rgb * ci.a; T *= 1.0 - ci.a;

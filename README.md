@@ -30,6 +30,19 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.5
+
+![The backpack fitted to Marcus, Aiko, Dante and Elena](Docs/screenshots/pack_fit_0125.jpg)
+![Wearing the pack by the sea](Docs/screenshots/pack_sea_0125.jpg)
+![The pond near the spawn: a calm sandy shore with no wave run-up](Docs/screenshots/pond_0125.jpg)
+
+- A backpack is now worn automatically, modelled after the reference art. It has an olive and blue-grey canvas body with a top lid and a green front panel with pins and a patch. Orange paracord is laced and wrapped around it, with compression straps and buckles, a front pocket and side pockets. Underneath is a plaid bedroll. It also carries a flashlight in a paracord wrap, a red first-aid pouch with a white cross, a knife, a tin mug, an orange carabiner and a teddy bear hanging on the side.
+- The pack is rigged to the spine bone (spine_03), so it follows the upper back through walking, running, leaning, climbing, swimming and ragdoll falls. It is fitted to each character's own body: the bind-pose mesh is measured around the spine (back, chest, shoulders, flanks), and the padded shoulder straps, sternum strap and lower webbing follow that shape.
+- Apples, water, beans and bandages are packed inside and not shown. The ice axe is strapped on the outside of the pack whenever you carry it, and it moves to your hand when you hold it.
+- Fabric shading: a canvas weave, a ripstop grid and wear marks that fade out with distance. Soft wrap lighting and a faint sheen keep the shaded side readable. The pack also casts shadows.
+- The lower and upper clouds move more slowly.
+- Pond and lake shores no longer get the sea's wave run-up and foam on the sand. The inland water mask now also covers the low banks around a pond, without ever taking a sea beach.
+
 ## What's new in 0.12.4
 
 ![The calm pond near the spawn: no waves, a mirror of the hills](Docs/screenshots/pond_0124.jpg)

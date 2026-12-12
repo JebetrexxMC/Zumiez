@@ -95,6 +95,33 @@ int main(int argc, char** argv)
                 char nm[64]; std::snprintf(nm, sizeof nm, "/tmp/za_%s_%d_%d.png", kind.c_str(), view, k); Shot(nm);
             }
     }
+    if (want("pack125")) {   // 0.12.5: the backpack on every character: back, 3/4 back, side, front; idle / walk / run
+        const int c0 = argc > 3 ? std::atoi(argv[3]) : 0, c1 = argc > 3 ? c0 + 1 : 4;
+        for (int ci = c0; ci < c1; ++ci) {
+            g.selectIndex = ci; RequestCharacter(ci, Screen::CharSelect); Frames(3, 0.016f);
+            g.hotbar[4] = { IT_ICEAXE, 1 };
+            const float H = g.character->model.height;
+            for (int kind = 0; kind < 3; ++kind) {
+                AnimState& as = g.animState; as = AnimState(); as.seed = (float)ci;
+                const float sp = kind == 0 ? 0.f : kind == 1 ? 1.4f : 3.9f;
+                for (int i = 0; i < 60 + kind * 7; ++i) { as.speed = sp; g.character->anim.Update(g.character->model, as, 0.033f, g.pose); }
+                const int nv = kind == 0 ? 5 : 2;
+                for (int view = 0; view < nv; ++view) {
+                    View v; v.world = false; v.farZ = 50.f;
+                    v.proj = perspective(rad(kind == 0 && view == 4 ? 14.f : 24.f), 1600.f / 720.f, 0.05f, 50.f);
+                    const V3 at(0, H * (kind == 0 && view == 4 ? 0.72f : 0.62f), 0);
+                    const float d = H * 1.55f;
+                    const V3 dirs[5] = { V3(0, 0.15f, -1), V3(0.75f, 0.2f, -0.7f), V3(1, 0.1f, 0), V3(-0.45f, 0.15f, 1), V3(-0.8f, 0.25f, -0.6f) };
+                    v.eye = at + norm(dirs[kind == 0 ? view : view == 0 ? 2 : 1]) * d;
+                    v.view = lookAt(v.eye, at, V3(0, 1, 0)); v.vp = v.proj * v.view;
+                    g.ui.Begin(1600, 720);
+                    RenderScene(v, M4(), at, true);
+                    g.ui.End(); glFinish();
+                    char nm[64]; std::snprintf(nm, sizeof nm, "/tmp/zp_%d_%d_%d.png", ci, kind, view); Shot(nm);
+                }
+            }
+        }
+    }
     if (want("profile")) {   // shore profiles: heights from the open sea toward land along several rays
         for (int a = 0; a < 90; a += 9) { V3 best; bool got = false;
             for (float r = 200; r < 12000; r += 40) { const float x = 4500.f + std::sin(a * 0.0698f) * r, z = std::cos(a * 0.0698f) * r;
@@ -178,6 +205,20 @@ int main(int argc, char** argv)
             g.camYaw += PI; Frames(4, 0.033f); Shot("/tmp/z_under_sun2.png");
         }
     }
+    if (want("packw125")) {   // 0.12.5: the backpack in the world (sun, shadows), third person around the player, first person
+        const int ci = argc > 3 ? std::atoi(argv[3]) : 0;
+        SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);
+        g.tod = 9.5f; g.yaw = 0.6f;
+        StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        Frames(8, 0.033f);
+        const float yaws[4] = { 0.f, 0.9f, 2.2f, PI };
+        char nm[64];
+        for (int a = 0; a < 4; ++a) { g.camYaw = g.yaw + yaws[a]; g.camPitch = rad(-14.f); g.camDist = 3.2f; Frames(6, 0.033f);
+            std::snprintf(nm, sizeof nm, "/tmp/z_packw_%d_%d.png", ci, a); Shot(nm); }
+        g.fpp = true; g.camYaw = g.yaw; g.camPitch = rad(-70.f); Frames(6, 0.033f);
+        std::snprintf(nm, sizeof nm, "/tmp/z_packw_%d_fpp.png", ci); Shot(nm);
+        g.fpp = false;
+    }
     if (want("shore123")) {   // 0.12.3: just under the surface near the shore, looking at the land and up at the sky
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         V3 best; float bd = 1e9f;
@@ -205,6 +246,7 @@ int main(int argc, char** argv)
     if (want("lake123")) {   // 0.12.3: the inland pond near the spawn (calm, mirror-like) vs. the open sea (waves)
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         g.set.clouds = std::max(g.set.clouds, 2); g.set.ssr = std::max(g.set.ssr, 1); g.tod = 9.5f;
+        gaud::g_beachT = 1.9f;   // the top of a wave run-up: any swash on the pond shore would show now
         Frames(4, 0.033f);
         const V3 sp = g.pos;
         float bd = 1e9f; int bi = -1, bj = -1;

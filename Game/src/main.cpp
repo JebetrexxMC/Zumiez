@@ -39,6 +39,7 @@
 #include "grass.h"
 #include "clouds.h"
 #include "props.h"
+#include "pack.h"
 #include "tips.h"
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
@@ -49,7 +50,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.4";
+static const char* kVersion = "v0.12.5";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -113,10 +114,13 @@ enum class Screen { Menu, CharSelect, Settings, Game, Pause, Inventory, Map };
 struct Pointer { int id; float sx, sy, x, y, lx, ly; int role; double t0; float moved; };
 enum { ROLE_UI = 0, ROLE_JOY = 1, ROLE_LOOK = 2 };
 
+struct PackGpu { unsigned vao = 0, vbo = 0, ibo = 0; int n = 0; };
 struct GpuModel {
     ZModel model;
     Animator anim;
     int index = -1, lod = -1;
+    // 0.12.5: the backpack fitted to this body (bind-pose model space, rigidly skinned to spine_03)
+    pack::Fit fit; pack::Frame axeSlot; PackGpu pack;
     std::vector<std::pair<std::string, GLuint>> textures;
     bool ok = false;
 };
@@ -231,6 +235,8 @@ struct App {
     float invYaw = 0;
     std::string toast; float toastT = 0;
     // items in the hands / on the ground
+    GLuint progPropShadow = 0;        // 0.12.5: depth-only pass for the backpack
+    bool packOn = true;               // 0.12.5: the backpack is worn (always in the game; previews may switch it off)
     GLuint progProp = 0, progScatter = 0, progTree = 0, progSnow = 0;
     struct PropGpu { GLuint vao = 0, vbo = 0, ibo = 0; GLsizei n = 0; } props[IT_COUNT];
     int held = -1;                    // hotbar slot in the hands (-1 none)
@@ -711,6 +717,10 @@ static void FreeCharacter()
         if (p.vao) glDeleteVertexArrays(1, &p.vao);
     }
     for (auto& t : g.character->textures) glDeleteTextures(1, &t.second);
+    PackGpu& pk = g.character->pack;
+    if (pk.vbo) glDeleteBuffers(1, &pk.vbo);
+    if (pk.ibo) glDeleteBuffers(1, &pk.ibo);
+    if (pk.vao) glDeleteVertexArrays(1, &pk.vao);
     g.character.reset();
 }
 
@@ -735,6 +745,23 @@ static bool LoadCharacter(int index)
     std::string err;
     if (d.empty() || !ZLoad(m->model, d.data(), d.size(), &err)) { ZERR("load %s: %s", file.c_str(), err.c_str()); g.character = std::move(m); return false; }
     d.clear(); d.shrink_to_fit();
+    // 0.12.5: measure the body around the spine (clothes included) and build the backpack for it
+    m->fit = pack::Measure(m->model);
+    if (m->fit.ok) {
+        const props::Mesh pm = pack::Build(m->fit, m->axeSlot);
+        PackGpu& pg = m->pack;
+        glGenVertexArrays(1, &pg.vao); glBindVertexArray(pg.vao);
+        glGenBuffers(1, &pg.vbo); glBindBuffer(GL_ARRAY_BUFFER, pg.vbo);
+        glBufferData(GL_ARRAY_BUFFER, pm.v.size() * sizeof(props::Vtx), pm.v.data(), GL_STATIC_DRAW);
+        glGenBuffers(1, &pg.ibo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, pg.ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, pm.i.size() * 2, pm.i.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(props::Vtx), (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(props::Vtx), (void*)12);
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(props::Vtx), (void*)24);
+        glBindVertexArray(0);
+        pg.n = (int)pm.i.size();
+        ZLOG("backpack: %zu verts %zu tris (scale %.2f, panel z %.3f)", pm.v.size(), pm.i.size() / 3, m->fit.s, m->fit.zP);
+    }
     for (auto& p : m->model.parts) {
         glGenVertexArrays(1, &p.vao); glBindVertexArray(p.vao);
         glGenBuffers(1, &p.vbo); glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
@@ -1247,6 +1274,7 @@ static bool InitGL()
         g.progCloudSh = LinkProgram(kSkyVS, src.c_str());
     }
     g.progProp = LinkProgram(kPropVS, kPropFS);
+    g.progPropShadow = LinkProgram(kPropShadowVS, kShadowFS);
     g.progScatter = LinkProgram(kScatterVS, kPropFS);
     g.progSnow = LinkProgram(kSnowVS, kSnowFS);
     g.progTree = LinkProgram(kTreeVS, kTreeFS);
@@ -1780,6 +1808,50 @@ static void DrawProp(int id, const M4& m)
     glBindVertexArray(g.props[id].vao);
     glDrawElements(GL_TRIANGLES, g.props[id].n, GL_UNSIGNED_SHORT, nullptr);
 }
+// 0.12.5: the worn backpack: rigidly attached to spine_03 (follows the upper back through every animation)
+static bool PackMatrix(const M4& charModel, M4& out)
+{
+    if (!g.packOn || !g.character || !g.character->ok || !g.character->pack.n) return false;
+    const int b = g.character->fit.spine3;
+    if (b < 0 || b >= (int)g.pose.skin.size()) return false;
+    out = charModel * g.pose.skin[b];
+    return true;
+}
+static bool HasItem(int id)
+{
+    for (const Slot& s : g.hotbar) if (s.id == id && s.n > 0) return true;
+    for (const Slot& s : g.bag) if (s.id == id && s.n > 0) return true;
+    return false;
+}
+// the pack itself (+ the ice axe strapped on it when it is carried but not in the hands)
+static void DrawPack(GLuint prog, const M4& charModel, int heldId)
+{
+    M4 pm;
+    if (!PackMatrix(charModel, pm)) return;
+    const GLint uM = glGetUniformLocation(prog, "uModel");
+    glUniformMatrix4fv(uM, 1, GL_FALSE, pm.m);
+    glBindVertexArray(g.character->pack.vao);
+    glDrawElements(GL_TRIANGLES, g.character->pack.n, GL_UNSIGNED_SHORT, nullptr);
+    const bool inHands = heldId == IT_ICEAXE && g.animState.holdW > 0.05f;
+    if (!inHands && (HasItem(IT_ICEAXE) || g.heldPreview == IT_ICEAXE) && g.props[IT_ICEAXE].n) {
+        const pack::Frame& a = g.character->axeSlot;
+        const M4 am = pm * FrameM(a.o, a.x, a.y, a.z);
+        glUniformMatrix4fv(uM, 1, GL_FALSE, am.m);
+        glBindVertexArray(g.props[IT_ICEAXE].vao);
+        glDrawElements(GL_TRIANGLES, g.props[IT_ICEAXE].n, GL_UNSIGNED_SHORT, nullptr);
+    }
+    glBindVertexArray(0);
+}
+static void DrawPackShadow(const M4& vp, const M4& charModel)
+{
+    if (!g.progPropShadow) return;
+    glUseProgram(g.progPropShadow);
+    glUniformMatrix4fv(glGetUniformLocation(g.progPropShadow, "uVP"), 1, GL_FALSE, vp.m);
+    glUniform1i(glGetUniformLocation(g.progPropShadow, "uFlags"), 0);
+    glDisable(GL_CULL_FACE);
+    DrawPack(g.progPropShadow, charModel, g.held >= 0 ? g.hotbar[g.held].id : g.heldPreview);
+    glEnable(GL_CULL_FACE);
+}
 static void DrawProps(const View& v, const M4& lightVP, const M4& charModel, bool studio, int heldId)
 {
     glUseProgram(g.progProp);
@@ -1788,6 +1860,7 @@ static void DrawProps(const View& v, const M4& lightVP, const M4& charModel, boo
     glDisable(GL_CULL_FACE);
     M4 hm;
     if (heldId > 0 && HeldMatrix(charModel, heldId, hm)) DrawProp(heldId, hm);
+    DrawPack(g.progProp, charModel, heldId);
     if (v.world)
         for (const WorldItem& d : g.drops) {
             if (len(d.p - v.eye) > 120.f) continue;
@@ -1857,13 +1930,40 @@ static void EnsureRiverTex()
     for (size_t k = 0; k < lk.size(); ++k) if (wet[k] && !sea[k]) { lk[k] = 1.f; ++lakeCells; }
     g_lake.assign(lk.size(), 0); for (size_t k = 0; k < lk.size(); ++k) g_lake[k] = lk[k] > 0.5f;
     g_lakeW = W; g_lakeH = H; g_lakeX0 = x0; g_lakeZ0 = z0; g_lakeCell = cell;
-    // soften: grow over the banks (a few metres, so the shore has no surf either) and blur the edge
-    for (int pass = 0; pass < 4; ++pass) {
+    // 0.12.4: the lake's shores too: every low bank (ground under 1.2 m, where the sea's wave run-up and foam would
+    // show) that is nearer to the lake than to the open sea, up to ~30 m out, belongs to the lake: no swash there.
+    // Grown from the lake and the sea at the same time (breadth first), so it never takes a sea beach.
+    {
+        std::vector<uint8_t> lab((size_t)W * H, 0);   // 1 sea, 2 lake
+        std::vector<uint8_t> dist((size_t)W * H, 255);
+        std::vector<int> cur, nxt;
+        for (size_t k = 0; k < lab.size(); ++k) if (wet[k]) { lab[k] = sea[k] ? 1 : 2; dist[k] = 0; cur.push_back((int)k); }
+        const int maxD = (int)(30.f / cell);
+        for (int dd = 1; dd <= maxD && !cur.empty(); ++dd) {
+            nxt.clear();
+            for (int k : cur) {
+                const int i = k % W, j = k / W;
+                const int nb[4][2] = { { i - 1, j }, { i + 1, j }, { i, j - 1 }, { i, j + 1 } };
+                for (const auto& q : nb) {
+                    if (q[0] < 0 || q[1] < 0 || q[0] >= W || q[1] >= H) continue;
+                    const size_t kk = (size_t)q[1] * W + q[0];
+                    if (lab[kk]) continue;
+                    if (terrain::groundAt(x0 + q[0] * cell, z0 + q[1] * cell) > 1.2f) continue;   // up the bank: done
+                    lab[kk] = lab[k]; dist[kk] = (uint8_t)dd; nxt.push_back((int)kk);
+                }
+            }
+            cur.swap(nxt);
+        }
+        for (size_t k = 0; k < lk.size(); ++k) if (lab[k] == 2) lk[k] = 1.f;
+    }
+    // soft edge: grow 2 cells and blur, never spilling into the open sea
+    for (int pass = 0; pass < 3; ++pass) {
         std::vector<float> t = lk;
         for (int j = 1; j < H - 1; ++j) for (int i = 1; i < W - 1; ++i) {
             const size_t k = (size_t)j * W + i;
+            if (sea[k]) continue;
             const float mx = std::max(std::max(lk[k - 1], lk[k + 1]), std::max(lk[k - W], lk[k + W]));
-            if (!sea[k]) t[k] = std::max(lk[k], mx * 0.85f);   // never spills into the open sea
+            t[k] = std::max(lk[k], mx * (pass < 2 ? 1.f : 0.6f));
         }
         lk.swap(t);
     }
@@ -1924,6 +2024,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glUniformMatrix4fv(glGetUniformLocation(g.progShadow, "uVP"), 1, GL_FALSE, lightVP.m);
         glUniformMatrix4fv(glGetUniformLocation(g.progShadow, "uLightVP"), 1, GL_FALSE, lightVP.m);
         DrawCharacter(g.progShadow, charModel, true);
+        DrawPackShadow(lightVP, charModel);
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
 
@@ -2069,6 +2170,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniformMatrix4fv(glGetUniformLocation(g.progShadow, "uVP"), 1, GL_FALSE, g.wshVP.m);
             glUniformMatrix4fv(glGetUniformLocation(g.progShadow, "uLightVP"), 1, GL_FALSE, g.wshVP.m);
             DrawCharacter(g.progShadow, charModel, true);
+            DrawPackShadow(g.wshVP, charModel);
         }
         glDisable(GL_POLYGON_OFFSET_FILL);
         glEnable(GL_CULL_FACE);
