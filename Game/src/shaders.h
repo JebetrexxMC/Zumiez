@@ -556,7 +556,8 @@ void main() {
     vec3 sandF = mix(vec3(0.30, 0.26, 0.19), vec3(0.42, 0.37, 0.28), n2) * (0.85 + 0.3 * n3);
     vec3 sand = nearT > 0.0 ? mix(sandF, tex2(uTexDirt, p, 3.0) * vec3(2.3, 2.15, 1.75), nearT * 0.55) : sandF;
     // wave run-up line: the same 8 s wave cycle as the beach sound (uprush with the hiss, slow backwash)
-    float rvM = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).r, seaM = 1.0 - rvM;   // rivers: no surf / swash
+    vec2 rlT = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).rg;
+    float rvM = max(rlT.r, rlT.g), seaM = 1.0 - rvM;   // rivers and (0.12.3) inland lakes: no surf / swash
     float swash = mix(0.03, uSwash, seaM) + (n1 - 0.5) * 0.10;   // rivers: a still wet line at the water's edge
     float wetSand = 1.0 - smoothstep(swash - 0.05, swash + 0.25, vWPos.y);
     sand *= mix(1.0, 0.55, wetSand);
@@ -694,7 +695,8 @@ void main() {
 )";
 static const char* kWaterFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
 uniform float uTime; uniform vec3 uZenith; uniform float uRain;
-uniform sampler2D uRiverTex; uniform vec4 uRiverXf;   // 0.11.0: rivers (1) vs. the open sea (0)
+uniform sampler2D uRiverTex; uniform vec4 uRiverXf;   // 0.11.0: rivers (r = 1) vs. the open sea (0); 0.12.3: inland lakes (g)
+uniform sampler2D uCloudTex; uniform float uClouds; uniform mat4 uVP;   // 0.12.3: this frame's clouds, for their reflection
 in vec3 vWPos; out vec4 oCol;
 float h21(vec2 p) { ivec2 i = ivec2(floor(p)); uint h = uint(i.x) * 374761393u + uint(i.y) * 668265263u;
     h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16; return float(h & 0xffffffu) / 16777215.0; }
@@ -713,7 +715,16 @@ void main() {
     vec2 e = vec2(0.25, 0.0); vec2 q = p * 0.9 + vec2(uTime * 0.4, uTime * 0.15);
     sl += vec2(vn(q + e.xy) - vn(q - e.xy), vn(q + e.yx) - vn(q - e.yx)) * (0.35 + 0.25 * uRain) * near;
     sl *= mix(0.35, 1.0, near);
-    float rv = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).r;
+    vec2 rlm = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).rg;
+    float rv = rlm.r, lake = rlm.g * (1.0 - rv);
+    if (lake > 0.01) {
+        // 0.12.3: inland lakes and ponds: no sea swell at all, only faint wind ripples (more in the rain), so the
+        // surface is a calm mirror of the sky, clouds, sun and shore
+        vec2 qc = p * 1.7 + vec2(uTime * 0.22, uTime * 0.10), qd = p * 4.1 - vec2(uTime * 0.35, -uTime * 0.18);
+        vec2 c = vec2(vn(qc + e.xy) - vn(qc - e.xy), vn(qc + e.yx) - vn(qc - e.yx)) * 0.05
+               + vec2(vn(qd + e.xy) - vn(qd - e.xy), vn(qd + e.yx) - vn(qd - e.yx)) * (0.02 + 0.22 * uRain);
+        sl = mix(sl, c * mix(0.4, 1.0, near), lake);
+    }
     if (rv > 0.01) {
         // 0.11.0 rivers: no sea swell, just small ripples that never stop (short wave trains running downstream,
         // fine wind wavelets and the shimmer of the current), so the river surface always moves
@@ -764,7 +775,34 @@ void main() {
     vec2 go = vec2(h21(gc + 3.0), h21(gc + 11.0)) * 0.6 - 0.3;   // a tiny round flash somewhere in the cell
     float gl = step(0.985, h21(gc + floor(uTime * 6.0))) * smoothstep(0.10, 0.0, length(gf - go)) * pow(rl, 6.0) * near * 10.0;
     sun += gl;
-    vec3 col = mix(body, sky, fr) + uSunCol * sun * step(0.0, L.y) * cloudSh(vWPos);
+    // 0.12.3: the sky in the reflection is the real one: the horizon glow toward the sun, the clouds (this frame's cloud
+    // pass, looked up where the mirrored ray points on screen) and a sharper sun on calm water
+    vec3 Rs = reflect(-V, normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.45))); Rs.y = abs(Rs.y);
+    float sunUp = smoothstep(-0.04, 0.03, L.y);
+    sky += uSunCol * (pow(max(dot(Rs, L), 0.0), 48.0) * 0.18) * sunUp;
+    if (uCloudShXf.w > 0.5 && Rs.y > 0.02) {
+        // clouds anywhere in the mirror: the reflected ray meets the cloud layer (the 1000 m plane of the cloud shadow
+        // map); where the map says "cloud", the sky in the reflection turns into lit cloud
+        vec2 q = vWPos.xz + Rs.xz * (1000.0 - vWPos.y) / Rs.y;
+        vec2 uv = (q - uCloudShXf.xy) * uCloudShXf.z + 0.5;
+        float edge = smoothstep(0.5, 0.42, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
+        float cov = (1.0 - texture(uCloudSh, uv).r) * edge * smoothstep(0.02, 0.12, Rs.y);
+        vec3 cloudC = uSunCol * max(L.y, 0.0) * 0.55 + uSkyCol * 0.9 + uFogCol * 0.25;
+        sky = mix(sky, cloudC, clamp(cov * 1.3, 0.0, 0.85));
+    }
+    if (uClouds > 0.5) {
+        vec4 cc = uVP * vec4(Rs, 0.0);
+        if (cc.w > 0.001) {
+            vec2 cuv = cc.xy / cc.w * 0.5 + 0.5;
+            vec2 eg = smoothstep(0.0, 0.06, cuv) * smoothstep(1.0, 0.94, cuv);
+            vec4 c = texture(uCloudTex, clamp(cuv, 0.0, 1.0));
+            sky = mix(sky, sky * c.a + c.rgb * c.rgb * 4.0, eg.x * eg.y);
+        }
+    }
+    float calm = max(lake, rv * 0.5);
+    fr = mix(fr, min(1.0, fr * 1.25 + 0.04), lake);   // still water mirrors a bit more
+    sun += pow(rl, 2400.0) * 60.0 * calm;   // the sun disc mirrored in still water
+    vec3 col = mix(body, sky, fr) + uSunCol * sun * sunUp * cloudSh(vWPos);
     float a = mix(0.66, 1.0, fr);   // 0.11.0: less see-through (was 0.55)
     a = mix(a, 1.0, smoothstep(8.0, 120.0, dist));
     a = mix(a, min(a, mix(0.42, 1.0, fr)), rv * (1.0 - smoothstep(25.0, 90.0, dist)));   // clear river water near you

@@ -30,6 +30,14 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.4
+
+![The calm pond near the spawn: no waves, a mirror of the hills](Docs/screenshots/pond_0124.jpg)
+![The open sea keeps its waves and now reflects the clouds](Docs/screenshots/sea_clouds_0124.jpg)
+
+- Inland water is calm: lakes and ponds inside the mainland (like the small pond near the spawn) no longer get sea waves. When the river mask is built, the game flood-fills the water from the edge of the map. Water that can't reach the open sea counts as inland. It gets no swell, no surf or wave run-up on its shores and no beach surf sound, only faint wind ripples (a little more in the rain). The open sea outside the shores keeps its waves.
+- Real sky in water reflections: the sea, rivers and lakes now reflect the clouds, the warm glow around the sun and a sharp mirrored sun on still water, instead of a plain sky gradient. Clouds are found where the reflected ray meets the cloud layer, so they show at any viewing angle. Still water mirrors a little more than the sea.
+
 ## What's new in 0.12.3
 
 ![Looking up from under the sea near the shore: no dark blocks over the sky](Docs/screenshots/under_sky_0123.jpg)

@@ -49,7 +49,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.3";
+static const char* kVersion = "v0.12.4";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -460,6 +460,15 @@ static std::string TierPath(const std::string& path)
     }
     for (const std::string& p : list) if (p == path) return "tex" + std::to_string(TexTierPx(g.set.texQ)) + "/" + path;
     return path;
+}
+// 0.12.3: inland lakes / ponds (water that does not reach the open sea), filled in by EnsureRiverTex: no surf there
+static std::vector<uint8_t> g_lake; static int g_lakeW = 0, g_lakeH = 0; static float g_lakeX0 = 0, g_lakeZ0 = 0, g_lakeCell = 2.f;
+static bool LakeAt(float x, float z)
+{
+    if (g_lake.empty()) return false;
+    const int i = (int)((x - g_lakeX0) / g_lakeCell + 0.5f), j = (int)((z - g_lakeZ0) / g_lakeCell + 0.5f);
+    if (i < 0 || j < 0 || i >= g_lakeW || j >= g_lakeH) return false;
+    return g_lake[(size_t)j * g_lakeW + i] > 0;
 }
 #include "gameaudio.inl"
 #include "birds.inl"
@@ -1825,19 +1834,55 @@ static void EnsureRiverTex()
         }
     };
     for (const auto& r : terrain::map().rsegs) stamp(r.ax, r.az, r.bx, r.bz, r.hw);
-    std::vector<uint8_t> px8(m.size());
-    for (size_t k = 0; k < m.size(); ++k) px8[k] = (uint8_t)(clampf(m[k], 0.f, 1.f) * 255.f + 0.5f);
+    // 0.12.3: inland lakes and ponds (green channel). Water that cannot reach the open sea: flood-fill the water cells
+    // (ground below sea level) from the edges of the mask; what is left unreached lies inside the mainland. These
+    // get no sea swell, no surf and no swash on their shores - only a calm, mirror-like surface with small ripples.
+    std::vector<uint8_t> wet((size_t)W * H, 0), sea((size_t)W * H, 0);
+    for (int j = 0; j < H; ++j) for (int i = 0; i < W; ++i)
+        wet[(size_t)j * W + i] = terrain::groundAt(x0 + i * cell, z0 + j * cell) < -0.02f;
+    {
+        std::vector<int> st; st.reserve((size_t)W * 4);
+        auto push = [&](int i, int j) { const size_t k = (size_t)j * W + i; if (wet[k] && !sea[k]) { sea[k] = 1; st.push_back((int)k); } };
+        for (int i = 0; i < W; ++i) { push(i, 0); push(i, H - 1); }
+        for (int j = 0; j < H; ++j) { push(0, j); push(W - 1, j); }
+        while (!st.empty()) {
+            const int k = st.back(); st.pop_back();
+            const int i = k % W, j = k / W;
+            if (i > 0) push(i - 1, j); if (i < W - 1) push(i + 1, j);
+            if (j > 0) push(i, j - 1); if (j < H - 1) push(i, j + 1);
+        }
+    }
+    std::vector<float> lk((size_t)W * H, 0.f);
+    int lakeCells = 0;
+    for (size_t k = 0; k < lk.size(); ++k) if (wet[k] && !sea[k]) { lk[k] = 1.f; ++lakeCells; }
+    g_lake.assign(lk.size(), 0); for (size_t k = 0; k < lk.size(); ++k) g_lake[k] = lk[k] > 0.5f;
+    g_lakeW = W; g_lakeH = H; g_lakeX0 = x0; g_lakeZ0 = z0; g_lakeCell = cell;
+    // soften: grow over the banks (a few metres, so the shore has no surf either) and blur the edge
+    for (int pass = 0; pass < 4; ++pass) {
+        std::vector<float> t = lk;
+        for (int j = 1; j < H - 1; ++j) for (int i = 1; i < W - 1; ++i) {
+            const size_t k = (size_t)j * W + i;
+            const float mx = std::max(std::max(lk[k - 1], lk[k + 1]), std::max(lk[k - W], lk[k + W]));
+            if (!sea[k]) t[k] = std::max(lk[k], mx * 0.85f);   // never spills into the open sea
+        }
+        lk.swap(t);
+    }
+    std::vector<uint8_t> px8(m.size() * 2);
+    for (size_t k = 0; k < m.size(); ++k) {
+        px8[k * 2] = (uint8_t)(clampf(m[k], 0.f, 1.f) * 255.f + 0.5f);
+        px8[k * 2 + 1] = (uint8_t)(clampf(lk[k], 0.f, 1.f) * 255.f + 0.5f);
+    }
     glGenTextures(1, &g.riverTex);
     glBindTexture(GL_TEXTURE_2D, g.riverTex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, W, H, 0, GL_RED, GL_UNSIGNED_BYTE, px8.data());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, W, H, 0, GL_RG, GL_UNSIGNED_BYTE, px8.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     g.riverXf[0] = x0; g.riverXf[1] = z0; g.riverXf[2] = 1.f / (W * cell); g.riverXf[3] = 1.f / (H * cell);
-    ZLOG("river mask %dx%d", W, H);
+    ZLOG("river mask %dx%d, inland lake cells %d", W, H, lakeCells);
 }
 static void BindRiverTex(GLuint p)
 {
@@ -2221,6 +2266,13 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glUniform1f(glGetUniformLocation(g.progWater, "uTime"), (float)std::fmod(g.skyTime, 1000.0));
             glUniform1f(glGetUniformLocation(g.progWater, "uRain"), g.wx.rain);
             BindRiverTex(g.progWater);
+            {   // 0.12.3: clouds in the reflection (this frame's cloud pass, unit 4)
+                const bool cl = cloudsOn && (g.cloudHistOk || g.cloudTex);
+                glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, cl ? (g.cloudHistOk ? g.cloudHistTex[g.cloudHistIdx] : g.cloudTex) : 0);
+                glUniform1i(glGetUniformLocation(g.progWater, "uCloudTex"), 4);
+                glUniform1f(glGetUniformLocation(g.progWater, "uClouds"), cl ? 1.f : 0.f);
+                glActiveTexture(GL_TEXTURE0);
+            }
             glUniform1f(glGetUniformLocation(g.progWater, "uRadius"), v.farZ * 0.97f);
             glBindVertexArray(g.waterVao);
             glDrawElements(GL_TRIANGLES, g.waterIdx, GL_UNSIGNED_INT, nullptr);

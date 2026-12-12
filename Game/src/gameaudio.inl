@@ -176,11 +176,12 @@ static void ScanShore()
         for (int a = 0; a < 16; ++a) {
             const float an = a * (2.f * PI / 16.f);
             const V3 d(std::cos(an), 0, std::sin(an));
-            if (terrain::groundAt(g.pos.x + d.x * r, g.pos.z + d.z * r) < -0.3f && r < best) { best = r; bd = d; }
+            const float px = g.pos.x + d.x * r, pz = g.pos.z + d.z * r;
+            if (terrain::groundAt(px, pz) < -0.3f && r < best && !LakeAt(px, pz)) { best = r; bd = d; }   // 0.12.3: lakes have no surf
         }
         if (best < 400.f) break;
     }
-    if (terrain::groundAt(g.pos.x, g.pos.z) < -0.1f) best = 0.f;
+    if (terrain::groundAt(g.pos.x, g.pos.z) < -0.1f && !LakeAt(g.pos.x, g.pos.z)) best = 0.f;
     shoreD = best; shoreDir = bd;
 }
 

@@ -202,6 +202,53 @@ int main(int argc, char** argv)
             std::snprintf(nm, sizeof nm, "/tmp/z_shore_%d%d.png", a, b); Shot(nm);
         }
     }
+    if (want("lake123")) {   // 0.12.3: the inland pond near the spawn (calm, mirror-like) vs. the open sea (waves)
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.set.clouds = std::max(g.set.clouds, 2); g.set.ssr = std::max(g.set.ssr, 1); g.tod = 9.5f;
+        Frames(4, 0.033f);
+        const V3 sp = g.pos;
+        float bd = 1e9f; int bi = -1, bj = -1;
+        for (int j = 0; j < g_lakeH; ++j) for (int i = 0; i < g_lakeW; ++i) if (g_lake[(size_t)j * g_lakeW + i]) {
+            const float x = g_lakeX0 + i * g_lakeCell, z = g_lakeZ0 + j * g_lakeCell;
+            const float d = (x - sp.x) * (x - sp.x) + (z - sp.z) * (z - sp.z);
+            if (d < bd) { bd = d; bi = i; bj = j; }
+        }
+        std::fprintf(stderr, "spawn %.0f %.0f, nearest lake cell %d %d at %.0f m\n", sp.x, sp.z, bi, bj, std::sqrt(bd));
+        if (bi >= 0) {
+            // the lake's centre: average the connected cells around the nearest one
+            float cx = 0, cz = 0; int n = 0;
+            for (int j = std::max(0, bj - 60); j < std::min(g_lakeH, bj + 60); ++j) for (int i = std::max(0, bi - 60); i < std::min(g_lakeW, bi + 60); ++i)
+                if (g_lake[(size_t)j * g_lakeW + i]) { cx += g_lakeX0 + i * g_lakeCell; cz += g_lakeZ0 + j * g_lakeCell; ++n; }
+            cx /= n; cz /= n;
+            std::fprintf(stderr, "lake centre %.0f %.0f (%d cells)\n", cx, cz, n);
+            // stand on dry ground a few metres from the water, facing the lake (with the sun behind the lake if possible)
+            for (int a = 0; a < 2; ++a) {
+                const float an = a * 2.4f;
+                V3 q(cx, 0, cz); const V3 dir(std::cos(an), 0, std::sin(an));
+                for (int k = 0; k < 200 && terrain::groundAt(q.x, q.z) < 0.4f; ++k) q = q + dir * 1.f;
+                q = q + dir * 3.f;
+                g.pos = V3(q.x, terrain::groundAt(q.x, q.z), q.z); g.swim = false; g.dive = false;
+                g.yaw = std::atan2(-dir.x, -dir.z); g.camYaw = g.yaw; g.camPitch = rad(14.f); g.camDist = 4.f;
+                StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+                Frames(10, 0.033f);
+                char nm[64]; std::snprintf(nm, sizeof nm, "/tmp/z_lake_%d.png", a); Shot(nm);
+            }
+        }
+        {   // the open sea from a beach, for comparison
+            V3 best; float bd2 = 1e9f;
+            for (int a = 0; a < 72; ++a) for (float r = 20; r < 3000; r += 10) {
+                const float x = std::sin(a * 0.0873f) * r, z = std::cos(a * 0.0873f) * r;
+                if (terrain::groundAt(x, z) < -0.2f && !LakeAt(x, z)) { if (r < bd2) { bd2 = r; best = V3(x, 0, z); } break; }
+            }
+            const V3 dir = norm(V3(best.x, 0, best.z));
+            V3 q = best - dir * 6.f;
+            g.pos = V3(q.x, terrain::groundAt(q.x, q.z), q.z); g.yaw = std::atan2(dir.x, dir.z); g.camYaw = g.yaw; g.camPitch = rad(12.f);
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+            Frames(10, 0.033f); Shot("/tmp/z_lake_sea.png");
+            g.tod = 7.4f; Frames(4, 0.033f);
+            g.camYaw = std::atan2(g.env.sun.x, g.env.sun.z); g.camPitch = rad(6.f); Frames(10, 0.033f); Shot("/tmp/z_lake_seasun.png");
+        }
+    }
     if (want("rocks121")) {   // 0.12.1: rocks on steep mountain sides (lean with the slope, no gaps) + light pause blur
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
         // a steep scree slope: high and steep, nearest to the spawn
