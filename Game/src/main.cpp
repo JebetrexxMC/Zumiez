@@ -49,7 +49,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.1";
+static const char* kVersion = "v0.12.2";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -2175,17 +2175,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
     DrawProps(v, lightVP, charModel, studio, g.held >= 0 ? g.hotbar[g.held].id : g.heldPreview);
 
     const bool underCam = v.world && v.eye.y < terrain::kSeaLevel;
-    if (v.world && underCam) {   // under the sea there is no sky: fill the background with the water colour
-        const V3 uc = UnderwaterCol(v.eye.y) * 0.85f;
-        auto tm = [](float x) { x = clampf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.f, 1.f); return std::pow(x, 1.f / 2.2f); };
-        glDisable(GL_CULL_FACE);
-        glUseProgram(g.progUnderBg);   // full-screen triangle at the far plane: only where nothing was drawn
-        glUniform3f(glGetUniformLocation(g.progUnderBg, "uCol"), tm(uc.x), tm(uc.y), tm(uc.z));
-        glBindVertexArray(g.emptyVao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
-    }
-    if (v.world && !underCam) {   // sky last, only where nothing was drawn (depth 0.9999 with LEQUAL)
+    if (v.world) {   // sky last, only where nothing was drawn (depth 0.9999 with LEQUAL); 0.12.1: also when diving (seen through the surface)
         glDisable(GL_CULL_FACE);
         glUseProgram(g.progSky);
         M4 inv = InverseGeneral(v.vp);
@@ -2222,7 +2212,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         // rain streaks + steam from drying puddles (blended, depth tested, alpha channel kept for the lens flare)
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
-        if (g.waterIdx) {   // the sea (two-sided: from below when diving)
+        if (g.waterIdx && !underCam) {   // the sea from above (from below: drawn after, see the diving block)
             glDisable(GL_CULL_FACE);
             glUseProgram(g.progWater);
             SetLightUniforms(g.progWater, v, lightVP, false);
@@ -2236,7 +2226,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glDrawElements(GL_TRIANGLES, g.waterIdx, GL_UNSIGNED_INT, nullptr);
             glBindVertexArray(0);
         }
-        if (g.wx.snowFall > 0.02f && g.progSnow) {   // snowflakes (0.11.0): soft round flakes, sideways in a blizzard
+        if (!underCam && g.wx.snowFall > 0.02f && g.progSnow) {   // snowflakes (0.11.0): soft round flakes, sideways in a blizzard
             const float amt = g.wx.snowFall;
             glUseProgram(g.progSnow);
             glUniformMatrix4fv(glGetUniformLocation(g.progSnow, "uVP"), 1, GL_FALSE, v.vp.m);
@@ -2254,7 +2244,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         }
         for (int mode = 0; mode < 1; ++mode) {   // rain streaks
             const float amt = g.wx.rain;
-            if (amt <= 0.02f) continue;
+            if (amt <= 0.02f || underCam) continue;
             glUseProgram(g.progRain);
             glUniformMatrix4fv(glGetUniformLocation(g.progRain, "uVP"), 1, GL_FALSE, v.vp.m);
             glUniform3f(glGetUniformLocation(g.progRain, "uCamPos"), v.eye.x, v.eye.y, v.eye.z);
@@ -2271,7 +2261,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
             glDrawArrays(GL_LINES, 0, 2 * n);
             glBindVertexArray(0);
         }
-        if (!g.steam.empty()) {
+        if (!underCam && !g.steam.empty()) {
             std::vector<float> buf; buf.reserve(g.steam.size() * 5);
             for (const App::Steam& st : g.steam) { buf.insert(buf.end(), { st.p.x, st.p.y, st.p.z, st.t / st.life, st.size }); if (buf.size() >= 128 * 5) break; }
             glBindBuffer(GL_ARRAY_BUFFER, g.steamVbo);
@@ -2290,9 +2280,21 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE); glDisable(GL_BLEND);
     }
+    if (v.world && underCam) {   // under the sea: below the surface horizon the background is the water colour (0.12.1: after the sky)
+        const V3 uc = UnderwaterCol(v.eye.y) * 0.85f;
+        auto tm = [](float x) { x = clampf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.f, 1.f); return std::pow(x, 1.f / 2.2f); };
+        glDisable(GL_CULL_FACE);
+        glUseProgram(g.progUnderBg);   // full-screen triangle at the far plane: only where nothing was drawn
+        glUniform3f(glGetUniformLocation(g.progUnderBg, "uCol"), tm(uc.x), tm(uc.y), tm(uc.z));
+        { const M4 inv = InverseGeneral(v.vp); glUniformMatrix4fv(glGetUniformLocation(g.progUnderBg, "uInvVP"), 1, GL_FALSE, inv.m); }
+        glBindVertexArray(g.emptyVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+    }
     if (v.world && underCam && g.waterIdx) {   // 0.12.1: diving: the sea surface seen from below (Snell's window with the sun)
-        glDisable(GL_CULL_FACE); glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE); glDepthMask(GL_TRUE);   // writes depth: later passes (fog, rays) see the surface, not open sky
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);   // see-through inside Snell's window
         glUseProgram(g.progWater);
         SetLightUniforms(g.progWater, v, lightVP, false);
         const App::Env& e = g.env;
@@ -2305,7 +2307,7 @@ static void RenderScene(const View& v, const M4& charModel, V3 shadowCenter, boo
         glBindVertexArray(g.waterVao);
         glDrawElements(GL_TRIANGLES, g.waterIdx, GL_UNSIGNED_INT, nullptr);
         glBindVertexArray(0);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); glDepthMask(GL_TRUE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); glDepthMask(GL_TRUE); glDisable(GL_BLEND);
     }
 
     if (g.sceneSamples) {

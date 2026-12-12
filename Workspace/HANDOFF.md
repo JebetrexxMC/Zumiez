@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.12.1** (versionCode 14). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.12.2** (versionCode 15). Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -295,4 +295,10 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - Rocks: kTreeVS treats iB.y > 500 as a packed ground gradient (1000 + qx*256 + qz, 0..255 -> -1..1) and shears the rock along it (75% of the slope, max 0.95). scatter.inl places the base plane on the lowest ground under two rings of samples. Trees still pass their (now unused) sway < 1 in iB.y.
 - Pause blur: 12 taps, radius 0.0045, mip 1, darken 0.62 (was mip 4, radius 0.035, 0.42).
 - Harness: `rocks121` (steep slope rocks + pause), `under` now also shoots toward the refracted sun.
+
+## 0.12.2 (the world above seen from underwater)
+- The sky block now also runs when the camera is under the sea (the sea from above, snow, rain and steam are skipped there). After it, progUnderBg (now with uInvVP) fills only downward rays with the water colour. Then the sea surface is drawn from below, blended and writing depth (without depth writes a later pass painted the open sky over it).
+- kWaterFS under-path: see-through inside a widened window (smoothstep(0.30, 0.62, I.y)), alpha = mix(1 - 0.68 * win, 1, murk) with murk = 1 - exp(-d * 0.025); a near-white sun glow on the real (unrefracted) sun direction, so there is no second sun.
+- finish(): when under water, things above the surface get the water fog only for the in-water part of the path.
+- Harness: `perfsky` (the sky in the PERFORMANCE and HIGH presets at noon and morning). Note: PERFORMANCE has clouds off by design.
 

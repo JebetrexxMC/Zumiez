@@ -30,6 +30,14 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.2
+
+![Looking up from under the sea: sky, clouds and sun through the surface](Docs/screenshots/under_sky_0122.jpg)
+![The shore seen from under the water](Docs/screenshots/under_shore_0122.jpg)
+
+- Looking up from underwater now shows the real world above the surface: the sky, clouds, the sun and the shore, trees and hills, all seen through a water tint that gets murkier toward the horizon. The flat painted circle around the sun is gone.
+- The sky and clouds are drawn while diving too. The sea surface from below now writes depth, so later passes no longer paint over it, and things above the water only get the underwater fog for the part of the view that is in the water.
+
 ## What's new in 0.12.1
 
 ![The sun seen from under the sea](Docs/screenshots/under_sun_0121.jpg)

@@ -175,6 +175,8 @@ vec3 tonemap(vec3 x) {
 vec3 finish(vec3 col, vec3 wpos) {
     float d = length(wpos - uCamPos);
     if (uUnder > 0.5) {   // sea water: red is absorbed first, then everything fades into blue-green murk
+        // 0.12.1: things above the surface (the shore, trees, seen through the surface) are only dimmed by the water part of the path
+        if (wpos.y > 0.0 && uCamPos.y < 0.0) d *= clamp(-uCamPos.y / max(wpos.y - uCamPos.y, 0.001), 0.0, 1.0);
         col *= exp(-d * vec3(0.32, 0.075, 0.055));
         col = mix(col, uUnderCol, 1.0 - exp(-d * 0.075));
         return pow(tonemap(col * 0.85), vec3(1.0 / 2.2));
@@ -732,21 +734,20 @@ void main() {
         vec3 Nd = -normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.7));   // normal facing the camera (ripples softened: no holes in the window)
         vec3 T = refract(I, Nd, 1.333);               // water -> air (0.12.1: normal facing the ray, n1/n2 = 1.333)
         float win = smoothstep(0.62, 0.72, I.y) * (dot(T, T) > 0.0 ? smoothstep(0.0, 0.12, T.y) : 0.0);
-        vec3 col; vec3 sunC = vec3(0.0);
-        if (dot(T, T) > 0.0 && win > 0.0) {
-            vec3 skyU = mix(uFogCol, uZenith, smoothstep(0.0, 0.5, T.y)) * 1.6;
-            col = skyU * win + uUnderCol * (1.0 - win);
-            // 0.12.1: the sun seen through the surface: a bright disk (wobbling with the ripples), a wide glow around it
-            float sd = max(dot(normalize(T), L), 0.0);
-            float sunU = smoothstep(0.99955, 0.99985, sd) * 30.0 + pow(sd, 400.0) * 5.0 + pow(sd, 60.0) * 0.9 + pow(sd, 8.0) * 0.15;
-            float up = smoothstep(-0.02, 0.06, L.y);
-            sunC = uSunCol * sunU * up * win;
-        } else col = uUnderCol * 0.8;
-        col += uUnderCol * 0.6 * (1.0 - win);
+        // 0.12.1: inside Snell's window the surface is see-through: the real sky, clouds, sun, the shore and trees
+        // (drawn behind it) show through, lightly tinted; beyond the critical angle it mirrors the dark water
+        win = max(win * 0.6, smoothstep(0.30, 0.62, I.y));   // a generous window (the scene behind is not bent), up from ~18-38 deg
+        vec3 col = mix(uUnderCol * 0.8, uUnderCol * 1.4 + vec3(0.02, 0.05, 0.06) * win, win);
+        float sd = max(dot(I, L), 0.0);                       // the glow sits on the sky's own sun (no second sun)
+        float up = smoothstep(-0.02, 0.06, L.y);
+        vec3 sunW = mix(uSunCol, vec3(dot(uSunCol, vec3(0.3, 0.5, 0.2))), 0.7);   // a near-white glow (no red ring at a low sun)
+        vec3 sunC = sunW * (pow(sd, 300.0) * 2.0 + pow(sd, 40.0) * 0.25) * up * win;
+        float dw = length(vWPos - uCamPos);
+        float murk = 1.0 - exp(-dw * 0.025);                                       // far parts of the surface fade into the water
         vec3 o = finish(col, vWPos);
-        // the sun shines through the murk: dimmed by the water between you and the surface, but far less than the sky
-        o = 1.0 - (1.0 - o) * exp(-sunC * exp(-length(vWPos - uCamPos) * 0.03));   // soft add in display space
-        oCol = vec4(o, 1.0);
+        o = 1.0 - (1.0 - o) * exp(-sunC * exp(-dw * 0.03));
+        float a = mix(1.0 - 0.68 * win, 1.0, murk);   // a third of the water colour stays on top
+        oCol = vec4(o, a);
         return;
     }
     vec3 R = reflect(-V, N); R.y = abs(R.y);
@@ -778,8 +779,14 @@ void main() {
 
 static const char* kUnderBgFS = R"(#version 300 es
 precision mediump float;
-uniform vec3 uCol; in vec2 vNdc; out vec4 oCol;
-void main() { oCol = vec4(uCol * (0.75 + 0.35 * clamp(vNdc.y * 0.5 + 0.5, 0.0, 1.0)), 0.0); }
+uniform vec3 uCol; uniform mat4 uInvVP; in vec2 vNdc; out vec4 oCol;
+void main() {
+    // 0.12.1: only below the sea surface's horizon: upward the sky (with clouds) is drawn and seen through the surface
+    vec4 a = uInvVP * vec4(vNdc, -1.0, 1.0), b = uInvVP * vec4(vNdc, 1.0, 1.0);
+    vec3 dir = b.xyz / b.w - a.xyz / a.w;
+    if (dir.y > 0.0) discard;
+    oCol = vec4(uCol * (0.75 + 0.35 * clamp(vNdc.y * 0.5 + 0.5, 0.0, 1.0)), 0.0);
+}
 )";
 
 // ---------------------------------------------------------------- sky

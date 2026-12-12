@@ -223,6 +223,18 @@ int main(int argc, char** argv)
         g.screen = Screen::Pause; g.pauseSel = 0; Frames(12, 0.033f); Shot("/tmp/z_pause_121.png");
         g.screen = Screen::Game;
     }
+    if (want("perfsky")) {   // 0.12.1: the sky / sun in each preset, above water and diving (red ring / missing clouds check)
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        for (int pr : { 0, 3 }) {
+            const Settings old = g.set; ApplyPreset(g.set, pr); ApplySettings(old);
+            for (float tod : { 11.f, 7.6f }) {
+                g.tod = tod; g.swim = false; g.dive = false; g.pos = V3(0, terrain::groundAt(0, 0), 0); Frames(4, 0.033f);
+                const V3 s = g.env.sun; g.camYaw = std::atan2(-s.x, -s.z) + PI; g.camPitch = -std::min(rad(28.f), std::asin(clampf(s.y, 0.f, 1.f)));
+                Frames(6, 0.033f);
+                char nm[64]; std::snprintf(nm, sizeof nm, "/tmp/z_psky_%d_%d.png", pr, (int)tod); Shot(nm);
+            }
+        }
+    }
     if (want("hud")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);
