@@ -125,20 +125,24 @@ static const char* Surface(float x, float z)
 // ---- beach waves: the shader's swash line and the amb_beach clip use the same cycle (6 waves, 8 s each)
 static const float kWaveAmp[6] = { 1.00f, 0.62f, 0.85f, 0.55f, 0.95f, 0.70f };   // = BEACH_WAVES in make_sounds.py
 static uint32_t hBeach = 0;
+static float g_beachT = -1.f;
 static float BeachTime()
 {
+    if (g_beachT >= 0.f) return g_beachT;   // test harness
     const float p = hBeach ? audio::Position(hBeach) : -1.f;
     return p >= 0.f ? p : (float)std::fmod(g.skyTime, 48.0);
 }
 // height (m) the wave runs up the beach right now: fast uprush with the hiss, slow backwash with the pebble rattle
-static float Swash()
+static float SwashAt(float t)
 {
-    const float t = BeachTime();
     const int k = ((int)(t / 8.f)) % 6; const float s = t - std::floor(t / 8.f) * 8.f;
     const float up = smooth01((s - 0.15f) / 1.65f), down = smooth01((s - 2.4f) / 5.0f);
     const float sh = up * (1.f - std::pow(down, 0.8f));
     return -0.12f + kWaveAmp[k] * 0.50f * sh;
 }
+static float Swash() { return SwashAt(BeachTime()); }
+// 0.11.0: >0 while the wave runs up the sand, <0 while it drains back (for the foam lace / sheet look)
+static float SwashVel() { const float t = BeachTime(); return (SwashAt(t) - SwashAt(std::max(t - 0.1f, 0.f))) * 10.f; }
 
 // ---- looping ambience voices
 struct Loop { const char* name; audio::Bus bus; uint32_t h = 0; float g = 0, pan = 0; };
@@ -220,7 +224,9 @@ static void Update(float dt, const V3& eye, float camYaw)
     float want[L_N] = {};
     want[L_CALM] = 0.45f * (1.f - windy) + 0.15f;
     want[L_STRONG] = 0.75f * smooth01((windy - 0.35f) / 0.55f);
-    want[L_GRASS] = 0.40f * grassAmt * (0.4f + 0.6f * windy) * (1.f - alt * 0.5f);
+    // grass / leaves in the wind: quiet when calm, swells with the weather's wind (a soft rustle, not a hiss)
+    const float windW = clampf(0.25f + 0.6f * g.wx.wind + 0.4f * g.wx.blizzard, 0.f, 1.f);
+    want[L_GRASS] = 0.26f * grassAmt * (0.35f + 0.65f * windW) * (1.f - alt * 0.5f) * (1.f - 0.8f * clampf(g.wx.snow, 0.f, 1.f));
     want[L_BEACH] = 0.95f * std::exp(-shoreD / 28.f);
     want[L_SURF] = 0.55f * std::exp(-shoreD / 220.f) * (1.f - 0.6f * std::exp(-shoreD / 28.f));
     want[L_RAIN] = 0.85f * smooth01(g.wx.rain);
@@ -256,6 +262,18 @@ static void Update(float dt, const V3& eye, float camYaw)
         }
     }
     stepPh = ph;
+    // ---- ice axe: the pick biting into the slope (traction) / the spike planted like a cane
+    static int axePlants = 0;
+    if (as.axePlants != axePlants) {
+        axePlants = as.axePlants;
+        if (as.climbW > 0.3f && !paused) {
+            const char* s = Surface(g.pos.x + std::sin(g.yaw) * 0.6f, g.pos.z + std::cos(g.yaw) * 0.6f);
+            const bool hard = !std::strcmp(s, "ice") || !std::strcmp(s, "frozen") || !std::strcmp(s, "rock") || !std::strcmp(s, "slab") || !std::strcmp(s, "wetrock");
+            char b[48]; std::snprintf(b, sizeof b, "step_%s_%d", s, RndI(4));
+            const float tr = smooth01(as.axeTracW);
+            audio::Play(Clip(b), audio::B_SFX, (0.30f + 0.35f * tr) * (g.fpp ? 1.f : 0.8f), 0.15f, (hard ? 1.7f : 1.35f) + (Rnd() - 0.5f) * 0.1f);
+        }
+    }
     // ---- falling, landing, getting hurt
     if (wasFall && !g.fall.on && !g.swim) ev.land = std::max(ev.land, 7.f);
     wasFall = g.fall.on;

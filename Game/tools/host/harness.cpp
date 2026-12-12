@@ -70,7 +70,8 @@ int main(int argc, char** argv)
         AnimState& as = g.animState; as = AnimState(); as.seed = (float)ci;
         float sp = kind == "walk" ? 1.4f : kind == "run" ? 3.9f : kind == "climb" ? 0.6f : 0.f;
         if (kind == "tired") { as.exhausted = true; as.stamina = 0.05f; }
-        if (kind == "climb") { as.climb = 1.f; as.slope = rad(50.f); as.holdItem = 3; g.heldPreview = IT_ICEAXE; }
+        if (kind == "climb") { as.climb = 1.f; as.axeTrac = 1.f; as.slope = rad(50.f); as.holdItem = 3; g.heldPreview = IT_ICEAXE; }
+        if (kind == "cane") { as.climb = 1.f; as.axeTrac = 0.f; as.slope = rad(34.f); as.holdItem = 3; g.heldPreview = IT_ICEAXE; sp = 0.9f; }
         if (kind == "axe") { as.holdItem = 3; g.heldPreview = IT_ICEAXE; sp = 1.4f; }
         if (kind.rfind("hold", 0) == 0) { as.holdItem = kind == "hold2" ? 2 : 1; as.holdW = 1; g.heldPreview = kind == "hold2" ? IT_BEANS : IT_WATER; }
         if (kind == "apple") { as.holdItem = 1; as.holdW = 1; as.holdPalmUp = true; g.heldPreview = IT_APPLE; }
@@ -93,6 +94,16 @@ int main(int argc, char** argv)
                 g.ui.End(); glFinish();
                 char nm[64]; std::snprintf(nm, sizeof nm, "/tmp/za_%s_%d_%d.png", kind.c_str(), view, k); Shot(nm);
             }
+    }
+    if (want("profile")) {   // shore profiles: heights from the open sea toward land along several rays
+        for (int a = 0; a < 90; a += 9) { V3 best; bool got = false;
+            for (float r = 200; r < 12000; r += 40) { const float x = 4500.f + std::sin(a * 0.0698f) * r, z = std::cos(a * 0.0698f) * r;
+                if (terrain::heightAt(x, z) < -6.f) { best = V3(x, 0, z); got = true; break; } }
+            if (!got) continue;
+            V3 dir = norm(V3(4500.f - best.x, 0, -best.z)), p = best;
+            for (int k = 0; k < 3000 && terrain::groundAt(p.x, p.z) < -2.f; ++k) p = p + dir * 1.f;
+            std::fprintf(stderr, "a%d:", a); for (int k = 0; k < 40; ++k) { V3 q = p + dir * (k * 2.f); std::fprintf(stderr, " %.1f", terrain::groundAt(q.x, q.z)); } std::fprintf(stderr, "\n"); }
+        return 0;
     }
     if (want("mapdump")) {   // heights over the map plus the continuation past its edges (for the preview image)
         const terrain::MapData& d = terrain::map();
@@ -534,6 +545,123 @@ int main(int argc, char** argv)
         g.hideHud = false;
         g.screen = Screen::Settings; g.edit = g.set; g.settingsReturn = Screen::Pause; g.settingsTab = 0; g.settingsScroll = 1e5f;
         Frames(1, 0.033f); Shot("/tmp/z_v10_settings.png"); g.screen = Screen::Game;
+    }
+    if (want("v11")) {   // 0.11.0: horizon shadows + volumetric fog at sunrise, SSR puddles, snow, grass shadows, settings
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);
+        g.stats = Stats(); g.hideHud = true; g.wx.rain = 0; g.wx.wet = 0; g.wx.puddle = 0; g_rainOverride = 0.f;
+        ApplyPreset(g.set, 4); g.set.preset = 4; g.set.dynPerf = 0; g.set.aa = 4; CreateShadowMap();
+        const char* only11 = getenv("V11");
+        auto w11 = [&](const char* k) { return !only11 || std::strstr(only11, k); };
+        float best = -1; V3 hp;
+        for (int z = -3000; z <= 3000; z += 50) for (int x = -3000; x <= 3000; x += 50) { const float h = terrain::heightAt(g.pos.x + x, g.pos.z + z); if (h > best) { best = h; hp = V3(g.pos.x + x, h, g.pos.z + z); } }
+        if (w11("sunrise")) {   // low sun behind the camera's left: long hill shadows + shafts in the morning haze
+            g_covOverride = 0.25f; g.wx.cov = 0.25f; g_fogOverride = 0.45f; g_heatOverride = 0.f;
+            g.tod = 6.7f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            const float yaw = std::atan2(g.env.light.x, g.env.light.z) + 0.5f;
+            g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(-4.f); g.camDist = 4.f;
+            Frames(30, 0.033f); Shot("/tmp/z_v11_sunrise.png");
+            const float yaw2 = std::atan2(-g.env.light.x, -g.env.light.z) + 0.9f;
+            g.yaw = yaw2; g.camYaw = yaw2; Frames(20, 0.033f); Shot("/tmp/z_v11_sunrise_away.png");
+        }
+        if (w11("puddle")) {    // after rain: puddles mirror the trees and the character
+            g_covOverride = 0.3f; g.wx.cov = 0.3f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.wx.wet = 1.f; g.wx.puddle = 1.f; g.wx.sinceRain = 0.5f;
+            g.tod = 16.5f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            g.camPitch = rad(14.f); g.camDist = 3.5f;
+            Frames(30, 0.033f); Shot("/tmp/z_v11_puddles.png");
+            g.wx.wet = 0; g.wx.puddle = 0;
+        }
+        if (w11("snow")) {      // cold spell: snowfall, snow settling on the ground, grass, rocks and trees
+            g_covOverride = 0.85f; g.wx.cov = 0.85f; g_fogOverride = 0.2f; g_snowOverride = 0.8f;
+            g.tod = 11.f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            g.camPitch = rad(6.f); g.camDist = 4.f;
+            Frames(40, 0.033f); Shot("/tmp/z_v11_snow.png");
+            g.wx.blizzard = 1.f; Frames(2, 0.033f); g.wx.blizzard = 1.f; Shot("/tmp/z_v11_blizzard.png");
+            g_snowOverride = -1.f; g.wx.snow = 0; g.wx.snowFall = 0; g.wx.blizzard = 0;
+        }
+        auto tele = [&](V3 p, float yaw, float pitch, float dist) {
+            g.pos = V3(p.x, terrain::groundAt(p.x, p.z), p.z); g.yaw = yaw; g.camYaw = yaw; g.camPitch = pitch; g.camDist = dist;
+            StreamTerrain(g.pos, -1.f); StreamGrass(g.pos, -1.f); scatter::Stream(g.pos, -1.f, ScatterQ()); BuildRadar(g.pos.x, g.pos.z);
+        };
+        if (w11("reef")) {      // 0.11.0: murkier sea: a reef seen from the shore, only the shallows clear
+            g_covOverride = 0.1f; g.wx.cov = 0.1f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.tod = 12.f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            V3 best; float bs = -1e9f;
+            for (int a = 0; a < 90; ++a) for (float r = 200; r < 12000; r += 40) {
+                const float x = 4500.f + std::sin(a * 0.0698f) * r, z = std::cos(a * 0.0698f) * r;
+                const float hh = terrain::heightAt(x, z);
+                if (hh > -3.f || hh < -9.f) continue;
+                const float reef = terrain::fbm(x * 0.012f - 13.f, z * 0.012f + 4.f, 3);
+                if (reef > bs) { bs = reef; best = V3(x, 0, z); }
+                break;
+            }
+            // walk back toward land until dry
+            V3 dir = norm(V3(4500.f - best.x, 0, -best.z)), p = best;
+            for (int k = 0; k < 400 && terrain::groundAt(p.x, p.z) < 0.6f; ++k) p = p + dir * 2.f;
+            std::fprintf(stderr, "reef at %.0f %.0f (%.2f), shore %.0f %.0f\n", best.x, best.z, bs, p.x, p.z);
+            tele(p - dir * 1.f, std::atan2(-dir.x, -dir.z), rad(32.f), 4.5f);
+            Frames(30, 0.033f); Shot("/tmp/z_v11_reef.png");
+        }
+        if (w11("swash")) {     // 0.11.0: waves run up the sand over the pebbles and drain back
+            g_covOverride = 0.15f; g.wx.cov = 0.15f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.tod = 10.f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            V3 best; bool got = false;
+            for (int a = 0; a < 90 && !got; ++a) for (float r = 200; r < 12000; r += 40) {   // open sea, not a river
+                const float x = 4500.f + std::sin(a * 0.0698f) * r, z = std::cos(a * 0.0698f) * r;
+                if (terrain::heightAt(x, z) < -6.f) { best = V3(x, 0, z); got = true; break; }
+            }
+            V3 dir = norm(V3(4500.f - best.x, 0, -best.z)), p = best;
+            for (int k = 0; k < 3000 && terrain::groundAt(p.x, p.z) < 0.4f; ++k) p = p + dir * 1.f;
+            dir = dir * -1.f;
+            std::fprintf(stderr, "beach at %.0f %.0f\n", p.x, p.z);
+            if (std::getenv("NOCONTACT")) g.set.contactSh = 0;
+            tele(p - dir * 3.f, std::atan2(dir.x, dir.z) + 0.6f, rad(30.f), 4.f);
+            Frames(20, 0.033f);
+            gaud::g_beachT = 1.45f; Frames(1, 0.0f);
+            std::fprintf(stderr, "swash %.2f v %.2f\n", gaud::Swash(), gaud::SwashVel()); Shot("/tmp/z_v11_swash_up.png");
+            gaud::g_beachT = 4.6f; Frames(1, 0.0f);
+            std::fprintf(stderr, "swash %.2f v %.2f\n", gaud::Swash(), gaud::SwashVel()); Shot("/tmp/z_v11_swash_back.png");
+        }
+        if (w11("river")) {     // 0.11.0: river caustics and the small ripples, from the bank
+            g_covOverride = 0.05f; g.wx.cov = 0.05f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.tod = 12.5f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            const auto& rs = scatter::rsegs; const auto& r = rs[rs.size() / 3];
+            const float dx = r.bx - r.ax, dz = r.bz - r.az, l = std::sqrt(dx * dx + dz * dz);
+            V3 c((r.ax + r.bx) * 0.5f, 0, (r.az + r.bz) * 0.5f), pp(dz / l, 0, -dx / l), p = c;
+            for (int k = 0; k < 200 && terrain::groundAt(p.x, p.z) < 0.3f; ++k) p = p + pp * 0.5f;
+            std::fprintf(stderr, "river bank %.0f %.0f hw %.0f\n", p.x, p.z, r.hw);
+            tele(p, std::atan2(-pp.x, -pp.z), rad(40.f), 3.5f);
+            Frames(30, 0.033f); Shot("/tmp/z_v11_river.png");
+        }
+        if (w11("fgen")) {      // 0.11.0 frame generation: a rendered frame, then a generated one after a camera turn
+            g_covOverride = 0.2f; g.wx.cov = 0.2f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.tod = 15.f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            tele(V3(5730.f, 0, -190.f), 2.6f, rad(22.f), 4.f);
+            g.set.frameGen = 0; Frames(30, 0.033f);
+            g.set.frameGen = 1; g.fgPhase = 1; Frames(1, 0.033f); Shot("/tmp/z_v11_fg_real.png");
+            g.camYaw += 0.05f; g.camPitch += 0.02f; Frames(1, 0.0f); Shot("/tmp/z_v11_fg_gen.png");
+            g.fgPhase = 1; g.set.frameGen = 0; Frames(1, 0.0f); Shot("/tmp/z_v11_fg_truth.png");
+        }
+        if (w11("rocks")) {     // 0.11.0: 16 rock types with mud, by the river
+            g_covOverride = 0.2f; g.wx.cov = 0.2f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.tod = 15.f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            tele(V3(5730.f, 0, -190.f), 2.6f, rad(22.f), 4.f);
+            if (std::getenv("NOSSR")) g.set.ssr = 0;
+            Frames(30, 0.033f); Shot("/tmp/z_v11_rocks.png");
+        }
+        if (w11("grass")) {     // grass shadows (all sizes) by a forest edge in the morning
+            g_covOverride = 0.15f; g.wx.cov = 0.15f; g_fogOverride = 0.f; g_heatOverride = 0.f;
+            g.tod = 8.5f; g.wx.hours = 72.0 + g.tod; ComputeEnv(g.tod);
+            const float yaw = std::atan2(-g.env.light.x, -g.env.light.z) + 1.2f;
+            g.yaw = yaw; g.camYaw = yaw; g.camPitch = rad(30.f); g.camDist = 3.f;
+            Frames(20, 0.033f); Shot("/tmp/z_v11_grass_shadows.png");
+        }
+        g_covOverride = -1.f; g_fogOverride = g_heatOverride = g_rainOverride = -1.f;
+        if (w11("settings")) {
+            g.hideHud = false;
+            g.screen = Screen::Settings; g.edit = g.set; g.settingsReturn = Screen::Pause; g.settingsTab = 0; g.settingsScroll = 1e5f;
+            Frames(1, 0.033f); Shot("/tmp/z_v11_settings.png"); g.screen = Screen::Game;
+        }
     }
     if (want("nature") || want("peaks")) { const bool onlyPeaks = want("peaks") && !want("nature");   // taiga forest, flower meadow, river with rocks, coral reef, snowy peaks
         SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f);

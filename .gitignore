@@ -3,3 +3,4 @@ dist/
 Game/build/
 Game/debug.keystore
 *.blend1
+__pycache__/

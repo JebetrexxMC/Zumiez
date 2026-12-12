@@ -49,6 +49,10 @@ struct AnimState {
     bool aimOn = false;      // first person: the head follows the camera
     float aimYaw = 0, aimPitch = 0;   // relative to the body, radians (pitch + = down)
     float climb = 0;         // 0..1 climbing a steep slope with the ice axe (target, smoothed by the animator)
+    float axeTrac = 0;       // 0..1 steep ice (> 40 deg): piolet traction swing; 0 = piolet canne (axe as a cane, spike planted uphill)
+    float axeTracW = 0;      // animator: smoothed traction weight
+    int axePlants = 0;       // animator: counts each pick / spike plant (the game plays a sound when it changes)
+    float axeU = 0;          // animator: right-arm swing cycle 0..1
     float slope = 0;         // uphill angle along the facing direction, radians (+ up, - down)
     int holdItem = 0;        // 0 nothing, 1 small item in the right hand, 2 item in both hands, 3 ice axe (hangs / climbs)
     float ragdoll = 0;       // 0..1 limp ragdoll body while falling / tumbling down a slope (target, smoothed)

@@ -16,7 +16,7 @@ constexpr float kHeights[kVariants] = { 0.12f, 0.20f, 0.30f, 0.42f, 0.58f, 0.78f
 struct Quality { float density, nearR; };      // clumps per m2 at full density, radius of full density
 inline Quality QualityFor(int q)
 {
-    static const Quality t[5] = { { 0, 0 }, { 3.5f, 8.f }, { 6.5f, 12.f }, { 10.f, 16.f }, { 15.f, 22.f } };
+    static const Quality t[5] = { { 0, 0 }, { 1.9f, 8.f }, { 3.6f, 12.f }, { 5.6f, 16.f }, { 8.4f, 22.f } };   // 0.11.0: ~55 % of the old density (lighter meadows)
     return t[q < 0 ? 0 : q > 4 ? 4 : q];
 }
 inline float DistanceFor(int d) { static const float t[4] = { 30.f, 60.f, 100.f, 150.f }; return t[d < 0 ? 0 : d > 3 ? 3 : d]; }
@@ -57,7 +57,7 @@ inline void BuildClump(std::vector<float>& v, std::vector<uint16_t>& idx)
     }
 }
 
-// Clump instances of a tile: x, y, z, w (variant + rotation fraction, or -1 when the spot has no grass).
+// Clump instances of a tile: x, y, z, w (variant + rotation fraction, or -1 when the spot has no grass), dy/dx, dy/dz.
 // The first `count` of the `full` sequence are generated; the sequence is the same for any count.
 inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& out, float& ymin, float& ymax)
 {
@@ -67,7 +67,7 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
     float hg[11][11];                                         // corners + one ring for slopes
     for (int j = -1; j <= G; ++j) for (int i = -1; i <= G; ++i) hg[j + 1][i + 1] = heightAt(ox + i * kSpacing, oz + j * kSpacing);
     auto H = [&](int i, int j) { return hg[j + 1][i + 1]; };
-    out.resize((size_t)count * 4);
+    out.resize((size_t)count * 6);
     ymin = 1e9f; ymax = -1e9f;
     uint32_t seed = (uint32_t)tx * 73856093u ^ (uint32_t)tz * 19349663u ^ 0x9e3779b9u;
     auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (seed & 0xffffff) / 16777216.f; };
@@ -94,9 +94,12 @@ inline void BuildTile(int tx, int tz, int full, int count, std::vector<float>& o
         const float gn = fbm(wx * 0.07f - 2.f, wz * 0.07f + 5.f, 3);
         const float thin = clampf((-0.22f - gn) / 0.3f, 0.f, 1.f) * 0.4f;
         const bool gap = rg < thin;
-        float* o = &out[(size_t)k * 4];
+        float* o = &out[(size_t)k * 6];
         o[0] = wx; o[1] = y; o[2] = wz;
         o[3] = (bare || gap) ? -1.f : (float)(int)(tallness * kVariants) + rr * 0.999f;
+        // ground gradient of the triangle under the clump: blade roots follow the slope (no floating on the downhill side)
+        if (fx + fz <= 1.f) { o[4] = (hb - ha) / kSpacing; o[5] = (hc - ha) / kSpacing; }
+        else { o[4] = (hd - hc) / kSpacing; o[5] = (hd - hb) / kSpacing; }
         ymin = std::min(ymin, y); ymax = std::max(ymax, y);
     }
     if (count == 0) { ymin = ymax = H(0, 0); }

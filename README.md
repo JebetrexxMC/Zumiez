@@ -30,6 +30,64 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.11.0
+
+![Sunrise: horizon shadows and volumetric fog](Docs/screenshots/sunrise_0110.jpg)
+![Morning haze toward the mountains](Docs/screenshots/haze_0110.jpg)
+![Snowfall](Docs/screenshots/snow_0110.jpg)
+![Blizzard](Docs/screenshots/blizzard_0110.jpg)
+![Grass shadows](Docs/screenshots/grass_shadows_0110.jpg)
+![Ice axe: piolet traction](Docs/screenshots/axe_traction_0110.jpg)
+![Ice axe: piolet canne](Docs/screenshots/axe_cane_0110.jpg)
+![Exhausted: head down](Docs/screenshots/exhausted_0110.jpg)
+![Waves washing up the beach over the pebbles](Docs/screenshots/swash_0110.jpg)
+![River caustics and ripples](Docs/screenshots/river_caustics_0110.jpg)
+![Muddy rocks by the river](Docs/screenshots/rocks_0110.jpg)
+![New graphics settings](Docs/screenshots/settings_0110.jpg)
+
+- **Ice axe used for balance, not climbing**: holding the ice axe on any slope steeper than about 24° (walking or standing still), the character now uses it the way mountaineers do. On moderate slopes it is planted like a cane. On steep ground both hands grip it in front of the body: the spike is driven into the slope ahead, the body steps up past the planted axe, then it is pulled out and planted again. Standing still, the axe stays planted for support. The old overhead hand-over-hand climbing pose is gone.
+- **Murkier, more realistic sea**: seen from above, the sea floor, reefs and rocks fade into blue-green murk along the light path (red light goes first), so only the shallows near the shore stay clear. The surface is also less see-through.
+- **16 rock types, big and small**: the three scanned rocks now come in 16 shapes (stretched, flattened, lumpy, slab-like). Four of them are large boulders on slopes, scree and riverbanks. Rocks have caked mud on their lower sides and in hollows, damp and slightly glossy.
+- **Sea-floor and river-bed trenches**: small winding trenches and runnels cut into the sandy sea floor and river beds in places.
+- **New island shapes**: the mainland is no longer a square box. It now has an irregular, natural coastline with peninsulas, headlands and wide bays, and is about the same size as before. The big island to the south has a lobed, uneven outline too. The rivers that reached the old coast now wind on to the new one.
+- **Only two landmasses**: the small scattered islands and islets are gone. Only the mainland and the big island remain.
+- **Lower mountains**: peaks are about 15 % lower (the highest is now about 410 m instead of about 490 m). The snow line and alpine zone moved down with them.
+- **Lighter vegetation**: grass is about half as dense, and forests and flower meadows are about half as dense too.
+- **Frame generation (GRAPHICS > FRAME GENERATION: 2X)**: a built-in alternative to tools like Lossless Scaling. Every other frame isn't rendered. Instead, the last finished image is re-projected to the new camera position using the depth buffer, so the view turns and moves at the full frame rate while the GPU renders only half the frames. Game logic, controls and the HUD still update every frame. It works together with the FSR 1.0 upscaler and helps most on low and mid Android GPUs.
+- **Waves washing up the beach**: in time with the beach sound, a thin, see-through sheet of sea water runs up the sand with a bubbly foam front, then drains back and leaves a lace of foam on the wet sand. A band of wet, shiny pebbles lines the swash zone.
+- **River caustics and ripples**: rivers now have their own look. Small ripples on the surface never stop, and they act like lenses, focusing sunlight into a bright, shifting web of lines on the river bed that drifts with the current. The sea keeps its broader swell and softer shallow-water caustics. Rivers are clearer near you, and river banks get a still waterline instead of beach surf.
+- **Gentler beaches**: the ground flattens out around sea level (about 1:10 instead of 1:4), so beaches are wider and the waves have room to run up the sand.
+- **Shader precision fix**: every shader now declares `precision highp int`. On GPUs that run the default `mediump int` at 16 bits, the integer noise hash broke, which silently disabled the sun glitter, pebbles, foam and other noise patterns.
+- **No more speckles on the character**: contact shadows skip the character (they caused dark speckles when the sun was behind the camera), and the sun glitter on the water is round instead of square.
+- **Cleaner shallows**: contact shadows and screen-space GI no longer speckle the sea floor seen through the water, and the contact-shadow march uses interleaved gradient noise (smooth, low-discrepancy jitter) instead of white noise.
+- **Softer bloom and depth of field, less lag**: the sun glow, god rays and lens flare are dimmer and use fewer samples (24 instead of 40 on HIGH). Depth of field is lighter, uses half the samples, and turns off by itself when adaptive performance kicks in.
+- **Clouds move again**: the clouds drift with the wind. They move faster in strong wind and much faster in a blizzard.
+- **Ice axe animations based on motion capture**: on moderate slopes (31–40°) the character uses the axe like a cane (piolet canne). The palm rests on the axe head and the spike is planted uphill, moved forward every second step. On steeper ground (above 40°) the character uses piolet traction. The right arm swings the axe on a path taken from CMU motion-capture chopping data (subject 86, trial 04, from the DAZ-converted set you uploaded). It winds up overhead, strikes into the slope, then pulls down on the planted pick while the left hand grabs higher. Every plant makes a sound that matches the surface (ice, rock, snow and so on).
+- **Exhausted pose**: when exhausted, the head now hangs and looks down at the ground and rises and falls with each heavy breath.
+- **Snow**: cold spells (after day 3) turn showers into snow, first on the peaks. Snow builds up on the ground, rocks, grass tips and tree foliage, then melts slowly once it warms up. Heavy snowfall sometimes turns into a blizzard, with dense flakes blown sideways.
+- **Wind**: one wind field is shared by grass, flowers, bushes and trees. Gusts move across the land as waves, so you can watch a gust cross a meadow and then reach the trees. Wind strength comes from the weather.
+- **Grass sound fixed**: the grass and leaf ambience was mostly high-frequency hiss, which sounded fizzy. It is now a soft, low rustle that rises with gusts. Energy above 3 kHz dropped from about 90 % to 4 %, the sound is quieter overall, and it follows the real wind.
+- **Grass casts shadows**: every grass type and size (short, tall and seeded) now casts shadows into the world shadow map near the player, on flat ground and on hills (SHADOWS HIGH or above).
+- **Floating objects fixed**: rocks, stumps, fallen logs, flowers and coral now sit on the lowest ground under their footprint, so the downhill side no longer floats. Fallen logs touch the ground along their whole length. Trees also never sit above the coarser terrain drawn far away. Grass clump roots follow the slope instead of floating on the downhill side.
+- **New graphics effects** (GRAPHICS tab; each one can be switched on or off):
+  - SMAA (anti-aliasing option): morphological edge anti-aliasing in the post pass, sharper than FXAA.
+  - FSR upscaling: when the render scale is below 100 %, a simplified FSR 1 (edge-adaptive upscale plus RCAS-style sharpening) replaces plain stretching.
+  - Screen-space reflections: puddles, wet ground and the sea reflect what is on screen (trees, the character, hills).
+  - Tone mapping: ACES, Filmic (Hable) or Reinhard.
+  - Colour LUT presets: Warm, Cool, Teal & Orange, Vintage and Noir colour grading.
+  - Horizon shadows: a second, far shadow map makes hills and mountains cast long shadows across far valleys at sunrise and sunset.
+  - Contact shadows: fine screen-space shadows where objects touch the ground.
+  - RTGI (ULTRA): screen-space global illumination that adds bounce light and colour bleeding. It is a ray-marched approximation, not hardware ray tracing.
+  - Heat haze: shimmer over hot ground on summer days.
+  - Dithered fade: when the camera gets very close to the character or objects, they fade out with an ordered dither pattern instead of clipping.
+  - Volumetric fog: light shafts through fog, mist and snowfall, using the shadow maps.
+  - Atmospheric scattering: blue Rayleigh tint and a Mie sun glow on far terrain.
+  - Vignette: OFF, SUBTLE (the default, softer than before) or MEDIUM.
+- **Android performance**:
+  - On first launch the GPU (OpenGL renderer name) is matched against the device list, and a preset is chosen to suit it. Low-end GPUs such as Mali-G52, Adreno 610 and PowerVR GE8320 get PERFORMANCE at 30 fps. Entry mid-range GPUs (Mali-G57 MC2, Adreno 619) get LOW. Upper mid-range GPUs (Mali-G78, Adreno 725, Xclipse 540) get MEDIUM. High-end GPUs (Adreno 740+, Immortalis, Xclipse 940+, Tensor G5/G6) get HIGH. You can change it at any time.
+  - A thermal monitor (idea from the cpu_monitor / chillout tools) reads the Android thermal status and the CPU/GPU temperature sensors. Adaptive performance lowers the effects before the phone overheats and the system throttles it, which avoids sudden stutter.
+  - Adaptive performance drops the costliest new effects first (RTGI, then reflections, then volumetric fog).
+
 ## What's new in 0.10.0
 
 ![Day fog](Docs/screenshots/fog_0100.jpg)

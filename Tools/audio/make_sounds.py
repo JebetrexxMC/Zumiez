@@ -486,9 +486,23 @@ def wind_gen(strength):
 
 
 def grass_gen(n, rng):
-    gust = curve(n, 0.3, rng, 0.1, 1.0) ** 1.5
-    fl = curve(n, 14, rng, 0.2, 1.0) ** 2
-    return bp(white(n, rng), 2200, 9000) * gust * fl + bp(white(n, rng), 600, 2000) * gust * 0.25
+    """wind through grass and leaves: a soft, low 'whoosh' that swells with slow gusts plus a gentle rustle of
+    blades brushing together during the gusts. Pink (not white) noise, rolled off above ~3.5 kHz so it never
+    turns into a hiss / fizz; the rustle comes from sparse low-passed crackle grains, not a fast flutter."""
+    gust = curve(n, 0.12, rng, 0.05, 1.0) ** 2.2                    # slow swells, mostly calm between them
+    sway = curve(n, 0.9, rng, 0.5, 1.0)                              # blades swaying
+    body = lp(bp(pink(n, rng), 180, 1400), 1100) * (0.25 + 0.75 * gust) * sway * 0.9
+    rust = np.zeros(n)                                               # rustle grains, denser in the gusts
+    k = int(n / SR * 55)
+    pos = rng.integers(0, n - 2000, k)
+    for p0 in pos:
+        if rng.uniform() > 0.15 + 0.85 * gust[p0]:
+            continue
+        m = int(rng.uniform(0.008, 0.03) * SR)
+        g = lp(white(m, rng), rng.uniform(1800, 3200)) * np.hanning(m) * rng.uniform(0.2, 0.6)
+        rust[p0:p0 + m] += g
+    rust = lp(hp(rust, 400), 3500) * 0.55
+    return body + rust * (0.3 + 0.7 * gust)
 
 
 def beach_loop(rng):

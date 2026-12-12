@@ -220,6 +220,33 @@ void Animator::Bind(const ZModel& m, const ZClip* runClip)
 
 // Where the thumb should point for a forearm / hand along d: forward when the arm hangs, tipping up as the
 // elbow bends the forearm forward (run), so it stays perpendicular to the bone and never flips backwards.
+// one-handed axe swing, right hand relative to the right shoulder (normalised by arm length; x = actor left, y up,
+// z forward). Extracted from CMU Graphics Lab motion capture, subject 86 trial 04 (chopping), DAZ-converted BVH:
+// the first 12 samples are the wind-up, the rest the strike.
+static const float kAxeSwing[19][3] = {
+ {0.192f,-0.580f,0.581f},{0.216f,-0.471f,0.491f},{0.192f,-0.321f,0.474f},{0.176f,-0.125f,0.616f},
+ {0.177f,0.196f,0.799f},{0.120f,0.567f,0.771f},{0.118f,0.793f,0.636f},{0.135f,0.924f,0.446f},
+ {0.132f,0.996f,0.287f},{0.112f,1.040f,0.193f},{0.133f,1.057f,0.158f},{0.141f,1.052f,0.146f},
+ {0.152f,1.025f,0.176f},{0.154f,0.950f,0.239f},{0.144f,0.836f,0.319f},{0.134f,0.700f,0.357f},
+ {0.108f,0.593f,0.417f},{-0.023f,0.456f,0.539f},{-0.150f,0.113f,0.675f} };
+static V3 AxeKey(float f)   // fractional sample, shoulder-relative metres (arm ~0.55 m, one-handed: less across the body)
+{
+    f = clampf(f, 0.f, 18.f);
+    const int i = std::min(17, (int)f); const float t = f - (float)i;
+    const float* a = kAxeSwing[i]; const float* b = kAxeSwing[i + 1];
+    return V3((a[0] + (b[0] - a[0]) * t) * 0.3f, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t) * 0.55f;
+}
+// piolet traction cycle: u 0..0.55 the planted pick is pulled down past the chest as the body climbs, 0.55..0.80
+// wind-up back overhead (mocap 3 -> 11), 0.80..1.0 strike forward into the slope (mocap 11 -> 16, planted at u = 1)
+static V3 AxeSwingHand(float u)
+{
+    const V3 plant = AxeKey(16.f) + V3(0, 0, 0.12f), low = V3(0.02f, -0.12f, 0.34f);
+    if (u < 0.55f) { const float t = smooth01(u / 0.55f); return lerp(plant, low, t); }
+    if (u < 0.80f) { const float t = smooth01((u - 0.55f) / 0.25f); const V3 k = AxeKey(3.f + 8.f * t);
+                     return lerp(low, k, smooth01(std::min(1.f, t * 3.f))); }
+    const float t = (u - 0.80f) / 0.20f;                  // accelerating strike
+    return lerp(AxeKey(11.f + 5.f * t * t), plant, smooth01((t - 0.7f) / 0.3f));
+}
 static V3 ThumbAim(V3 d, V3 fwd, V3 up, float cold)
 {
     const float e = std::atan2(dot(d, fwd), std::max(0.05f, -dot(d, up)));   // 0 hanging, ~90 deg forearm level
@@ -247,11 +274,24 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     approach(s.coldW, s.cold, 0.25f);
     approach(s.fearW, s.fear, 0.3f);
     approach(s.climbW, clampf(s.climb, 0.f, 1.f), 2.2f);
+    approach(s.axeTracW, clampf(s.axeTrac, 0.f, 1.f), 1.5f);
+    if (s.climbW > 0.05f) {   // axe cycle: one swing / plant per stride (both feet), spike-plant at the end of the strike
+        const float u0 = s.axeU;
+        const float plantU = s.axeTracW > 0.5f ? 0.97f : 0.5f;
+        if (v > 0.15f) s.axeU = std::fmod(s.axeU + dt * std::max(0.35f, v * 0.9f) / std::max(0.4f, 1.1f), 1.f);
+        else {   // 0.11.0: standing on the slope: the axe stays planted (spike / pick in the snow) for balance
+            const float hold = s.axeTracW > 0.5f ? 0.02f : 0.5f;
+            s.axeU += clampf(std::remainder(hold - s.axeU, 1.f), -dt * 0.8f, dt * 0.8f);
+            s.axeU = s.axeU - std::floor(s.axeU);
+        }
+        if ((u0 < plantU && s.axeU >= plantU) || (s.axeU < u0 && plantU > u0)) s.axePlants++;
+    } else s.axeU = 0;
     approach(s.slopeS, clampf(s.slope, rad(-50.f), rad(70.f)), 1.6f);
     approach(s.holdW, (s.holdItem > 0 && !s.exhausted) ? 1.f : 0.f, 2.8f);    // pick-up: about 0.35 s
     const float exW = smooth01(s.exhaustW), fearW = smooth01(s.fearW);
     const float climbW = smooth01(s.climbW) * (1.f - exW);
     const float holdW = smooth01(s.holdW) * (1.f - exW) * (1.f - climbW);
+    const float tracW = climbW * smooth01(s.axeTracW), caneW = climbW - tracW;   // piolet traction / piolet canne
     const float coldW = smooth01(s.coldW) * (1.f - exW) * (1.f - climbW) * (1.f - holdW * 0.7f);
     const float upS = std::max(0.f, s.slopeS);   // uphill angle
     // breathing: faster and deeper when tired / exhausted / scared
@@ -341,7 +381,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                      qaxis(X, rad(12.f) * exW);
     // torso: forward lean with speed, breathing, look distribution, exhaustion bend, cold hunch
     // uphill: lean into the slope; climbing with the axe: bent well forward toward the face
-    const float lean = rad(lerpf(2.f, 11.f, runW)) * walkW + rad(3.f) * s.tiredW * walkW + upS * 0.35f * walkW + rad(30.f) * climbW;
+    const float lean = rad(lerpf(2.f, 11.f, runW)) * walkW + rad(3.f) * s.tiredW * walkW + upS * 0.35f * walkW + rad(15.f) * tracW + rad(9.f) * caneW;   // 0.11.0: upright stance on the planted axe (was 30 / 12)
     const float bendEx = rad(48.f) * exW, hunch = rad(9.f) * coldW;
     if (spine1 >= 0) qm[spine1] = qaxis(X, lean * 0.4f + bendEx * 0.35f + hunch * 0.3f) * qaxis(Y, rad(lerpf(3.f, 6.f, runW)) * std::cos(2.f * PI * s.phase) * walkW + s.lookYaw * 0.06f) *
                                   qaxis(Z, s.weight * rad(2.f));
@@ -349,7 +389,8 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
                                   qaxis(Y, s.lookYaw * 0.10f) * qaxis(Z, s.weight * rad(2.f));
     if (spine3 >= 0) qm[spine3] = qaxis(X, lean * 0.25f - rad(0.8f) * breathe + bendEx * 0.3f + hunch * 0.35f - rad(4.f) * s.startle) *
                                   qaxis(Y, rad(3.f) * std::cos(2.f * PI * s.phase) * walkW + s.lookYaw * 0.14f + (s.fidgetKind == 2 ? rad(22.f) * fid : 0.f));
-    const float headComp = -(bendEx * 0.75f) - hunch * 0.5f;   // keep looking forward while bent over
+    // exhausted: the head hangs and looks down at the ground, heaving with each breath (no longer held up to look ahead)
+    const float headComp = -(bendEx * 0.75f) * (1.f - 0.85f * exW) - hunch * 0.5f + rad(26.f) * exW + rad(1.6f) * exW * breathe;
     const float neckTilt = s.fidgetKind == 1 ? rad(14.f) * std::sin(2.f * PI * s.fidgetT) * fid / std::max(0.2f, fid) * fid : 0.f;
     if (neck >= 0) qm[neck] = qaxis(Y, s.lookYaw * 0.30f + (s.fidgetKind == 2 ? rad(30.f) * fid : 0.f)) *
                               qaxis(X, -lean * 0.45f + rad(0.4f) * breathe + s.lookPitch * 0.4f + headComp * 0.5f) * qaxis(Z, neckTilt * 0.5f);
@@ -369,7 +410,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         const float load = std::max(0.f, std::sin(2.f * PI * ph * 2.f)) * (ph - std::floor(ph) < 0.25f ? 1.f : 0.f);
         float knee = (rad(lerpf(4.f, 12.f, runW)) + rad(lerpf(58.f, 100.f, runW)) * swing + rad(12.f) * load) * walkW + rad(2.f) * idleW;
         // uphill / climbing: lift the swing leg higher (high steps), knees stay bent
-        const float lift = std::min(upS, rad(40.f)) * walkW + rad(18.f) * climbW;
+        const float lift = std::min(upS, rad(40.f)) * walkW + rad(8.f) * climbW * walkW;
         thighA += lift * (0.9f * swing + 0.25f);
         knee += lift * (1.4f * swing + 0.35f);
         if (thigh[side] >= 0) qm[thigh[side]] = hinge(boneDir(m.bones[thigh[side]]), Z, thighA) * qaxis(Y, sg * rad(5.f) * free);
@@ -394,7 +435,7 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         // closed fist around a shaft / can / bottle, a softer cup around a round apple
         const float gripCurl = s.holdItem == 3 ? 3.7f : s.holdPalmUp ? 2.9f : 3.4f;
         if (grips) fingerCurl[side] = lerpf(fingerCurl[side], gripCurl, std::max(holdW, s.holdItem == 3 ? smooth01(s.holdW) : 0.f));
-        fingerCurl[side] = lerpf(fingerCurl[side], 2.4f, climbW);
+        fingerCurl[side] = lerpf(fingerCurl[side], side == 1 ? 3.7f : lerpf(2.4f, 3.6f, smooth01(s.axeTracW)), climbW);   // fists round the axe
         if (clav[side] >= 0) {
             const float roll = s.fidgetKind == 0 ? fid : 0.f;
             qm[clav[side]] = qaxis(Z, sg * (rad(0.9f) * breathe * (1.f + exW) + rad(7.f) * coldW + rad(9.f) * s.startle + rad(6.f) * roll)) *
@@ -528,11 +569,26 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
             // eating / drinking: the item goes to the mouth
             if (useW > 0.01f && (s.holdItem == 2 || (s.holdItem == 1 && sd == 1)))
                 addArm(sd, useW, mouth + X * (s.holdItem == 2 ? sg * 0.06f : -0.01f) + Z * 0.05f - Y * 0.10f, -Y * 0.7f + X * (sg * 0.7f));
-            // climbing with the ice axe: arms reach up the slope in turn (axe in the right hand swings in, left hand grabs)
-            if (climbW > 0.01f) {
-                const float ph = s.phase + (sd ? 0.5f : 0.f);
-                const float raise = 0.5f + 0.5f * std::cos(2.f * PI * ph);
-                addArm(sd, climbW, sh[sd] + Z * (0.36f + 0.10f * raise) + Y * lerpf(-0.18f, 0.22f, raise) + X * (sg * 0.02f), -Y * 0.6f + X * (sg * 0.8f));
+            // steep ground (0.11.0): the ice axe is a support, not a climbing hold. The right hand on the head stabs the
+            // axe into the slope ahead (a short version of the mocap swing: lift, drive in, plant), the left hand holds
+            // the shaft below it, and the body steps up past the planted axe leaning on it with both hands
+            // (self-belay / piolet ancre). Standing still the axe stays planted and both hands rest on it.
+            if (tracW > 0.01f) {
+                // u 0..0.6: the axe is planted ahead, the body steps up past it (the hands come closer and lower);
+                // 0.6..0.8: pull it out and lift it a little; 0.8..1: drive the spike into the slope ahead again
+                const float u = s.axeU;
+                const V3 pA = Z * 0.50f - Y * 0.24f, pB = Z * 0.30f - Y * 0.40f, pL = Z * 0.32f - Y * 0.06f;
+                V3 off = u < 0.6f ? lerp(pA, pB, smooth01(u / 0.6f)) : u < 0.8f ? lerp(pB, pL, smooth01((u - 0.6f) / 0.2f)) : lerp(pL, pA, smooth01((u - 0.8f) / 0.2f));
+                const V3 rh = sh[1] + off + X * 0.13f;   // in front of the body, so both hands reach the shaft
+                const V3 shaftDown = norm(-Y + Z * 0.75f);
+                if (sd == 1) addArm(sd, tracW, rh, -Y * 0.7f - X * 0.5f);
+                else addArm(sd, tracW, rh + shaftDown * 0.24f + X * 0.03f, -X * 0.6f + Z * 0.2f - Y * 0.6f);
+            }
+            // piolet canne (moderate): the right palm rests on the axe head, the spike planted uphill like a cane,
+            // moved forward every second step; the left arm swings with the walk
+            if (caneW > 0.01f && sd == 1) {
+                const float fw = 0.5f - 0.5f * std::cos(2.f * PI * s.axeU);
+                addArm(sd, caneW, sh[1] + Z * (0.24f + 0.10f * fw) - Y * (0.52f - 0.04f * fw) + X * 0.04f, -Y * 0.9f - X * 0.3f);
             }
             // exhausted: palms on top of the thighs just above the knees (wrist above the leg, never inside it)
             if (exW > 0.01f && calf[sd] >= 0)

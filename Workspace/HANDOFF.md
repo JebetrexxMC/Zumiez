@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.8.0** (versionCode 9). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.11.0** (versionCode 12). Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -250,3 +250,35 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - World shadows: second shadow map (unit 15, 1024/2048) drawn from trees, rocks, flowers, coral and the character; `shadowAll()` in ZLIGHT_COMMON. Grass receives but does not cast.
 - Map: src/map.inl (namespace zmap) builds terrain-matched tiles incrementally (LRU 240); Screen::Map with drag/pinch, waypoint (waypoint.txt), radar overlay and forecast. Harness modes `v10` and `map10`.
 - Settings rows scroll by drag (a.settingsScroll), scissor-clipped.
+
+## 0.11.0 (snow, wind, ice axe mocap, post effects, Android tiers)
+- Weather: `wx.temp` (WxTemp + lapse 0.012 C/m), `snowFall`, `snow` (cover), `snowY`, `blizzard`, `wind`, `windDir`. Test override `g_snowOverride`. Snow replaces rain; clouds drift with `g.cloudClock` (wind-scaled).
+- ZLIGHT_COMMON: far horizon shadow map `fshadowAt` (unit 13, `progTerrainSh`, refresh every 10 frames), `snowCover`, SSR `ssr()` (unit 6 colour, 14 depth; scene depth ping-pong), `ditherFade` (Bayer 4x4), `tonemap()` (uTonemap ACES/Hable/Reinhard), atmospheric scattering (uScatter).
+- Post: SMAA-lite (uFxaa == 2), contact shadows, screen-space RTGI, volumetric fog via world/far shadow maps (units 15/13), LUT strip 256x16 (unit 4, `BuildLut`), heat haze, cos^4 vignette. `kFsrFS` = simplified FSR1 EASU + RCAS when scene res < screen.
+- Snowflakes: `kSnowVS/kSnowFS` (GL_POINTS, soft discs); rain streaks keep `kRainVS`.
+- Wind: `windGust()` shared by grass / scatter / tree VS (`uWindV` = dir.xy, strength), `SetWindUniforms`.
+- Grass: casts into the world shadow map (`progGrassSh`); instances are now 6 floats (x, y, z, w, dy/dx, dy/dz), attribute 3 = ground gradient so blade roots follow the slope.
+- Scatter: `terrain::groundUnder(x, z, r)` (min over footprint) and `groundAtStride` (coarse LOD triangles) used for trees, stumps, logs, rocks, flowers, coral.
+- Animation (character.cpp): `kAxeSwing` (CMU 86_04 mocap, right hand rel. shoulder), `AxeSwingHand(u)`; AnimState `axeTrac` (game: > 40 deg traction, < 37 deg cane), `axeTracW`, `axeU`, `axePlants` (gameaudio.inl plays a pitched step_<surface> per plant). Cane grip in `HeldMatrix` (kind 3). Exhausted head: `headComp` now drops the head + breath heave. Harness `anim 0 climb|cane|tired`.
+- Audio: `amb_grass` regenerated (pink noise body + sparse low-passed rustle grains, < 3.5 kHz), gain 0.26 tied to `wx.wind`.
+- Android: `GpuTier(GL_RENDERER)` (0..3, from the user's GPU list) -> first-run preset in `ApplyDeviceDefaults`; `ThermalThread` (AThermal via dlsym + /sys/class/thermal zones) -> `g.thermal` raises `perf.level`; `FxCut(level)` drops RTGI (1), SSR (2), volumetric fog (3).
+- Settings file version 5 (new fields vignette, upscale, ssr, tonemap, lut, farShadows, contactSh, rtgi, heatHaze, dither, volFog, scatterAtm, windFx; aa 4 = SMAA).
+- Harness mode `v11` (env V11=sunrise,puddle,snow,grass,settings to pick shots).
+- Not usable: EpicGames/UnrealEngine (403, needs an Epic-linked account; custom GLES engine anyway), JebetrexxMC/UnrealEngine does not exist. malisx2 (Mali Vulkan driver) is not loadable by an app; oshi / chillout / cpu_monitor were used as ideas only.
+
+### 0.11.0 follow-up (map, density, bloom/DOF)
+- terrain.h: heights > 140 m compressed x0.78 in loadMap; flood fill keeps only the largest land component of the export (others sunk to -4.5 m). Open-ocean mask (`MapData::ocean`, flood fill from the border over h < -3.2, blurred r14) is filled with procedural hills, then `mainlandCoast()` (star-shaped superellipse, direction-dependent radius + fbm) carves the organic coast (650 m shore belt). `setRiverMouths()` (called from main after loadMap with rivers.txt) carries river channels from the old coast to the new one. Scattered islands removed from islandHeight; big island moved to +8.6 km south with a lobed outline. Snow/alpine bands in shaders.h and map.inl lowered to match.
+- Density: grass::QualityFor ~55 %, forest ForestAt*0.52, flowers dens*0.55.
+- Post: sun rays 0.28+0.45*dusk, 12/24 steps; flare x0.6, glow 0.7, veil 0.1; DOF 1.4/2.4 px, 8 taps, far blur from f+20..f+280, off at perf.level >= 1.
+- Ice axe: as.climb when axe held and slope > 24 deg (gA = grade along facing when moving, full slope when standing); traction at > 38 deg = two-handed brace (character.cpp: right hand path planted/lift/stab, left hand 0.24 m down the shaft), HeldMatrix uses the cane/brace frame for both (shaft tilt 0.35 -> 0.75). Axe cycle holds still while standing. Stamina drain only while moving.
+- Sea murk: finish() in ZLIGHT_COMMON applies absorption along (eye path in water + depth) for any fragment below sea level when the camera is above; terrain's own depth fade removed (caustics kept). Water alpha 0.66, opaque by 220 m.
+- Rocks: kRockN = 16 types (kRockT: scale xyz, bump, freq, mud), base scan = type % 3, sculpted at load; vM.w = 1 + mud marks rocks in kTreeFS (mud colour, smoothed normal, damp spec). Types 12-15 big boulders (x1.6-2.5). Collisions scale with the type.
+- Trenches: heightAt, h < -0.8: |fbm| < 0.028 grooves up to 1.3 m, patchy mask.
+
+### 0.11.0 late additions
+- Frame generation (settings.frameGen, kFrameGenFS, GeneratedFrame in main.cpp): every other in-game frame re-projects the last post image with g.sceneDepth (4-step backward fixed-point search). Post goes through g.postFbo whenever FSR or frame gen is on.
+- River mask texture (EnsureRiverTex, unit 12, uRiverTex/uRiverXf) from scatter::rsegs + terrain mouths; used for river ripples (kWaterFS), river caustics, and to keep swash/foam/pebbles off river banks (kTerrainFS).
+- Swash sheet + foam lace + pebbles in kTerrainFS (uSwash, uSwashV = gaud::SwashVel()). Beaches flattened around sea level in terrain::heightAt.
+- All high-precision shaders declare `precision highp int` (mediump int broke the integer hash h21 on 16-bit int drivers).
+- Contact shadows skip the character (skin FS writes alpha uMark=0.2 in the world pass) and fade when the sun is behind the camera.
+- Harness v11 shots: swash, river, fgen; `profile` mode prints shore height profiles. gaud::g_beachT overrides the wave clock.

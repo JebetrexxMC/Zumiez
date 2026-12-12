@@ -45,7 +45,7 @@ void main() { if ((uFlags & 1) != 0 && texture(uTex, vUV).a < 0.5) discard; }
 // Shared lighting for characters and terrain (sun + hemisphere ambient + fog + ACES).
 #define ZLIGHT_COMMON R"(
 uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyCol; uniform vec3 uGndCol;
-uniform vec3 uCamPos; uniform vec3 uFogCol; uniform float uFogDen;
+uniform vec3 uCamPos; uniform vec3 uFogCol; uniform float uFogDen; uniform float uScatter;
 uniform float uMist; uniform float uMistY; uniform float uMistGlow;   // ground fog (density / m, base height, glow toward the moon)
 uniform float uUnder; uniform vec3 uUnderCol;   // camera under the sea: water fog instead of air haze
 uniform highp sampler2DShadow uShadow; uniform float uShadowW; uniform float uShadowOn; uniform float uShadowTexel; uniform int uShadowTaps;
@@ -91,7 +91,68 @@ float wshadowAt(vec3 wp, float nl) {
     float fade = smoothstep(0.5, 0.42, m);
     return mix(1.0, s, uShadowW * uWShadowP.w * fade);
 }
-float shadowAll(vec4 lp, vec3 wp, float nl) { return min(shadowAt(lp, nl), wshadowAt(wp, nl)); }
+// far shadows (0.11.0): a third, wide map (~3 km) of the terrain itself, so hills and mountains throw long shadows
+// across the valleys toward the horizon at sunrise / sunset (the near maps only reach ~80 m)
+uniform highp sampler2DShadow uFShadow; uniform mat4 uFLightVP; uniform vec4 uFShadowP;   // on, texel, fade start (m), strength
+float fshadowAt(vec3 wp, float nl) {
+    if (uFShadowP.x < 0.5 || uShadowW < 0.01) return 1.0;
+    vec4 lp = uFLightVP * vec4(wp, 1.0);
+    vec3 c = lp.xyz / lp.w * 0.5 + 0.5;
+    float m = max(abs(c.x - 0.5), abs(c.y - 0.5));
+    if (m > 0.5 || c.z > 1.0) return 1.0;
+    c.z -= 0.0012 + 0.004 * (1.0 - clamp(nl, 0.0, 1.0));
+    float r = uFShadowP.y * 1.5;
+    float s = (texture(uFShadow, c) * 2.0 + texture(uFShadow, vec3(c.xy + vec2(r, 0.0), c.z)) + texture(uFShadow, vec3(c.xy - vec2(r, 0.0), c.z))
+             + texture(uFShadow, vec3(c.xy + vec2(0.0, r), c.z)) + texture(uFShadow, vec3(c.xy - vec2(0.0, r), c.z))) / 6.0;
+    float fade = smoothstep(0.5, 0.4, m) * smoothstep(uFShadowP.z * 0.6, uFShadowP.z, length(wp - uCamPos));   // near: the sharp maps
+    return mix(1.0, s, uShadowW * uFShadowP.w * fade);
+}
+// dithered fade (0.11.0): when the camera comes very close (pushed against the body by a wall, or a bush in your
+// face) the surface dissolves in an ordered 4x4 Bayer pattern instead of clipping, so you see through it
+uniform float uDither;   // distance (m) where the fade starts (0 = off)
+void ditherFade(vec3 wp) {
+    if (uDither <= 0.0) return;
+    float f = smoothstep(uDither * 0.3, uDither, length(wp - uCamPos));
+    if (f >= 1.0) return;
+    ivec2 q = ivec2(gl_FragCoord.xy) & 3;
+    const float bay[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+    if (f < (bay[q.x + q.y * 4] + 0.5) / 16.0) discard;
+}
+float shadowAll(vec4 lp, vec3 wp, float nl) { return min(min(shadowAt(lp, nl), wshadowAt(wp, nl)), fshadowAt(wp, nl)); }
+// snow cover (0.11.0): 0..1 how much fresh snow lies on upward-facing ground, rocks, trees (snowfall builds it)
+uniform float uSnow; uniform float uSnowY;   // amount, altitude of the snow line (colder higher up)
+float snowCover(vec3 n, vec3 wp) {
+    if (uSnow <= 0.001) return 0.0;
+    float up = smoothstep(0.35, 0.85, n.y) * smoothstep(uSnowY - 40.0, uSnowY + 40.0, wp.y);
+    float br = fract(sin(dot(floor(wp.xz * 3.0), vec2(12.9898, 78.233))) * 43758.5453);
+    return clamp(up * uSnow * 1.25 - br * 0.15 * (1.0 - uSnow), 0.0, 1.0);
+}
+// screen-space reflections (0.11.0): march the reflected ray through last frame's picture + depth (reprojected with
+// its view-projection), so water, puddles and wet ground mirror the hills, trees and the character that are on screen
+uniform sampler2D uSSRCol; uniform highp sampler2D uSSRDepth; uniform mat4 uSSRVP; uniform vec4 uSSRP;   // on, near, far, steps
+float ssrLin(float z) { z = z * 2.0 - 1.0; return 2.0 * uSSRP.y * uSSRP.z / (uSSRP.z + uSSRP.y - z * (uSSRP.z - uSSRP.y)); }
+vec4 ssr(vec3 wp, vec3 R, float jit) {
+    if (uSSRP.x < 0.5) return vec4(0.0);
+    float t = 0.4 + jit * 0.6, dt = 0.6;
+    vec3 hitC = vec3(0.0); float hit = 0.0;
+    for (int i = 0; i < 28; ++i) {
+        if (float(i) >= uSSRP.w) break;
+        vec3 p = wp + R * t;
+        vec4 cp = uSSRVP * vec4(p, 1.0);
+        if (cp.w <= 0.05) break;
+        vec2 uv = cp.xy / cp.w * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+        float sd = ssrLin(texture(uSSRDepth, uv).r);
+        float dz = cp.w - sd;
+        if (dz > 0.05 && dz < max(dt * 2.5, 0.6) && sd < uSSRP.z * 0.95) {
+            vec2 e = smoothstep(0.0, 0.08, uv) * smoothstep(1.0, 0.92, uv);
+            hitC = texture(uSSRCol, uv).rgb; hit = e.x * e.y * (1.0 - float(i) / uSSRP.w * 0.5);
+            break;
+        }
+        t += dt; dt *= 1.28;
+    }
+    return vec4(hitC, hit);
+}
 // cloud shadows: project the point along the sun to the 1000 m plane of the cloud shadow map (see DrawCloudShadow)
 uniform sampler2D uCloudSh; uniform vec4 uCloudShXf;   // x, z of the map centre, 1 / size, on
 float cloudSh(vec3 wp) {
@@ -103,12 +164,28 @@ float cloudSh(vec3 wp) {
     return mix(1.0, texture(uCloudSh, uv).r, edge);
 }
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+// tone mapping (0.11.0, GRAPHICS > TONE MAPPING): 0 ACES (Narkowicz fit), 1 filmic (Hable / Uncharted 2), 2 Reinhard (extended, luminance)
+uniform int uTonemap;
+vec3 hable(vec3 x) { const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30; return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F; }
+vec3 tonemap(vec3 x) {
+    if (uTonemap == 1) return clamp(hable(x * 2.0) / hable(vec3(11.2)), 0.0, 1.0);
+    if (uTonemap == 2) { float l = dot(x, vec3(0.2126, 0.7152, 0.0722)); float lw = 6.0; float ln = l * (1.0 + l / (lw * lw)) / (1.0 + l); return clamp(x * (ln / max(l, 1e-4)), 0.0, 1.0); }
+    return aces(x);
+}
 vec3 finish(vec3 col, vec3 wpos) {
     float d = length(wpos - uCamPos);
     if (uUnder > 0.5) {   // sea water: red is absorbed first, then everything fades into blue-green murk
         col *= exp(-d * vec3(0.32, 0.075, 0.055));
         col = mix(col, uUnderCol, 1.0 - exp(-d * 0.075));
-        return pow(aces(col * 0.85), vec3(1.0 / 2.2));
+        return pow(tonemap(col * 0.85), vec3(1.0 / 2.2));
+    }
+    if (wpos.y < -0.02 && uCamPos.y > 0.0) {   // 0.11.0: seen from above the sea floor, reefs and rocks fade into the
+        // murk along the light path (down from the surface + back up to the eye), red first: only shallows stay clear
+        float dep = -wpos.y, t = dep / max(uCamPos.y - wpos.y, 0.01);
+        float path = d * t + dep;
+        col *= exp(-path * vec3(0.30, 0.085, 0.065));
+        vec3 murk = vec3(0.012, 0.055, 0.07) * (uSunCol * max(uSunDir.y, 0.0) * 0.7 + uSkyCol);   // the sea's body colour
+        col = mix(col, murk, 1.0 - exp(-path * 0.10));
     }
     // aerial haze builds up gradually (clear middle distance, so hills and drifting cloud shadows read far away)
     float fd = d * uFogDen;
@@ -116,7 +193,16 @@ vec3 finish(vec3 col, vec3 wpos) {
     f = max(f, smoothstep(0.72, 0.98, fd / 1.9));                // fully hazed at the streaming edge: no hard cut
     // air under a cloud shadow scatters less sunlight: the haze is a little darker there too
     float cs = mix(1.0, cloudSh(mix(uCamPos, wpos, 0.5)), 0.5);
-    col = mix(col, uFogCol * mix(0.8, 1.0, cs), clamp(f, 0.0, 1.0));
+    // atmospheric scattering (0.11.0): blue Rayleigh in-scatter in the far haze, and a warm Mie forward glow in the
+    // air toward the sun (strongest at sunrise / sunset, when the light runs low through the haze)
+    vec3 Vh = (wpos - uCamPos) / max(d, 0.001);
+    float mu = max(dot(Vh, normalize(uSunDir)), 0.0);
+    vec3 fogC = uFogCol * mix(0.8, 1.0, cs);
+    if (uScatter > 0.0) {
+        float mie = (pow(mu, 8.0) * 0.6 + pow(mu, 40.0) * 0.8) * smoothstep(-0.05, 0.1, uSunDir.y);
+        fogC = mix(fogC, fogC * vec3(0.86, 0.96, 1.12), uScatter * (1.0 - mu) * 0.6) + uSunCol * mie * 0.10 * uScatter * cs;
+    }
+    col = mix(col, fogC, clamp(f, 0.0, 1.0));
     if (uMist > 0.0) {   // ground fog: thick in the valleys, thinner up high, lit toward the moon (the glow in the mist)
         float hm = 0.5 * (uCamPos.y + wpos.y) - uMistY;
         float md = uMist * exp(-max(hm, 0.0) / 75.0);
@@ -126,11 +212,12 @@ vec3 finish(vec3 col, vec3 wpos) {
         vec3 mc = uFogCol + uSunCol * uMistGlow * (0.05 + 0.45 * gl);
         col = mix(col, mc, mf);
     }
-    return pow(aces(col * 0.85), vec3(1.0 / 2.2));
+    return pow(tonemap(col * 0.85), vec3(1.0 / 2.2));
 }
 )"
 
-static const char* kSkinFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+static const char* kSkinFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
+uniform float uMark;
 uniform sampler2D uTex; uniform sampler2D uNrm; uniform float uHasNrm; uniform int uFlags;
 in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vLPos;
 out vec4 oCol;
@@ -138,6 +225,7 @@ float hh(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.
 float vnz(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hh(i), hh(i + vec2(1, 0)), f.x), mix(hh(i + vec2(0, 1)), hh(i + vec2(1, 1)), f.x), f.y); }
 void main() {
+    ditherFade(vWPos);
     vec4 tex = texture(uTex, vUV);
     if ((uFlags & 1) != 0 && tex.a < 0.42) discard;
     // eyes: the cornea shell maps onto the dark corner of the eye texture; drop it so the iris and sclera show
@@ -197,7 +285,7 @@ void main() {
         col += uSunCol * sp2 * fres * sh * 0.05 * (1.0 - pore * 0.6);
     }
     if ((uFlags & 8) != 0) col += uSunCol * pow(max(dot(N, H), 0.0), 900.0) * sh * 1.5;   // catch light
-    oCol = vec4(finish(col, vWPos), 0.0);
+    oCol = vec4(finish(col, vWPos), uMark);   // 0.11.0: uMark 0.2 in the world pass = character (no contact shadow)
 }
 )";
 
@@ -214,16 +302,18 @@ void main() {
     gl_Position = uVP * wp;
 }
 )";
-static const char* kPropFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+static const char* kPropFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
 in vec3 vWPos; in vec3 vN; in vec4 vCol; in vec4 vLPos;
 out vec4 oCol;
 void main() {
+    ditherFade(vWPos);
     vec3 N = normalize(vN);
     if (!gl_FrontFacing) N = -N;
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos), H = normalize(L + V);
     float nl = dot(N, L);
     float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
     vec3 alb = pow(vCol.rgb, vec3(2.2));
+    alb = mix(alb, vec3(0.80, 0.83, 0.88), snowCover(N, vWPos) * 0.9);   // snow settles on rocks / logs / stumps
     float gloss = vCol.a;
     float sp = pow(max(dot(N, H), 0.0), mix(8.0, 120.0, gloss)) * gloss;
     float fres = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
@@ -244,11 +334,21 @@ layout(location=4) in vec4 iB;
 layout(location=5) in vec4 iC;
 uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar;
 out vec3 vWPos; out vec3 vN; out vec4 vCol; out vec4 vLPos;
+// wind field (0.11.0): one wind (direction + strength from the weather) shared by grass, plants and trees; gusts roll
+// across the land as travelling waves, so you see them sweep over a meadow and then reach the trees
+uniform vec4 uWindV;   // dir x, dir z, strength 0..~2, -
+float windGust(vec2 xz, float t) {
+    vec2 d = uWindV.xy; float k = dot(xz, d) * 0.045 - t * (0.9 + 0.5 * uWindV.z);
+    float side = dot(xz, vec2(-d.y, d.x)) * 0.021;
+    return clamp(0.5 + 0.5 * sin(k + sin(side) * 1.7) * cos(k * 0.37 + side * 0.6 + 1.3), 0.0, 1.0);
+}
 void main() {
     vec3 p = aPos; p.y *= iB.z;
     float ph = iA.x * 0.37 + iA.z * 0.21;
-    // wind (or the sea current for corals): the higher up, the more it moves
-    p.xz += vec2(sin(uTime * 1.3 + ph) + 0.4 * sin(uTime * 3.1 + ph * 2.0), cos(uTime * 1.05 + ph * 1.7)) * (iB.y * p.y * p.y);
+    // wind (or the sea current for corals): the higher up, the more it moves; land plants lean with the gusts
+    float gw = iA.y > 0.0 ? windGust(iA.xz, uTime) * uWindV.z : 0.0;
+    p.xz += vec2(sin(uTime * 1.3 + ph) + 0.4 * sin(uTime * 3.1 + ph * 2.0), cos(uTime * 1.05 + ph * 1.7)) * (iB.y * p.y * p.y) * (1.0 + gw);
+    p.xz += uWindV.xy * gw * (iB.y * p.y * p.y) * 1.2;
     float c = cos(iB.x), s = sin(iB.x);
     p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
     vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y / max(iB.z, 0.2), -s * aNrm.x + c * aNrm.z);
@@ -276,16 +376,26 @@ layout(location=5) in vec4 iB;
 layout(location=6) in vec4 iC;
 uniform mat4 uVP; uniform mat4 uLightVP; uniform float uTime; uniform vec3 uEye; uniform float uFar; uniform float uWind;
 out vec3 vWPos; out vec3 vN; out vec2 vUV; out vec4 vM; out vec3 vTint; out vec4 vLPos;
+// wind field (0.11.0): one wind (direction + strength from the weather) shared by grass, plants and trees; gusts roll
+// across the land as travelling waves, so you see them sweep over a meadow and then reach the trees
+uniform vec4 uWindV;   // dir x, dir z, strength 0..~2, -
+float windGust(vec2 xz, float t) {
+    vec2 d = uWindV.xy; float k = dot(xz, d) * 0.045 - t * (0.9 + 0.5 * uWindV.z);
+    float side = dot(xz, vec2(-d.y, d.x)) * 0.021;
+    return clamp(0.5 + 0.5 * sin(k + sin(side) * 1.7) * cos(k * 0.37 + side * 0.6 + 1.3), 0.0, 1.0);
+}
 void main() {
     vec3 p = aPos; p.y *= iB.z;
     float ph = iA.x * 0.37 + iA.z * 0.21;
-    float w = uWind;
+    float gw = windGust(iA.xz, uTime - 0.6) * uWindV.z;   // the gust reaches the crowns a little after the grass
+    float w = uWind * (0.75 + 0.6 * gw);
     // the whole tree leans with the gusts (more at the top), the branch tips flutter
     vec2 sway = vec2(sin(uTime * 0.9 + ph) + 0.35 * sin(uTime * 2.3 + ph * 2.0), cos(uTime * 0.75 + ph * 1.7) * 0.6) * (iB.y * p.y * p.y) * w;
     float fl = aM.z * (0.5 + w);
     vec3 flut = vec3(sin(uTime * 3.7 + dot(aPos, vec3(1.3, 0.7, 1.1)) + ph), sin(uTime * 4.3 + dot(aPos, vec3(0.6, 1.7, 0.9))) * 0.6,
                      cos(uTime * 3.1 + dot(aPos, vec3(1.1, 0.5, 1.6)) + ph)) * 0.05 * fl;
     p.xz += sway; p += flut;
+    p.xz += uWindV.xy * gw * iB.y * p.y * p.y * 0.5;            // lean away from the gust
     float c = cos(iB.x), s = sin(iB.x);
     p = vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
     vec3 n = vec3(c * aNrm.x + s * aNrm.z, aNrm.y, -s * aNrm.x + c * aNrm.z);
@@ -309,13 +419,14 @@ uniform sampler2DArray uLeaf;
 in vec2 vUV; in vec4 vM;
 void main() { if (vM.x > 9.5 && texture(uLeaf, vec3(vUV, vM.x - 10.0)).a < 0.42) discard; }
 )";
-static const char* kTreeFS = "#version 300 es\nprecision highp float;\nprecision mediump sampler2DArray;\n" ZLIGHT_COMMON R"(
+static const char* kTreeFS = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision mediump sampler2DArray;\n" ZLIGHT_COMMON R"(
 uniform sampler2DArray uLeaf; uniform sampler2DArray uBark; uniform sampler2DArray uBarkN;
 in vec3 vWPos; in vec3 vN; in vec2 vUV; in vec4 vM; in vec3 vTint; in vec4 vLPos;
 out vec4 oCol;
 void main() {
+    ditherFade(vWPos);
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
-    float sh = cloudSh(vWPos) * wshadowAt(vWPos, 0.6);
+    float sh = cloudSh(vWPos) * wshadowAt(vWPos, 0.6) * fshadowAt(vWPos, 0.6);
     vec3 amb;
     vec3 col;
     float ao = vM.y;
@@ -324,6 +435,7 @@ void main() {
         if (t.a < 0.42) discard;
         vec3 N = normalize(vN);
         vec3 alb = pow(t.rgb, vec3(2.2)) * vTint;
+        alb = mix(alb, vec3(0.78, 0.81, 0.87), clamp(uSnow * smoothstep(uSnowY - 40.0, uSnowY + 40.0, vWPos.y) * (0.5 + 0.8 * N.y) * (0.4 + 0.6 * ao), 0.0, 0.85));   // snow on the boughs
         float nl = dot(N, L);
         float diff = max(nl * 0.6 + 0.4, 0.0) * mix(0.35, 1.0, ao);             // wrapped: soft light through the crown
         float trans = pow(max(dot(-V, L), 0.0), 4.0) * (0.55 + 0.45 * (1.0 - ao)) * 0.6;   // sun shining through the needles / leaves
@@ -343,9 +455,20 @@ void main() {
         float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
         float nearB = 1.0 - smoothstep(25.0, 60.0, length(uCamPos - vWPos));
         N = normalize(mix(N, normalize(T * im * tn.x + B * im * tn.y + N * tn.z), nearB * 0.9));
+        float spec = 0.0;
+        if (vM.w > 0.5) {   // 0.11.0 rocks: caked mud on the lower part and in the hollows, damp and a little glossy
+            float tl = dot(texture(uBark, uvw).rgb, vec3(0.3, 0.5, 0.2));
+            float mud = clamp((vM.w - 1.0) * 1.6 + (0.45 - tl) * 1.2 - 0.35, 0.0, 1.0);
+            mud = smoothstep(0.1, 0.7, mud);
+            vec3 mudCol = mix(vec3(0.115, 0.085, 0.058), vec3(0.19, 0.15, 0.10), tl) * (0.9 + 0.2 * vTint.r);
+            alb = mix(alb, mudCol, mud * 0.85);
+            N = normalize(mix(N, normalize(vN), mud * 0.6));   // mud smooths the rock grain
+            vec3 H = normalize(L + V);
+            spec = pow(max(dot(N, H), 0.0), 40.0) * 0.12 * mud;
+        }
         float nl = dot(N, L);
         amb = mix(uGndCol, uSkyCol, N.y * 0.5 + 0.5) * ao;
-        col = alb * (uSunCol * max(nl, 0.0) * sh * mix(0.45, 1.0, ao) + amb);
+        col = alb * (uSunCol * max(nl, 0.0) * sh * mix(0.45, 1.0, ao) + amb) + uSunCol * spec * sh;
     }
     oCol = vec4(finish(col, vWPos), 0.0);
 }
@@ -360,11 +483,12 @@ out vec3 vWPos; out vec3 vN; out vec4 vLPos;
 void main() { vWPos = aPos; vN = aNrm; vLPos = uLightVP * vec4(aPos, 1.0); gl_Position = uVP * vec4(aPos, 1.0); }
 )";
 
-static const char* kTerrainFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+static const char* kTerrainFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
 // Photo textures up close (grass / meadow / DayZ mud / rock, triplanar on cliffs), procedural colour far away,
 // wet ground and mud puddles after rain (same puddle noise as the CPU, so the steam rises from the puddles).
 uniform sampler2D uTexGrass; uniform sampler2D uTexMeadow; uniform sampler2D uTexDirt; uniform sampler2D uTexRock;
-uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime; uniform float uSwash; uniform float uLite;
+uniform float uWet; uniform float uPuddle; uniform float uRain; uniform float uTime; uniform float uSwash; uniform float uSwashV; uniform float uLite;
+uniform sampler2D uRiverTex; uniform vec4 uRiverXf;   // 0.11.0: river mask (1 in the river channels)
 in vec3 vWPos; in vec3 vN; in vec4 vLPos;
 out vec4 oCol;
 // integer lattice hash (same as terrain::hash2 on the CPU): no diagonal row patterns, unlike fract-sin style hashes
@@ -433,23 +557,47 @@ void main() {
     float tDirt = smoothstep(0.12, 0.22, slope + (n2 - 0.5) * 0.12);
     float tRock = smoothstep(0.26, 0.40, slope + (n1 - 0.5) * 0.15);
     // alpine zone: above the tree line the slopes turn to bare scree and rock, snow caps the jagged peaks
-    float tAlp = smoothstep(225.0, 290.0, vWPos.y + n1 * 35.0);
-    float tSnow = smoothstep(345.0, 420.0, vWPos.y + n1 * 45.0 + (n2 - 0.5) * 22.0) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
-    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(380.0, 480.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
+    float tAlp = smoothstep(206.0, 257.0, vWPos.y + n1 * 35.0);
+    float tSnow = smoothstep(300.0, 358.0, vWPos.y + n1 * 45.0 + (n2 - 0.5) * 22.0) * (1.0 - smoothstep(0.30, 0.48, slope + (n2 - 0.5) * 0.16));
+    tSnow *= smoothstep(0.15, 0.45, fbm(p * 0.03) + smoothstep(327.0, 405.0, vWPos.y) * 0.5);   // rock ribs and gullies break up the snow fields
     vec3 alb = mix(grass, dirt, max(tDirt, tAlp * 0.6));
     alb = mix(alb, rock, max(tRock, tAlp * smoothstep(0.08, 0.2, slope + (n2 - 0.5) * 0.1)));
     alb = mix(alb, snow, tSnow);
+    {   // fresh snow from snowfall (uSnow): settles on the flatter ground first, the steep rock stays dark
+        float sc = snowCover(N, vWPos) * smoothstep(0.55, 0.3, slope) * step(1.2, vWPos.y);
+        alb = mix(alb, vec3(0.80, 0.83, 0.88) * (0.92 + 0.08 * n3), sc);
+        tSnow = max(tSnow, sc);
+    }
     // ---- beach: sand along the sea, darker wet sand where the waves run up, sea floor below
     float yS = vWPos.y + (n1 - 0.5) * 1.2 + (fbm(p * 0.045) - 0.5) * 1.8;   // ragged, uneven shore line
     float tSand = (1.0 - smoothstep(1.4, 2.6, yS)) * (1.0 - smoothstep(0.30, 0.50, slope));
     vec3 sandF = mix(vec3(0.30, 0.26, 0.19), vec3(0.42, 0.37, 0.28), n2) * (0.85 + 0.3 * n3);
     vec3 sand = nearT > 0.0 ? mix(sandF, tex2(uTexDirt, p, 3.0) * vec3(2.3, 2.15, 1.75), nearT * 0.55) : sandF;
     // wave run-up line: the same 8 s wave cycle as the beach sound (uprush with the hiss, slow backwash)
-    float swash = uSwash + (n1 - 0.5) * 0.10;
+    float rvM = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).r, seaM = 1.0 - rvM;   // rivers: no surf / swash
+    float swash = mix(0.03, uSwash, seaM) + (n1 - 0.5) * 0.10;   // rivers: a still wet line at the water's edge
     float wetSand = 1.0 - smoothstep(swash - 0.05, swash + 0.25, vWPos.y);
     sand *= mix(1.0, 0.55, wetSand);
     alb = mix(alb, sand, tSand);
-    float foam = smoothstep(0.10, 0.0, abs(vWPos.y - swash)) * smoothstep(0.35, 0.65, vn(p * 1.3 + vec2(uTime * 0.2, 0.0))) * tSand;
+    // 0.11.0: pebbles and shells in a ragged band where the waves break and drain (rounded, varied, wet-dark)
+    float pebB = seaM * tSand * smoothstep(-0.7, -0.25, vWPos.y) * (1.0 - smoothstep(0.45, 0.9, vWPos.y)) * smoothstep(0.3, 0.55, vn(p * 0.21 + vec2(3.7, 1.1)));
+    float peb = 0.0;
+    if (pebB > 0.001 && dist < 50.0) {
+        vec2 q = p * 5.0; vec2 ci = floor(q), f = fract(q); float md = 9.0; vec2 mc = ci;
+        for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+            vec2 o = vec2(float(i), float(j)), c = ci + o;
+            float rr = h21(c + 9.0);
+            vec2 r = o + vec2(h21(c), h21(c + 5.0)) * 0.7 + 0.15 - f;
+            float d = length(r * vec2(1.0, 0.7 + 0.6 * rr)) / (0.22 + 0.24 * rr);
+            if (d < md) { md = d; mc = c; }
+        }
+        peb = (1.0 - smoothstep(0.75, 0.95, md)) * step(0.55, h21(mc + 2.0)) * pebB * (1.0 - smoothstep(30.0, 50.0, dist));
+        float tone = h21(mc + 4.0), hue = h21(mc + 6.0);
+        vec3 pebC = mix(mix(vec3(0.07, 0.07, 0.07), vec3(0.20, 0.17, 0.13), hue), vec3(0.30, 0.27, 0.22), tone * tone)
+                  * (0.7 + 0.35 * (1.0 - md * md));   // dark basalt, brown and grey stones, rounded shading
+        alb = mix(alb, pebC * mix(1.0, 0.62, wetSand), peb);
+    }
+    float foam = seaM * smoothstep(0.10, 0.0, abs(vWPos.y - swash)) * smoothstep(0.35, 0.65, vn(p * 1.3 + vec2(uTime * 0.2, 0.0))) * tSand;
     alb = mix(alb, vec3(0.75, 0.78, 0.78), foam * 0.8);
     // ---- rain: darker wet ground, mud puddles in the flat spots (they fill up to their hollows, never flood)
     float wet = uWet * (1.0 - tSnow);
@@ -486,16 +634,64 @@ void main() {
         float fr = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
         fr = min(fr, 0.6) * pud;                               // thin puddle edges stay dark wet mud                                     // muddy, ruffled water never turns into a full mirror
         vec3 refl = mix(uFogCol, uSkyCol, 0.5) * 0.75;
+        vec4 rs = ssr(vWPos + vec3(0.0, 0.02, 0.0), reflect(-V, N), h21(gl_FragCoord.xy));
+        refl = mix(refl, pow(rs.rgb, vec3(2.2)) * 1.1, rs.a);       // the hills / trees / you mirrored in the puddle
         col = mix(col, mix(mudCol * 0.35 * (uSunCol * nl + amb), refl, fr), pud * 0.92);
+    } else if (wet > 0.35 && uSSRP.x > 0.5 && dist < 60.0) {   // wet ground: a faint, smeared mirror at grazing angles
+        float fr = pow(1.0 - max(dot(N, V), 0.0), 5.0) * wet * 0.35;
+        vec4 rs = ssr(vWPos + vec3(0.0, 0.02, 0.0), reflect(-V, N), h21(gl_FragCoord.xy));
+        col = mix(col, pow(rs.rgb, vec3(2.2)) * 1.1, fr * rs.a);
+    }
+    {   // 0.11.0: the swash: a thin sheet of sea water runs up the sand with a foamy front, then drains back,
+        // leaving a lace of foam on the wet sand (same 8 s cycle as the beach sound, uSwashV > 0 = uprush)
+        float sheetH = swash - vWPos.y;
+        float sheet = seaM * tSand * smoothstep(0.0, 0.04, sheetH) * smoothstep(-0.6, -0.1, vWPos.y) * (1.0 - smoothstep(60.0, 160.0, dist));
+        float rec = smoothstep(0.0, -0.04, uSwashV), rush = smoothstep(0.0, 0.06, uSwashV);
+        if (sheet > 0.001) {
+            vec2 fl = p * 1.7 + vec2(uTime * 0.9, uTime * 0.4) * (rush - rec);
+            vec3 Ns = normalize(vec3(vn(fl) - vn(fl + vec2(0.3, 0.0)), 1.0, vn(fl) - vn(fl + vec2(0.0, 0.3))) * vec3(0.5, 1.0, 0.5));
+            float fr = 0.02 + 0.98 * pow(1.0 - max(dot(Ns, V), 0.0), 5.0);
+            vec3 refl = mix(uFogCol, uSkyCol, 0.55) * 0.8;
+            float gl = pow(max(dot(Ns, normalize(L + V)), 0.0), 600.0) * sh * 3.0;
+            float thick = smoothstep(0.0, 0.35, sheetH);
+            col *= mix(vec3(1.0), vec3(0.55, 0.78, 0.80), sheet * (0.5 + 0.5 * thick));   // sea-green tint, deeper = more
+            col = mix(col, vec3(0.05, 0.16, 0.17) * (uSunCol * 0.5 + amb), sheet * thick * 0.35);
+            col = mix(col, refl, max(min(fr, 0.7), 0.10) * sheet) + uSunCol * gl * sheet;
+            // the bubbly front of the uprush, thicker while the wave runs
+            float fn = vn(p * 2.3 + vec2(uTime * 0.7, -uTime * 0.5));
+            float front = smoothstep(0.09, 0.0, sheetH) * smoothstep(0.30, 0.6, fn) * (0.45 + 0.55 * rush);
+            col = mix(col, vec3(0.80, 0.83, 0.84) * (uSunCol * nl * sh + amb), front * sheet * 0.85);
+        }
+        // foam lace stranded on the sand as the water drains (fades over a couple of seconds)
+        float left = sheetH < 0.0 ? smoothstep(0.45, 0.0, -sheetH) : 0.0;
+        float ln = vn(p * 1.4 + vec2(0.0, uTime * 0.05));
+        float lace = seaM * (1.0 - smoothstep(0.0, 0.045, abs(ln - 0.5))) * left * rec * tSand * (1.0 - smoothstep(40.0, 120.0, dist));
+        col = mix(col, vec3(0.78, 0.80, 0.80) * (uSunCol * nl * sh + amb), lace * 0.6);
+        // wet pebbles shine as the water runs off them
+        col += uSunCol * pow(max(dot(N, H), 0.0), 220.0) * peb * wetSand * sh * 0.8;
     }
     if (vWPos.y < 0.0) {   // under the sea: light fades with depth (red first), dancing caustics in the shallows
         float dep = -vWPos.y;
         float c1 = vn(p * 0.9 + vec2(uTime * 0.35, uTime * 0.2)), c2 = vn(p * 0.9 * 1.37 - vec2(uTime * 0.25, -uTime * 0.31));
         float caus = pow(1.0 - abs(c1 - c2), 8.0) * exp(-dep * 0.12) * sh * max(L.y, 0.0);
-        col += uSunCol * caus * 0.6 * alb;
-        vec3 deep = vec3(0.010, 0.050, 0.065) * (uSunCol * max(L.y, 0.0) * 0.6 + uSkyCol * 0.8);
-        vec3 absorb = exp(-dep * vec3(0.30, 0.07, 0.05));
-        col = mix(deep, col * absorb, exp(-dep * 0.05));
+        float rv = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).r;
+        col += uSunCol * caus * 0.6 * alb * (1.0 - rv);
+        if (rv > 0.01) {
+            // 0.11.0 river caustics: the small, quick ripples act as lenses and focus the sunlight into a bright,
+            // sharp-edged net on the river bed that drifts downstream (two cellular layers -> the web of bright lines)
+            // two layers of domain-warped ridged noise: bright thin ridges = the focused light, drifting with the
+            // current and wobbling with the ripples (finer and sharper than the sea's broad shallow-water caustics)
+            vec2 q = p * 1.3 + vec2(uTime * 0.45, uTime * 0.15);
+            vec2 w = vec2(vn(q * 0.8 + vec2(uTime * 0.6, 0.0)), vn(q * 0.8 + vec2(3.3, -uTime * 0.5))) * 1.4;
+            float r1 = 1.0 - abs(2.0 * vn(q + w) - 1.0);
+            vec2 q2 = p * 2.1 - vec2(uTime * 0.3, -uTime * 0.55);
+            vec2 w2 = vec2(vn(q2 * 0.7 - vec2(uTime * 0.7, 1.7)), vn(q2 * 0.7 + vec2(-5.1, uTime * 0.4))) * 1.2;
+            float r2 = 1.0 - abs(2.0 * vn(q2 + w2) - 1.0);
+            float net = pow(r1, 9.0) * 0.9 + pow(r2, 11.0) * 0.6 + pow(r1 * r2, 6.0) * 1.2;
+            float rc = net * exp(-dep * 0.30) * smoothstep(0.0, 0.2, dep) * sh * max(L.y, 0.0);
+            col += uSunCol * rc * 1.6 * alb * rv * (1.0 - smoothstep(30.0, 90.0, dist));
+        }
+        // (the fade into the murk with depth / distance is in finish(), shared with corals and rocks)
     }
     oCol = vec4(finish(col, vWPos), 0.0);
 }
@@ -514,8 +710,9 @@ void main() {
     gl_Position = uVP * vec4(vWPos, 1.0);
 }
 )";
-static const char* kWaterFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+static const char* kWaterFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
 uniform float uTime; uniform vec3 uZenith; uniform float uRain;
+uniform sampler2D uRiverTex; uniform vec4 uRiverXf;   // 0.11.0: rivers (1) vs. the open sea (0)
 in vec3 vWPos; out vec4 oCol;
 float h21(vec2 p) { ivec2 i = ivec2(floor(p)); uint h = uint(i.x) * 374761393u + uint(i.y) * 668265263u;
     h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16; return float(h & 0xffffffu) / 16777215.0; }
@@ -534,6 +731,18 @@ void main() {
     vec2 e = vec2(0.25, 0.0); vec2 q = p * 0.9 + vec2(uTime * 0.4, uTime * 0.15);
     sl += vec2(vn(q + e.xy) - vn(q - e.xy), vn(q + e.yx) - vn(q - e.yx)) * (0.35 + 0.25 * uRain) * near;
     sl *= mix(0.35, 1.0, near);
+    float rv = texture(uRiverTex, (p - uRiverXf.xy) * uRiverXf.zw).r;
+    if (rv > 0.01) {
+        // 0.11.0 rivers: no sea swell, just small ripples that never stop (short wave trains running downstream,
+        // fine wind wavelets and the shimmer of the current), so the river surface always moves
+        vec2 pw = p + vec2(vn(p * 0.35), vn(p * 0.35 + 9.0)) * 3.0;   // warped so the trains don't line up in stripes
+        vec2 r = wave(pw, normalize(vec2(0.8, 0.6)), 3.1, 0.010, 4.2) + wave(pw, normalize(vec2(-0.5, 0.85)), 4.7, 0.007, 5.3)
+               + wave(pw, normalize(vec2(0.95, -0.3)), 7.3, 0.004, 6.8) + wave(pw, normalize(vec2(0.1, 1.0)), 11.0, 0.002, 8.9);
+        vec2 qr = p * 3.2 + vec2(uTime * 0.9, uTime * 0.5), qr2 = p * 7.0 - vec2(uTime * 0.6, -uTime * 1.1);
+        r += vec2(vn(qr + e.xy) - vn(qr - e.xy), vn(qr + e.yx) - vn(qr - e.yx)) * 0.20 * near;
+        r += vec2(vn(qr2 + e.xy) - vn(qr2 - e.xy), vn(qr2 + e.yx) - vn(qr2 - e.yx)) * 0.10 * near;
+        sl = mix(sl, r * mix(0.5, 1.0, near), rv);
+    }
     vec3 N = normalize(vec3(-sl.x, 1.0, -sl.y));
     vec3 V = normalize(uCamPos - vWPos), L = normalize(uSunDir);
     if (uCamPos.y < 0.0) {
@@ -560,13 +769,23 @@ void main() {
     float rl = max(dot(R, L), 0.0);
     float sun = pow(rl, 900.0) * 30.0 + pow(rl, 90.0) * 0.6 + pow(rl, 12.0) * 0.08;
     // sun glitter: tiny wave facets flashing in the path of the sun (strongest near, along the sun's reflection)
-    vec2 gc = floor(p * 3.0 + vec2(uTime * 0.7, uTime * 0.3));
-    float gl = step(0.985, h21(gc + floor(uTime * 6.0))) * pow(rl, 6.0) * near * 18.0;
+    vec2 gq = p * 3.0 + vec2(uTime * 0.7, uTime * 0.3), gc = floor(gq), gf = fract(gq) - 0.5;
+    vec2 go = vec2(h21(gc + 3.0), h21(gc + 11.0)) * 0.6 - 0.3;   // a tiny round flash somewhere in the cell
+    float gl = step(0.985, h21(gc + floor(uTime * 6.0))) * smoothstep(0.10, 0.0, length(gf - go)) * pow(rl, 6.0) * near * 10.0;
     sun += gl;
     vec3 col = mix(body, sky, fr) + uSunCol * sun * step(0.0, L.y) * cloudSh(vWPos);
-    float a = mix(0.55, 1.0, fr);
-    a = mix(a, 1.0, smoothstep(30.0, 350.0, dist));
-    oCol = vec4(finish(col, vWPos), a);
+    float a = mix(0.66, 1.0, fr);   // 0.11.0: less see-through (was 0.55)
+    a = mix(a, 1.0, smoothstep(8.0, 120.0, dist));
+    a = mix(a, min(a, mix(0.42, 1.0, fr)), rv * (1.0 - smoothstep(25.0, 90.0, dist)));   // clear river water near you
+    vec3 outc = finish(col, vWPos);
+    // screen-space reflections: shores, rocks, trees and the character mirrored in the sea / rivers (rippled)
+    vec3 Rr = reflect(-V, normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.55)));
+    if (Rr.y > 0.0) {
+        vec4 rs = ssr(vWPos, Rr, h21(gl_FragCoord.xy + uTime * 61.0));
+        float k = clamp(fr * 1.6, 0.0, 0.85) * rs.a;
+        outc = mix(outc, rs.rgb, k); a = mix(a, 1.0, k);
+    }
+    oCol = vec4(outc, a);
 }
 )";
 
@@ -624,6 +843,7 @@ void main() {
 // two-lobe Henyey-Greenstein phase for the silver lining.
 static const char* kCloudFS = R"(#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler3D;
 uniform mat4 uInvVP; uniform vec3 uCamPos; uniform vec3 uLightDir; uniform vec3 uLightCol;
 uniform vec3 uZenith; uniform vec3 uFogCol; uniform float uNight; uniform float uTime;
@@ -780,6 +1000,7 @@ void main() {
 // in this frame, so fast-moving clouds don't smear.
 static const char* kCloudTAAFS = R"(#version 300 es
 precision highp float;
+precision highp int;
 uniform sampler2D uCur; uniform sampler2D uHist; uniform mat4 uInvVP; uniform mat4 uPrevVP; uniform vec2 uTexel; uniform float uBlend;
 in vec2 vNdc; out vec4 oCol;
 void main() {
@@ -803,6 +1024,7 @@ void main() {
 
 static const char* kSkyFS = R"(#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler3D;
 uniform mat4 uInvVP; uniform vec3 uSunDir; uniform vec3 uMoonDir; uniform vec3 uFogCol; uniform vec3 uZenith; uniform vec3 uSunCol;
 uniform float uNight; uniform float uDay; uniform float uTime; uniform float uClouds; uniform vec3 uCamPos;
@@ -810,6 +1032,13 @@ uniform float uStarRot; uniform sampler2D uCloudTex; uniform sampler3D uNoise;
 uniform sampler2D uMoonTex; uniform float uMoonR; uniform float uMoonOn; uniform float uMist; uniform float uMistGlow; uniform vec3 uLightCol;
 in vec2 vNdc; out vec4 oCol;
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+uniform int uTonemap;
+vec3 hable(vec3 x) { const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30; return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F; }
+vec3 tonemap(vec3 x) {
+    if (uTonemap == 1) return clamp(hable(x * 2.0) / hable(vec3(11.2)), 0.0, 1.0);
+    if (uTonemap == 2) { float l = dot(x, vec3(0.2126, 0.7152, 0.0722)); float lw = 6.0; float ln = l * (1.0 + l / (lw * lw)) / (1.0 + l); return clamp(x * (ln / max(l, 1e-4)), 0.0, 1.0); }
+    return aces(x);
+}
 float h31(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
 vec3 h33(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.xxy + p.yxx) * p.zyx); }
 // one layer of round stars: a star sits in some cells of a 3D grid around the sky sphere
@@ -947,7 +1176,7 @@ void main() {
         col = mix(col, uFogCol + uLightCol * uMistGlow * (0.05 + 0.45 * gl), mf * 0.92);
     }
     if (d.y < dip) col = mix(uFogCol, uFogCol * 0.8, min((dip - d.y) * 4.0, 1.0));
-    oCol = vec4(pow(aces(col * 0.85), vec3(1.0 / 2.2)), 1.0);
+    oCol = vec4(pow(tonemap(col * 0.85), vec3(1.0 / 2.2)), 1.0);
 }
 )";
 
@@ -955,7 +1184,7 @@ void main() {
 // Drops live in a box around the camera that wraps, so the shower follows the player; each is a short line along its
 // fall velocity (with a little wind), fading with distance and toward the box edges.
 static const char* kRainVS = R"(#version 300 es
-uniform mat4 uVP; uniform vec3 uCamPos; uniform float uTime; uniform vec2 uWind;
+uniform mat4 uVP; uniform vec3 uCamPos; uniform float uTime; uniform vec2 uWind; uniform float uSnowMode;   // 0 rain, 1 snow
 out float vA; out float vEnd;
 float h(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
 void main() {
@@ -963,13 +1192,15 @@ void main() {
     float f = float(id);
     const float B = 26.0, Hh = 18.0;
     vec3 base = vec3(h(f) * B, h(f + 0.37) * Hh, h(f + 0.71) * B);
-    float spd = 8.0 + h(f + 0.13) * 2.5;
+    float spd = mix(8.0 + h(f + 0.13) * 2.5, 0.9 + h(f + 0.13) * 0.7, uSnowMode);   // snowflakes drift down slowly
     vec3 vel = vec3(uWind.x, -spd, uWind.y);
     vec3 p = base + vel * uTime;
+    // snowflakes tumble: a little sideways flutter on each flake
+    p.xz += uSnowMode * vec2(sin(uTime * 1.7 + f * 3.1), cos(uTime * 1.3 + f * 1.9)) * 0.35;
     // wrap into the box centred on the camera
     vec3 lo = uCamPos - vec3(B * 0.5, Hh * 0.45, B * 0.5);
     p = lo + mod(p - lo, vec3(B, Hh, B));
-    p += vel * (e * -0.055);             // streak: ~0.45 m long (motion blur of one frame at 1/60 s * 1.5)
+    p += vel * (e * mix(-0.055, -0.03, uSnowMode)) + uSnowMode * e * vec3(0.0, -0.025, 0.0);   // rain streak / short flake
     float d = length(p - uCamPos);
     vA = (1.0 - smoothstep(4.0, 13.0, d)) * smoothstep(0.3, 1.2, d);
     vEnd = e;
@@ -981,6 +1212,38 @@ precision mediump float;
 uniform vec3 uCol; uniform float uAmt;
 in float vA; in float vEnd; out vec4 oCol;
 void main() { oCol = vec4(uCol, vA * uAmt * (0.35 + 0.65 * vEnd)); }
+)";
+
+// ---------------------------------------------------------------- snowflakes (0.11.0): soft round flakes that
+// drift and flutter down in a box around the camera; a blizzard drives them almost sideways
+static const char* kSnowVS = R"(#version 300 es
+uniform mat4 uVP; uniform vec3 uCamPos; uniform float uTime; uniform vec2 uWind; uniform float uPxPerM;
+out float vA;
+float h(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
+void main() {
+    float f = float(gl_VertexID);
+    const float B = 24.0, Hh = 16.0;
+    vec3 base = vec3(h(f) * B, h(f + 0.37) * Hh, h(f + 0.71) * B);
+    float spd = 0.8 + h(f + 0.13) * 0.8;
+    vec3 vel = vec3(uWind.x, -spd, uWind.y) * (0.8 + 0.4 * h(f + 0.53));
+    vec3 p = base + vel * uTime;
+    p.xz += vec2(sin(uTime * 1.7 + f * 3.1), cos(uTime * 1.3 + f * 1.9)) * 0.35;
+    vec3 lo = uCamPos - vec3(B * 0.5, Hh * 0.45, B * 0.5);
+    p = lo + mod(p - lo, vec3(B, Hh, B));
+    float d = max(length(p - uCamPos), 0.3);
+    vA = (1.0 - smoothstep(6.0, 12.0, d)) * smoothstep(0.3, 0.9, d);
+    gl_PointSize = clamp((0.022 + 0.026 * h(f + 0.91)) * uPxPerM / d, 2.0, 22.0);
+    gl_Position = uVP * vec4(p, 1.0);
+}
+)";
+static const char* kSnowFS = R"(#version 300 es
+precision mediump float;
+uniform vec3 uCol; uniform float uAmt; in float vA; out vec4 oCol;
+void main() {
+    vec2 q = gl_PointCoord * 2.0 - 1.0; float r = dot(q, q);
+    if (r > 1.0) discard;
+    oCol = vec4(uCol, vA * uAmt * (1.0 - r) * (1.0 - r));
+}
 )";
 
 // ---------------------------------------------------------------- steam wisps from drying mud puddles (soft points)
@@ -1027,6 +1290,7 @@ void main() {
 
 static const char* kPostFS = R"(#version 300 es
 precision highp float;
+precision highp int;
 uniform sampler2D uScene; uniform vec2 uTexel; uniform int uFxaa;
 uniform float uBright; uniform float uContrast; uniform float uSat; uniform float uVignette;
 uniform vec2 uSunUV; uniform float uRays; uniform int uRaySteps; uniform vec3 uRayCol; uniform float uFlare; uniform float uBlur;
@@ -1036,19 +1300,24 @@ uniform highp sampler2D uDepth; uniform float uDof; uniform float uFocus; unifor
 // LensFilter, WhiteBalance) and CorgiFX (CC0: CanvasFog noise break-up)
 uniform float uSharpen; uniform float uSplit; uniform float uBleach; uniform vec4 uLens; uniform vec2 uWB; uniform float uGrain;
 uniform sampler2D uFogNoise; uniform float uCanvasFog; uniform vec3 uCanvasCol;
+// 0.11.0: contact shadows, screen-space GI, volumetric fog with shadow-map light shafts, heat haze, colour LUT
+uniform mat4 uVPc; uniform vec3 uSunL; uniform float uContact; uniform int uRtgi; uniform float uRtgiAmt;
+uniform highp sampler2DShadow uPWShadow; uniform mat4 uPWVP; uniform highp sampler2DShadow uPFShadow; uniform mat4 uPFVP;
+uniform vec4 uVolFog; uniform vec3 uVolCol; uniform float uMistYp; uniform vec2 uPShOn;   // on, density, steps, max distance; colour; ground-fog base height
+uniform float uHeat; uniform sampler2D uLut; uniform float uLutAmt; uniform float uAspect;
 in vec2 vUV; out vec4 oCol;
 float linZ(vec2 uv) { float z = texture(uDepth, uv).r * 2.0 - 1.0; return 2.0 * uNF.x * uNF.y / (uNF.y + uNF.x - z * (uNF.y - uNF.x)); }
 // depth of field: blur radius (pixels) from the distance; sharp around the focus, soft far away and very close
 float cocAt(float z, float f) { if (z > uNF.y * 0.97) return 0.0;   // the sky (and the moon) stays sharp
-    return uDof * (smoothstep(f + 6.0, f + 160.0, z) + smoothstep(f * 0.55, f * 0.2, z)); }
+    return uDof * (smoothstep(f + 20.0, f + 280.0, z) + smoothstep(f * 0.45, f * 0.15, z)); }
 vec3 dof(vec2 uv, vec3 sharp) {
     float f = uFocus;
     if (f < 0.0) f = clamp(min(min(linZ(vec2(0.5)), linZ(vec2(0.47, 0.5))), linZ(vec2(0.53, 0.5))), 1.5, 80.0);   // autofocus (first person)
     float z = linZ(uv), c = cocAt(z, f);
-    if (c < 0.35) return sharp;
+    if (c < 0.5) return sharp;
     vec3 acc = sharp; float wsum = 1.0;
-    for (int i = 0; i < 16; ++i) {
-        float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 16.0) * c;
+    for (int i = 0; i < 8; ++i) {   // 0.11.0: 8 taps (was 16)
+        float a = float(i) * 2.39996, r = sqrt((float(i) + 0.5) / 8.0) * c;
         vec2 o = vec2(cos(a), sin(a)) * r * uTexel;
         float zs = linZ(uv + o), cs = cocAt(zs, f);
         float w = clamp(min(cs, c) - r + 1.0, 0.0, 1.0);   // a sharp foreground does not smear into the background
@@ -1085,6 +1354,141 @@ vec3 underShafts(vec2 uv) {
     return uShaftCol * acc * (maxD / float(N)) * 0.07;
 }
 float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+// ---- 0.11.0 effects
+float rawZ(vec2 uv) { return texture(uDepth, uv).r; }
+vec3 worldAt(vec2 uv, float d) { vec4 w = uInvVP * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0); return w.xyz / w.w; }
+vec3 projUV(vec3 p) { vec4 c = uVPc * vec4(p, 1.0); return vec3(c.xy / c.w * 0.5 + 0.5, c.w); }
+// SMAA-style morphological AA (single pass): find the edge orientation from luma, search along the edge up to 10
+// pixels each way for its ends, and blend across it by the coverage of the line between the ends (sharp, no subpixel blur)
+vec3 smaaLite(vec2 uv) {
+    vec3 cC = texture(uScene, uv).rgb;
+    float lC = lum(cC);
+    float lL = lum(texture(uScene, uv - vec2(uTexel.x, 0.0)).rgb), lR = lum(texture(uScene, uv + vec2(uTexel.x, 0.0)).rgb);
+    float lB = lum(texture(uScene, uv - vec2(0.0, uTexel.y)).rgb), lT = lum(texture(uScene, uv + vec2(0.0, uTexel.y)).rgb);
+    float eL = abs(lC - lL), eR = abs(lC - lR), eT = abs(lC - lT), eB = abs(lC - lB);
+    float mx = max(max(eL, eR), max(eT, eB));
+    if (mx < max(0.05, lC * 0.1)) return cC;
+    bool hz = max(eT, eB) >= max(eL, eR);                     // the edge runs horizontally: blend vertically
+    vec2 along = hz ? vec2(uTexel.x, 0.0) : vec2(0.0, uTexel.y);
+    vec2 across = hz ? vec2(0.0, uTexel.y) : vec2(uTexel.x, 0.0);
+    float side = hz ? (eT > eB ? 1.0 : -1.0) : (eR > eL ? 1.0 : -1.0);
+    float lO = hz ? (side > 0.0 ? lT : lB) : (side > 0.0 ? lR : lL);
+    vec2 o = uv + across * side * 0.5;
+    float lE = (lC + lO) * 0.5, gr = abs(lC - lO) * 0.25;
+    float dn = 0.0, dp = 0.0, lN = lE, lP = lE; bool fN = false, fP = false;
+    for (int i = 1; i <= 10; ++i) {
+        if (!fN) { lN = lum(texture(uScene, o - along * float(i)).rgb); if (abs(lN - lE) >= gr) fN = true; else dn = float(i); }
+        if (!fP) { lP = lum(texture(uScene, o + along * float(i)).rgb); if (abs(lP - lE) >= gr) fP = true; else dp = float(i); }
+        if (fN && fP) break;
+    }
+    float span = dn + dp + 1.0;
+    bool nearN = dn < dp;
+    float lEnd = nearN ? lN : lP;
+    bool ok = ((lEnd - lE) < 0.0) != ((lC - lE) < 0.0);       // only the end that bends toward this pixel's side
+    float off = ok ? (0.5 - (min(dn, dp) + 0.5) / span) : 0.0;
+    if (off <= 0.0) return cC;
+    return texture(uScene, uv + across * side * off).rgb;
+}
+// interleaved gradient noise (Jimenez 2014, the jitter Unity HDRP / UE use for screen-space marches): a smooth,
+// low-discrepancy per-pixel offset that looks like fine film grain instead of white-noise speckles
+float ign(vec2 px) { px += 5.588238 * float(int(uTime * 60.0) & 63); return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715)))); }
+// screen-space contact shadows: march a short ray from the visible surface toward the sun through the depth buffer
+float contactSh(vec2 uv, float d, float z) {
+    vec3 P = worldAt(uv, d);
+    float len = clamp(z * 0.025, 0.25, 1.6);
+    float jit = ign(uv / uTexel);
+    float occ = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        float t = (float(i) + jit) / 12.0 * len + 0.04;
+        vec3 q = projUV(P + uSunL * t + vec3(0.0, 0.02, 0.0));
+        if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0) break;
+        float sz = linZ(q.xy), dz = q.z - sz;
+        if (dz > 0.03 + z * 0.004 && dz < len * 0.6) { occ = 1.0 - float(i) / 12.0 * 0.6; break; }
+    }
+    // sun behind the camera: the march heads straight at the eye, where the depth test can't tell the surface from
+    // itself (false self-shadow speckles); those contact shadows are hidden behind the objects anyway
+    float back = smoothstep(0.75, 0.35, dot(uSunL, normalize(uCamPos - P)));
+    return occ * smoothstep(120.0, 40.0, z) * back;
+}
+// screen-space ray-traced GI (RTGI): a few short rays over the hemisphere of each pixel through the depth buffer.
+// A ray that hits something on screen brings back its colour (bounce light: sunlit grass tints the trunk green, the
+// warm ground lights the underside of the rocks) and counts as occlusion (ambient occlusion in the creases)
+vec3 rtgi(vec2 uv, float d, float z, vec3 c) {
+    vec3 P = worldAt(uv, d);
+    vec3 Px = worldAt(uv + vec2(uTexel.x, 0.0), rawZ(uv + vec2(uTexel.x, 0.0)));
+    vec3 Py = worldAt(uv + vec2(0.0, uTexel.y), rawZ(uv + vec2(0.0, uTexel.y)));
+    vec3 N = normalize(cross(Px - P, Py - P));
+    if (dot(N, uCamPos - P) < 0.0) N = -N;
+    vec3 T = normalize(abs(N.y) < 0.9 ? cross(N, vec3(0.0, 1.0, 0.0)) : cross(N, vec3(1.0, 0.0, 0.0))), B = cross(N, T);
+    ivec2 ip = ivec2(uv / uTexel) & 3;
+    float rot = (float(ip.x * 4 + ip.y) + 0.5) / 16.0 * 6.2831853 + fract(uTime * 0.37) * 0.0;
+    int rays = uRtgi >= 2 ? 6 : 3;
+    float maxL = clamp(z * 0.05, 0.5, 3.5);
+    vec3 bounce = vec3(0.0); float ao = 0.0;
+    for (int r = 0; r < 6; ++r) {
+        if (r >= rays) break;
+        float a = rot + float(r) * 6.2831853 / float(rays);
+        float el = 0.35 + 0.5 * fract(float(r) * 0.618 + float(ip.x) * 0.25);
+        vec3 dir = normalize((T * cos(a) + B * sin(a)) * sqrt(1.0 - el * el) + N * el);
+        for (int i = 1; i <= 6; ++i) {
+            float t = maxL * float(i * i) / 36.0;
+            vec3 q = projUV(P + N * 0.03 + dir * t);
+            if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0) break;
+            float sz = linZ(q.xy), dz = q.z - sz;
+            if (dz > 0.04 && dz < t + 0.3) {
+                vec4 h = texture(uScene, q.xy);
+                float w = 1.0 - t / (maxL * 1.1);
+                bounce += h.rgb * (1.0 - h.a) * w; ao += w;
+                break;
+            }
+        }
+    }
+    bounce /= float(rays); ao /= float(rays);
+    float fade = smoothstep(160.0, 60.0, z) * uRtgiAmt;
+    vec3 tint = c / max(lum(c), 0.05);
+    return mix(c, c * (1.0 - 0.38 * ao) + bounce * tint * 0.12, fade);
+}
+float pwsh(vec3 p) {
+    if (uPShOn.x < 0.5) return 1.0;
+    vec4 l = uPWVP * vec4(p, 1.0); vec3 q = l.xyz / l.w * 0.5 + 0.5;
+    if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0 || q.z > 1.0) return 1.0;
+    return texture(uPWShadow, vec3(q.xy, q.z - 0.002));
+}
+float pfsh(vec3 p) {
+    if (uPShOn.y < 0.5) return 1.0;
+    vec4 l = uPFVP * vec4(p, 1.0); vec3 q = l.xyz / l.w * 0.5 + 0.5;
+    if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0 || q.z > 1.0) return 1.0;
+    return texture(uPFShadow, vec3(q.xy, q.z - 0.001));
+}
+// volumetric fog: march the view ray through height fog; each step looks up the world / horizon shadow maps, so
+// the shadows of trees and mountains cut visible light shafts through the haze (strongest toward the sun)
+vec4 volFog(vec2 uv, float z, bool sky) {
+    vec4 f = uInvVP * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 dir = normalize(f.xyz / f.w - uCamPos);
+    float maxD = min(sky ? uVolFog.w : z, uVolFog.w);
+    int N = int(uVolFog.z);
+    float jit = ph21(uv / uTexel + uTime * 29.0);
+    float dt = maxD / float(N);
+    float mu = dot(dir, uSunL);
+    float g = 0.55, ph = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5) * 0.08 + 0.05;
+    float trans = 1.0, acc = 0.0;
+    for (int i = 0; i < 32; ++i) {
+        if (i >= N) break;
+        vec3 p = uCamPos + dir * (dt * (float(i) + jit));
+        float dens = uVolFog.y * exp(-max(p.y - uMistYp, 0.0) / 55.0);
+        float vis = min(pwsh(p), pfsh(p));
+        acc += dens * vis * trans * dt;
+        trans *= exp(-dens * dt * 0.6);
+    }
+    return vec4(uVolCol * acc * ph * 6.0, trans);
+}
+vec3 applyLut(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    float b = c.b * 15.0, s0 = floor(b), s1 = min(s0 + 1.0, 15.0), f = b - s0;
+    vec2 a0 = vec2((s0 * 16.0 + 0.5 + c.r * 15.0) / 256.0, (0.5 + c.g * 15.0) / 16.0);
+    vec2 a1 = vec2((s1 * 16.0 + 0.5 + c.r * 15.0) / 256.0, a0.y);
+    return mix(texture(uLut, a0).rgb, texture(uLut, a1).rgb, f);
+}
 // camera lens flare from a texture atlas (ui/flare.png: sun glow, round ghost, large faint disc, veil), placed like
 // a real lens: glow and veil on the sun, round ghosts and faint discs along the sun -> screen centre axis. Visibility = how much of the sun is open bright sky (hills, character, clouds hide it).
 uniform sampler2D uFlareTex;
@@ -1111,8 +1515,8 @@ vec3 lensFlare(vec2 uv, vec2 sp, float asp) {
     // like the reference photo (Docs/flare-76254.jpg): a soft white sun glow with a wide veil, small round
     // coloured ghosts along the sun -> centre line and a few large, very faint discs. No hexagons, no streak.
     vec2 d = (uv - sp) * pa;
-    f += flareCell(0, d / 0.30) * vec3(1.0, 0.97, 0.92) * 1.10;
-    f += flareCell(3, d / 0.95) * vec3(0.80, 0.88, 1.0) * 0.20;        // veiling glare that pales the sky
+    f += flareCell(0, d / 0.26) * vec3(1.0, 0.97, 0.92) * 0.70;
+    f += flareCell(3, d / 0.95) * vec3(0.80, 0.88, 1.0) * 0.10;        // veiling glare that pales the sky
     // small ghosts: position on the axis (0 = sun, 1 = centre, 2 = mirrored), size, tint, intensity
     float gp[8] = float[8](0.12, 0.20, 0.55, 0.78, 1.05, 1.30, 1.55, 1.92);
     float gs[8] = float[8](0.010, 0.016, 0.012, 0.020, 0.016, 0.024, 0.018, 0.034);
@@ -1155,7 +1559,27 @@ void main() {
         c = texture(uScene, vUV + w).rgb;
         c += underShafts(vUV);
     } else {
-        c = uFxaa != 0 ? fxaa(vUV) : texture(uScene, vUV).rgb;
+        vec2 uvH = vUV;
+        if (uHeat > 0.001) {   // heat haze: the air over hot ground shimmers (stronger far away, low over the land)
+            float zH = linZ(vUV);
+            float k = uHeat * smoothstep(20.0, 260.0, zH) * (zH < uNF.y * 0.97 ? 1.0 : 0.0);
+            vec2 n = vec2(pvn(vUV * vec2(90.0, 140.0) + vec2(0.0, -uTime * 3.1)), pvn(vUV * vec2(110.0, 70.0) + vec2(uTime * 1.3, -uTime * 2.2))) - 0.5;
+            uvH += n * k * vec2(0.0025, 0.004);
+        }
+        c = uFxaa == 1 ? fxaa(uvH) : uFxaa == 2 ? smaaLite(uvH) : texture(uScene, uvH).rgb;
+        float sa = texture(uScene, vUV).a;
+        if (uContact > 0.001 || uRtgi > 0 || uVolFog.x > 0.5) {
+            float d = rawZ(vUV), z = linZ(vUV);
+            bool sky = z > uNF.y * 0.97;
+            // the sea floor seen through the (depth-less) water surface gets no contact shadow / GI: they would
+            // speckle the shallows with jittered dark dots
+            bool subSea = !sky && uCamPos.y > 0.0 && worldAt(vUV, d).y < 0.08;
+            if (!sky && sa < 0.5 && !subSea) {
+                if (uRtgi > 0) c = rtgi(vUV, d, z, c);
+                if (uContact > 0.001 && sa < 0.1) c *= 1.0 - uContact * contactSh(vUV, d, z);
+            }
+            if (uVolFog.x > 0.5) { vec4 vf = volFog(vUV, z, sky); c = c * mix(1.0, vf.a, sky ? 0.3 : 1.0) + vf.rgb; }
+        }
         if (uDof > 0.01) c = dof(vUV, c);
         if (uSharpen > 0.0) {   // SharpenV3: centre minus the four diagonal neighbours
             vec3 sd = texture(uScene, vUV + vec2(-1, -1) * uTexel).rgb + texture(uScene, vUV + vec2(-1, 1) * uTexel).rgb
@@ -1235,11 +1659,14 @@ void main() {
         mat3 fromL = mat3(2.85847, -2.10182e-1, -4.18120e-2, -1.62879, 1.15820, -1.18169e-1, -2.48910e-2, 3.24281e-4, 1.06867);
         c = max(fromL * ((toL * c) * bal), 0.0);
     }
+    if (uLutAmt > 0.0) c = mix(c, applyLut(c), uLutAmt);   // colour lookup table (grading preset)
     c = c * (0.6 + uBright * 0.8);
     c = (c - 0.5) * (0.6 + uContrast * 0.8) + 0.5;
     c = mix(vec3(lum(c)), c, uSat * 2.0);
-    vec2 q = vUV - 0.5;
-    c *= mix(1.0, 1.0 - dot(q, q) * 0.9, uVignette);
+    // vignette (0.11.0): a natural lens fall-off (cos^4 law) on the aspect-corrected radius, gentle in the middle
+    vec2 q = (vUV - 0.5) * vec2(uAspect, 1.0) * 0.9;
+    float vv = 1.0 / (1.0 + dot(q, q) * 1.6); vv *= vv;
+    c *= mix(1.0, vv, uVignette);
     if (uGrain > 0.0) {   // film grain, strongest in the shadows
         float n = fract(sin(dot(floor(vUV / uTexel) + fract(uTime * 7.31) * 113.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
         c += n * uGrain * (0.35 + 0.65 * (1.0 - lum(c)));
@@ -1248,14 +1675,114 @@ void main() {
 }
 )";
 
+// ---------------------------------------------------------------- frame generation (0.11.0)
+// Every other frame is not rendered: the last finished image is re-projected to the new camera with the depth
+// buffer (backward fixed-point search: for each new pixel, find the old pixel whose world point lands on it).
+// The world moves with the camera at the full frame rate while the GPU renders only half the frames. Our own
+// take on what frame generators such as Lossless Scaling / FSR 3 frame generation do, done inside the engine so
+// it has the real depth and camera instead of guessing motion from two images.
+static const char* kFrameGenFS = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uSrc; uniform sampler2D uDepth; uniform mat4 uInvOld; uniform mat4 uNewVP; uniform vec2 uSrcSize;
+in vec2 vUV; out vec4 oCol;
+vec2 proj(vec2 s) {
+    float d = texture(uDepth, s).r;
+    vec4 w = uInvOld * vec4(s * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+    vec4 c = uNewVP * vec4(w.xyz / w.w, 1.0);
+    return c.w > 0.0 ? c.xy / c.w * 0.5 + 0.5 : s;
+}
+void main() {
+    vec2 s = vUV;
+    for (int i = 0; i < 4; ++i) s = clamp(s + (vUV - proj(s)), vec2(0.0), vec2(1.0));
+    // disocclusion: where the search did not converge, take the far side (background) of the 4 neighbours
+    float err = length((proj(s) - vUV) * uSrcSize);
+    vec3 c = texture(uSrc, s).rgb;
+    if (err > 1.5) {
+        vec2 t = 1.0 / uSrcSize * 2.0; float best = -1.0; vec2 bs = s;
+        for (int k = 0; k < 4; ++k) {
+            vec2 o = vec2(k == 0 ? t.x : k == 1 ? -t.x : 0.0, k == 2 ? t.y : k == 3 ? -t.y : 0.0) * 3.0;
+            float d = texture(uDepth, s + o).r;
+            if (d > best) { best = d; bs = s + o; }
+        }
+        c = texture(uSrc, bs).rgb;
+    }
+    oCol = vec4(c, 1.0);
+}
+)";
+
+// ---------------------------------------------------------------- FSR 1.0 style upscale (0.11.0)
+// Edge-adaptive spatial upscaling after AMD FidelityFX Super Resolution 1 (MIT): EASU-like - a 12-tap Lanczos-2
+// approximation whose kernel is stretched along the local edge direction (from the luma gradient) and de-rung by
+// clamping to the 2x2 neighbourhood - followed by RCAS-like contrast-adaptive sharpening limited by local contrast.
+// A simplified one-pass port for GLES 3, not AMD's reference code.
+static const char* kFsrFS = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uSrc; uniform vec2 uSrcSize; uniform float uSharp;
+in vec2 vUV; out vec4 oCol;
+float L(vec3 c) { return dot(c, vec3(0.5, 1.0, 0.5)); }
+vec3 T(vec2 p) { return texture(uSrc, (p + 0.5) / uSrcSize).rgb; }
+void main() {
+    vec2 pp = vUV * uSrcSize - 0.5;
+    vec2 fp = floor(pp), f = pp - fp;
+    //    b c
+    //  e f g h
+    //  i j k l
+    //    n o
+    vec3 b = T(fp + vec2(0, -1)), c = T(fp + vec2(1, -1));
+    vec3 e = T(fp + vec2(-1, 0)), ff = T(fp), g = T(fp + vec2(1, 0)), h = T(fp + vec2(2, 0));
+    vec3 i = T(fp + vec2(-1, 1)), j = T(fp + vec2(0, 1)), k = T(fp + vec2(1, 1)), l = T(fp + vec2(2, 1));
+    vec3 n = T(fp + vec2(0, 2)), o = T(fp + vec2(1, 2));
+    float lb = L(b), lc = L(c), le = L(e), lf = L(ff), lg = L(g), lh = L(h), li = L(i), lj = L(j), lk = L(k), ll = L(l), ln = L(n), lo = L(o);
+    // edge direction (bilinear blend of the 4 central gradients)
+    vec2 dF = vec2(lg - le, lj - lb), dG = vec2(lh - lf, lk - lc), dJ = vec2(lk - li, ln - lf), dK = vec2(ll - lj, lo - lg);
+    vec2 dir = mix(mix(dF, dG, f.x), mix(dJ, dK, f.x), f.y);
+    float dl = length(dir);
+    dir = dl > 1e-4 ? dir / dl : vec2(1.0, 0.0);
+    float edge = clamp(dl * 2.0, 0.0, 1.0); edge *= edge;
+    float stretch = 1.0 + edge * 1.2;                  // longer kernel along the edge
+    float lob = 0.5 - 0.29 * edge;                      // negative lobe: stronger on edges
+    vec3 acc = vec3(0.0); float wsum = 0.0;
+    vec2 offs[12] = vec2[12](vec2(0, -1), vec2(1, -1), vec2(-1, 0), vec2(0, 0), vec2(1, 0), vec2(2, 0), vec2(-1, 1), vec2(0, 1), vec2(1, 1), vec2(2, 1), vec2(0, 2), vec2(1, 2));
+    vec3 cols[12] = vec3[12](b, c, e, ff, g, h, i, j, k, l, n, o);
+    for (int t = 0; t < 12; ++t) {
+        vec2 d = offs[t] - f;
+        vec2 r = vec2(dot(d, dir), dot(d, vec2(-dir.y, dir.x)) / stretch);
+        float x = min(dot(r, r), 4.0 - 1e-3);
+        float wb = (2.0 / 5.0) * x - 1.0, ww = lob * x - 1.0;
+        float w = (25.0 / 16.0 * wb * wb - (25.0 / 16.0 - 1.0)) * (ww * ww);
+        acc += cols[t] * w; wsum += w;
+    }
+    vec3 mn = min(min(ff, g), min(j, k)), mx = max(max(ff, g), max(j, k));
+    vec3 col = clamp(acc / max(wsum, 1e-4), mn, mx);
+    // RCAS-like sharpening: push away from the local average, limited so it never overshoots the neighbourhood
+    vec3 avg = (ff + g + j + k) * 0.25;
+    vec3 hi3 = max(mx, max(b, max(c, max(e, max(h, max(i, max(l, max(n, o)))))))), lo3 = min(mn, min(b, min(c, min(e, min(h, min(i, min(l, min(n, o))))))));
+    vec3 amp = clamp(min(lo3, 1.0 - hi3) / max(hi3, 1e-3), 0.0, 1.0);
+    col = clamp(col + (col - avg) * uSharp * sqrt(amp), mn * 0.9, mx * 1.1 + 0.02);
+    oCol = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+)";
+
 // ---------------------------------------------------------------- grass (instanced clumps, see grass.h)
 static const char* kGrassVS = R"(#version 300 es
 layout(location=0) in vec4 aBlade;     // base x, base z, t (0 root .. 1 tip), side (-1 / 1, 0 tip)
 layout(location=1) in vec4 aShape;     // facing, lean, height mul, width mul
 layout(location=2) in vec4 aInst;      // world x, y, z, variant + rotation fraction (-1 = none)
+layout(location=3) in vec2 aGrad;      // ground slope dy/dx, dy/dz under the clump
 uniform mat4 uVP; uniform mat4 uLightVP; uniform vec3 uCamPos; uniform vec3 uPlayer;
 uniform float uTime; uniform float uFar; uniform float uWidthMul;
 out vec3 vWPos; out vec3 vN; out vec4 vLPos; out float vT; out float vVar; out float vRnd;
+uniform float uSnowFlat;   // fresh snow presses the grass down
+// wind field (0.11.0): one wind (direction + strength from the weather) shared by grass, plants and trees; gusts roll
+// across the land as travelling waves, so you see them sweep over a meadow and then reach the trees
+uniform vec4 uWindV;   // dir x, dir z, strength 0..~2, -
+float windGust(vec2 xz, float t) {
+    vec2 d = uWindV.xy; float k = dot(xz, d) * 0.045 - t * (0.9 + 0.5 * uWindV.z);
+    float side = dot(xz, vec2(-d.y, d.x)) * 0.021;
+    return clamp(0.5 + 0.5 * sin(k + sin(side) * 1.7) * cos(k * 0.37 + side * 0.6 + 1.3), 0.0, 1.0);
+}
 const float kH[7] = float[7](0.12, 0.20, 0.30, 0.42, 0.58, 0.78, 1.05);
 void main() {
     if (aInst.w < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vWPos = vec3(0.0); vN = vec3(0.0, 1.0, 0.0); vLPos = vec4(0.0); vT = 0.0; vVar = 0.0; vRnd = 0.0; return; }
@@ -1264,7 +1791,7 @@ void main() {
     float cr = cos(rot), sr = sin(rot);
     float spread = 1.0 + float(vi) * 0.18;
     vec2 b = vec2(aBlade.x * cr - aBlade.y * sr, aBlade.x * sr + aBlade.y * cr) * spread;
-    vec3 root = aInst.xyz + vec3(b.x, 0.0, b.y);
+    vec3 root = aInst.xyz + vec3(b.x, dot(b, aGrad) - 0.015, b.y);   // on the slope, roots a little in the ground
     float dist = length(root - uCamPos);
     float fade = 1.0 - smoothstep(uFar * 0.75, uFar, dist);
     float h = kH[vi] * aShape.z * fade;
@@ -1275,9 +1802,12 @@ void main() {
     // bend: outward lean + wind gusts + pushed aside by the player
     float t2 = t * t;
     vec2 bend = out2 * aShape.y * 0.35;
-    float gust = sin(uTime * 1.3 + aInst.x * 0.07 + aInst.z * 0.05) * 0.5 + 0.5;
-    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + aShape.x) * (0.25 + 0.45 * gust);
-    bend += vec2(0.8, 0.45) * wv * 0.35 * (0.6 + 0.08 * float(vi));
+    float gust = windGust(aInst.xz, uTime);
+    float ws = uWindV.z;
+    float wv = sin(uTime * 2.6 + aInst.x * 0.9 + aInst.z * 0.7 + aShape.x) * (0.25 + 0.45 * gust) * (0.5 + 0.5 * ws);
+    vec2 wd = uWindV.xy;
+    bend += (wd * wv * 0.35 + wd * gust * gust * ws * 0.55) * (0.6 + 0.08 * float(vi));   // flutter + the gust wave pressing it over
+    h *= 1.0 - 0.55 * uSnowFlat;
     vec2 pd = root.xz - uPlayer.xz;
     float pl = length(pd);
     float push = (1.0 - smoothstep(0.25, 0.9, pl)) * step(abs(root.y - uPlayer.y), 1.5);
@@ -1296,7 +1826,7 @@ void main() {
     gl_Position = uVP * vec4(p, 1.0);
 }
 )";
-static const char* kGrassFS = "#version 300 es\nprecision highp float;\n" ZLIGHT_COMMON R"(
+static const char* kGrassFS = "#version 300 es\nprecision highp float;\nprecision highp int;\n" ZLIGHT_COMMON R"(
 in vec3 vWPos; in vec3 vN; in vec4 vLPos; in float vT; in float vVar; in float vRnd;
 out vec4 oCol;
 void main() {
@@ -1308,6 +1838,7 @@ void main() {
     vec3 alb = mix(base, tip, smoothstep(0.0, 0.9, vT));
     alb = mix(alb, dry, smoothstep(0.45, 1.0, vT) * smoothstep(0.45, 1.0, vVar) * (0.55 + 0.45 * vRnd));
     float ao = mix(0.35, 1.0, smoothstep(0.0, 0.6, vT));
+    alb = mix(alb, vec3(0.78, 0.81, 0.86), clamp(uSnow * smoothstep(uSnowY - 40.0, uSnowY + 40.0, vWPos.y) * 1.3 - (1.0 - vT) * 0.5, 0.0, 1.0) * 0.85);
     vec3 L = normalize(uSunDir), V = normalize(uCamPos - vWPos);
     float nl = dot(N, L);
     float sh = shadowAll(vLPos, vWPos, nl) * cloudSh(vWPos);
@@ -1368,6 +1899,7 @@ void main() { oCol = vec4(texture(uTex, vUV).rgb, uAlpha); }
 // lilac grey, summer heat as a warm orange wash, all from the same weather field the sky uses
 static const char* kMapWxFS = R"(#version 300 es
 precision highp float;
+precision highp int;
 uniform sampler2D uWx; uniform vec4 uWxXf; uniform float uAlpha; uniform float uTime;
 in vec2 vUV; in vec2 vW; out vec4 oCol;
 void main() {

@@ -17,9 +17,21 @@ namespace scatter {
 enum Kind {
     SPRUCE = 0, PINE, LARCH, OAK, STUMP, LOG,
     FL_POPPY, FL_ARCTIC, FL_ROSE, FL_DAISY, FL_BUTTERCUP, FL_FORGETMENOT, FL_FIREWEED, FL_LUPINE, FL_COTTON, FL_HAREBELL,
-    ROCK, ROCK_B, ROCK_C, CO_BRANCH, CO_FAN, CO_BRAIN, CO_TUBE, KIND_N
+    ROCK, ROCK_LAST = ROCK + 15, CO_BRANCH, CO_FAN, CO_BRAIN, CO_TUBE, KIND_N
 };
 constexpr int kFlowerN = FL_HAREBELL - FL_POPPY + 1;
+// 0.11.0: 16 rock types from the 3 scanned rocks: each type has its own proportions, a noise-sculpted surface and
+// mud. Types 0-11 are stones / rocks, 12-15 big boulders (placed larger). Base scan = type % 3.
+constexpr int kRockN = 16;
+struct RockType { float sx, sy, sz, bump, freq, mud; };
+static const RockType kRockT[kRockN] = {
+    { 1.00f, 1.00f, 1.00f, 0.00f, 1.0f, 0.25f }, { 1.00f, 1.00f, 1.00f, 0.00f, 1.0f, 0.30f }, { 1.00f, 1.00f, 1.00f, 0.00f, 1.0f, 0.35f },
+    { 1.25f, 0.70f, 1.10f, 0.08f, 2.2f, 0.55f }, { 0.85f, 1.35f, 0.90f, 0.07f, 2.6f, 0.20f }, { 1.40f, 0.55f, 1.30f, 0.06f, 1.8f, 0.70f },
+    { 1.10f, 0.90f, 1.45f, 0.10f, 3.0f, 0.45f }, { 0.90f, 0.80f, 0.75f, 0.12f, 2.0f, 0.60f }, { 1.30f, 1.05f, 0.95f, 0.09f, 3.4f, 0.15f },
+    { 0.75f, 0.60f, 1.20f, 0.07f, 2.4f, 0.80f }, { 1.15f, 1.20f, 1.15f, 0.11f, 1.6f, 0.40f }, { 1.50f, 0.45f, 1.00f, 0.05f, 2.8f, 0.90f },
+    { 1.20f, 1.10f, 1.30f, 0.09f, 1.4f, 0.35f }, { 1.35f, 0.85f, 1.15f, 0.08f, 1.9f, 0.50f }, { 1.05f, 1.30f, 1.20f, 0.10f, 1.5f, 0.25f },
+    { 1.45f, 0.75f, 1.50f, 0.07f, 2.1f, 0.65f },
+};
 
 struct Inst { float a[4], b[4], c[4]; };   // (x y z scale) (yaw sway squashY 0) (tint rgb gloss)
 
@@ -479,7 +491,7 @@ struct Layer { float size, radius; int kLo, kHi; std::unordered_map<int64_t, Til
 static Layer layers[LAYER_N] = {
     { 128.f, 1000.f, SPRUCE, LOG + 1, {} },
     { 24.f, 62.f, FL_POPPY, FL_HAREBELL + 1, {} },
-    { 64.f, 380.f, ROCK, ROCK_C + 1, {} },
+    { 64.f, 380.f, ROCK, ROCK_LAST + 1, {} },
     { 32.f, 90.f, CO_BRANCH, CO_TUBE + 1, {} },
 };
 static float qualityMul = 1.f;
@@ -531,11 +543,14 @@ static void BuildTile(int L, Tile& t)
             const float pr = r(), h0 = terrain::heightAt(x, z);
             if (h0 < 4.f || h0 > 300.f) return;
             float h; const float s = SlopeAt(x, z, h0, h);
-            const float f = ForestAt(x, z, h, s) * 0.85f;
+            const float f = ForestAt(x, z, h, s) * 0.52f;   // 0.11.0: lighter forests (was 0.85)
             // oak groves on the low, gentle ground (the groves of the flat fields), single oaks out on the meadows
             const float grove = smooth01((terrain::fbm(x * 0.006f - 4.f, z * 0.006f + 9.f, 3) - 0.30f) / 0.12f) * smooth01((140.f - h) / 30.f) * (1.f - smooth01((s - 0.12f) / 0.1f));
             const float rd = RiverDist(x, z);
-            const float y0 = terrain::groundAt(x, z);
+            // trees are seen from far away, where the terrain is drawn with coarser triangles: never above those
+            // (no floating trunks on distant hills), and at least as low as the near-ground under the trunk
+            const float yNear = terrain::groundUnder(x, z, 0.45f);
+            const float y0 = std::min({ yNear, terrain::groundAtStride(x, z, 2) + 0.05f, terrain::groundAtStride(x, z, 4) + 0.10f });
             if (pr >= f) {
                 if (h < 130.f && s < 0.1f && rd > 14.f && pr > 0.994f && ForestAt(x, z, h, s) < 0.2f)
                     by[OAK].push_back(MakeInst(x, y0 - 0.2f, z, 0.85f + 0.35f * r(), r() * 6.283f, 0.00012f, 0.92f + 0.16f * r(), V3(0.95f + 0.1f * r(), 1.f, 0.9f + 0.1f * r()), OAK));
@@ -545,8 +560,20 @@ static void BuildTile(int L, Tile& t)
             const float tl = 230.f + 40.f * terrain::fbm(x * 0.0021f + 11.f, z * 0.0021f, 2);
             const float sc = (0.55f + 0.7f * r()) * (0.55f + 0.45f * smooth01((tl - h) / 70.f));   // stunted near the tree line
             const float u = r();
-            if (u < 0.03f) { by[STUMP].push_back(MakeInst(x, y0 - 0.06f, z, 0.75f + 0.5f * r(), r() * 6.283f, 0.f, 0.8f + 0.4f * r(), V3(1, 1, 1), STUMP)); return; }
-            if (u < 0.065f) { if (s < 0.22f) by[LOG].push_back(MakeInst(x, y0 - 0.12f - s * 1.5f, z, 1.9f + 0.8f * r(), r() * 6.283f, 0.f, 1.f, V3(1, 1, 1), LOG)); return; }
+            if (u < 0.03f) { by[STUMP].push_back(MakeInst(x, std::min(y0, terrain::groundUnder(x, z, 0.5f)) - 0.06f, z, 0.75f + 0.5f * r(), r() * 6.283f, 0.f, 0.8f + 0.4f * r(), V3(1, 1, 1), STUMP)); return; }
+            if (u < 0.065f) {   // a fallen log: both ends on the ground (lowest point along its whole length)
+                if (s < 0.22f) {
+                    const float lsc = 1.9f + 0.8f * r(), rot = r() * 6.283f;
+                    float ly = y0;
+                    for (int q = -3; q <= 3; ++q) {
+                        const float d = (float)q / 3.f * lsc * 0.9f;
+                        ly = std::min({ ly, terrain::groundUnder(x + std::sin(rot) * d, z + std::cos(rot) * d, 0.15f * lsc),
+                                        terrain::groundUnder(x + std::cos(rot) * d, z - std::sin(rot) * d, 0.15f * lsc) });   // either mesh axis
+                    }
+                    by[LOG].push_back(MakeInst(x, ly - 0.06f, z, lsc, rot, 0.f, 1.f, V3(1, 1, 1), LOG));
+                }
+                return;
+            }
             if (grove > 0.5f && r() < 0.75f) {
                 by[OAK].push_back(MakeInst(x, y0 - 0.2f, z, 0.75f + 0.4f * r(), r() * 6.283f, 0.00012f, 0.9f + 0.2f * r(), V3(0.92f + 0.12f * r(), 1.f, 0.88f + 0.12f * r()), OAK));
                 return;
@@ -576,7 +603,7 @@ static void BuildTile(int L, Tile& t)
         tile(0.7f / std::sqrt(qualityMul), [&](float x, float z) {
             const float pr = r();
             const float patch = terrain::fbm(x * 0.022f + 5.f, z * 0.022f - 7.f, 3);
-            const float dens = smooth01((patch + 0.1f) / 0.35f) * 0.7f + 0.05f;
+            const float dens = (smooth01((patch + 0.1f) / 0.35f) * 0.7f + 0.05f) * 0.55f;   // 0.11.0: fewer flowers
             if (pr >= dens) return;
             const float h0 = terrain::heightAt(x, z);
             if (h0 < 3.2f || h0 > 250.f) return;
@@ -589,7 +616,7 @@ static void BuildTile(int L, Tile& t)
             if (r() < 0.25f) sp = (int)(r() * kFlowerN);
             sp = std::clamp(sp, 0, kFlowerN - 1);
             if (h > 160.f && r() < 0.6f) sp = r() < 0.5f ? FL_ARCTIC - FL_POPPY : FL_COTTON - FL_POPPY;   // high up: arctic poppy, cotton grass
-            const float y = terrain::groundAt(x, z) - 0.02f;
+            const float y = terrain::groundUnder(x, z, 0.12f) - 0.02f;
             const float v = 0.86f + 0.26f * r();
             by[FL_POPPY + sp].push_back(MakeInst(x, y, z, 1.45f + 0.6f * r(), r() * 6.283f, 0.12f, 1.f, V3(v, v, v), 0.08f));
         });
@@ -611,13 +638,19 @@ static void BuildTile(int L, Tile& t)
             }
             if (pr >= p) return;
             const float sc = smin + (smax - smin) * r() * r();
-            const int var = std::min(2, (int)(r() * 3.f));   // boulder_01 / rock_07 / rock_09 (flat slab)
-            const float y = terrain::groundAt(x, z) - sc * (0.08f + 0.06f * s);   // sunk in a little (more on slopes)
+            float sc2 = sc;
+            int var = std::min(11, (int)(r() * 12.f));   // stones / rocks (3 scans x 4 shapes)
+            if (smax > 1.5f && r() < 0.22f) { var = 12 + std::min(3, (int)(r() * 4.f)); sc2 = sc * (1.6f + 0.9f * r()); }   // big boulders
+            // sunk in a little, and settled on the lowest ground under its footprint (no gap on the downhill side)
+            static const float kRad[3] = { 0.62f, 0.50f, 0.49f };
+            const RockType& rt = kRockT[var];
+            const float yc = terrain::groundAt(x, z), yf = terrain::groundUnder(x, z, kRad[var % 3] * sc2 * std::max(rt.sx, rt.sz) * 0.8f);
+            const float y = std::min(yc, lerpf(yc, yf, 0.8f)) - sc2 * rt.sy * (0.06f + 0.04f * s);
             const float g = 0.48f + 0.2f * r();
             V3 tint = V3(g, g * 0.98f, g * 0.95f);
             if (rd < 9.f || h < 2.5f) tint = tint * 0.72f;                                         // wet river stones are darker
             if (h > 10.f && rd > 9.f && r() < 0.4f) tint = Mix3(tint, V3(0.36f, 0.42f, 0.24f), 0.35f); // mossy
-            Inst in = MakeInst(x, y, z, sc, r() * 6.283f, 0.f, 0.8f + 0.35f * r(), tint * 1.25f, rd < 9.f ? 0.35f : 0.08f);
+            Inst in = MakeInst(x, y, z, sc2, r() * 6.283f, 0.f, 0.8f + 0.35f * r(), tint * 1.25f, rd < 9.f ? 0.35f : 0.08f);
             in.b[3] = (float)var;
             by[ROCK + var].push_back(in);
         });
@@ -635,7 +668,7 @@ static void BuildTile(int L, Tile& t)
             const int k = std::min(3, (int)(r() * 4.f));
             const V3 c = cols[std::min(7, (int)(r() * 8.f))] * (0.85f + 0.25f * r());
             const float sc = (k == 2 ? 0.6f : 0.8f) + 0.9f * r();
-            by[CO_BRANCH + k].push_back(MakeInst(x, terrain::groundAt(x, z) - 0.03f, z, sc, r() * 6.283f, k == 1 || k == 3 ? 0.25f : 0.05f, 1.f, c, 0.2f));
+            by[CO_BRANCH + k].push_back(MakeInst(x, terrain::groundUnder(x, z, 0.3f * sc) - 0.03f, z, sc, r() * 6.283f, k == 1 || k == 3 ? 0.25f : 0.05f, 1.f, c, 0.2f));
         });
     }
     std::vector<Inst> all;
@@ -729,14 +762,15 @@ static void Collide(V3& pos, float rad)
                 }
                 if (L == L_ROCK) {   // scanned rock: a capsule along its long (local z) axis, up to its top
                     static const float kR[3] = { 0.66f, 0.50f, 0.49f }, kHalf[3] = { 0.30f, 0.48f, 0.49f }, kH[3] = { 1.09f, 0.90f, 0.45f };
-                    const int v = std::clamp(kind, 0, 2);
+                    const int ty = std::clamp(kind, 0, kRockN - 1), v = ty % 3;
+                    const RockType& rt = kRockT[ty];
                     const float sc = i.a[3];
-                    if (sc * i.b[2] * kH[v] < 0.18f) continue;                          // pebbles: step over them
-                    if (pos.y > i.a[1] + sc * i.b[2] * kH[v] - 0.05f) continue;       // above its top
-                    const float ax = std::sin(i.b[0]), az = std::cos(i.b[0]), half = kHalf[v] * sc;
+                    if (sc * i.b[2] * kH[v] * rt.sy < 0.18f) continue;                          // pebbles: step over them
+                    if (pos.y > i.a[1] + sc * i.b[2] * kH[v] * rt.sy - 0.05f) continue;       // above its top
+                    const float ax = std::sin(i.b[0]), az = std::cos(i.b[0]), half = kHalf[v] * sc * rt.sz;
                     const float ex = pos.x - i.a[0], ez = pos.z - i.a[2];
                     const float tt = std::clamp(ex * ax + ez * az, -half, half);
-                    const float qx = ex - ax * tt, qz = ez - az * tt, d2 = qx * qx + qz * qz, rr = kR[v] * sc * 0.92f + rad;
+                    const float qx = ex - ax * tt, qz = ez - az * tt, d2 = qx * qx + qz * qz, rr = kR[v] * sc * rt.sx * 0.92f + rad;
                     if (d2 < rr * rr && d2 > 1e-8f) { const float d = std::sqrt(d2), k = (rr - d) / d; pos.x += qx * k; pos.z += qz * k; }
                     continue;
                 }
@@ -809,7 +843,7 @@ struct TreeGpu { GLuint vbo = 0, ibo = 0; GLsizei n = 0; };
 static TreeGpu tmesh[kTreeKinds][kLods];
 static GLuint shProg = 0, shTreeProg = 0;   // set while drawing into the world shadow map
 static GLuint treeProg = 0, treeVao = 0, texLeaf = 0, texBark = 0, texBarkN = 0, texRock = 0, texRockN = 0;
-static TreeGpu rmesh[3][kLods];   // scanned rocks (drawn with the tree program, rock texture arrays)
+static TreeGpu rmesh[kRockN][kLods];   // scanned rocks (drawn with the tree program, rock texture arrays)
 static int treeTris = 0;
 static void InitGpu(GLuint program, GLuint treeProgram)
 {
@@ -835,11 +869,26 @@ static void InitGpu(GLuint program, GLuint treeProgram)
         }
     texRock = LoadArray("rocks/rocks.jpg", 3, false);
     texRockN = LoadArray("rocks/rocks_n.jpg", 3, false);
-    for (int k = 0; k < 3; ++k)
+    for (int k = 0; k < kRockN; ++k)
         for (int l = 0; l < kLods; ++l) {
-            char fn[48]; std::snprintf(fn, sizeof fn, "rocks/rock%d_%d.zms", k, l);
-            TMesh m = LoadScan(fn, (float)k);
-            for (TVtx& v : m.v) v.m[1] = clampf(0.6f + v.p[1] * 0.45f, 0.6f, 1.f);   // a little darker at the base
+            char fn[48]; std::snprintf(fn, sizeof fn, "rocks/rock%d_%d.zms", k % 3, l);
+            TMesh m = LoadScan(fn, (float)(k % 3));
+            const RockType& rt = kRockT[k];
+            float ymax = 0.01f; for (const TVtx& v : m.v) ymax = std::max(ymax, v.p[1]);
+            for (TVtx& v : m.v) {
+                // sculpt: lumps / dents from position-based noise (seams share positions, so no cracks), then the
+                // type's proportions; normals follow the inverse scale
+                const float nx = v.p[0] * rt.freq + k * 3.7f, ny = v.p[1] * rt.freq - k * 1.3f, nz = v.p[2] * rt.freq + k * 2.1f;
+                const float bump = rt.bump * (terrain::vnoise(nx + nz, ny) + 0.5f * terrain::vnoise(nx * 2.3f, nz * 2.3f + ny));
+                for (int c = 0; c < 3; ++c) v.p[c] += v.n[c] * bump;
+                v.p[0] *= rt.sx; v.p[1] *= rt.sy; v.p[2] *= rt.sz;
+                V3 n(v.n[0] / rt.sx, v.n[1] / rt.sy, v.n[2] / rt.sz); n = norm(n);
+                v.n[0] = n.x; v.n[1] = n.y; v.n[2] = n.z;
+                const float hy = v.p[1] / (ymax * rt.sy);
+                v.m[1] = clampf(0.6f + hy * 0.45f, 0.6f, 1.f);   // a little darker at the base
+                // mud: caked on the lower part and in hollows, splashes higher up (w > 1 marks a rock for the shader)
+                v.m[3] = 1.f + rt.mud * clampf(1.f - smooth01((hy - 0.05f) / 0.55f) + 0.25f * terrain::vnoise(nx * 3.f, nz * 3.f), 0.f, 1.f);
+            }
             TreeGpu& t = rmesh[k][l];
             if (m.v.empty()) continue;
             glGenBuffers(1, &t.vbo); glGenBuffers(1, &t.ibo);
@@ -850,7 +899,7 @@ static void InitGpu(GLuint program, GLuint treeProgram)
             t.n = (GLsizei)m.i.size();
         }
     for (int k = FL_POPPY; k < KIND_N; ++k) {
-        if (k >= ROCK && k <= ROCK_C) continue;
+        if (k >= ROCK && k <= ROCK_LAST) continue;
         props::Mesh m;
         if (k >= FL_POPPY && k <= FL_HAREBELL) m = MakeFlower(k - FL_POPPY);
         else m = MakeCoral(k - CO_BRANCH);
@@ -1005,7 +1054,7 @@ static void DrawRocks(V3 eye, const M4& vp)
     glBindVertexArray(treeVao);
     for (int a = 4; a <= 6; ++a) { glEnableVertexAttribArray(a); glVertexAttribDivisor(a, 1); }
     int bound = -1; rockTris = 0;
-    for (int v = 0; v < 3; ++v) {
+    for (int v = 0; v < kRockN; ++v) {
         const int k = ROCK + v;
         for (const auto& kv : ly.tiles) {
             const Tile& t = kv.second;

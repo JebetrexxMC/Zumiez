@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <string>
+#include <cstdlib>
 #include "zmath.h"
 
 namespace terrain {
@@ -54,7 +56,9 @@ inline float ridged(float x, float y, int oct)
 constexpr float kSeaLevel = 0.f;
 struct MapData {
     int w = 0, h = 0; float cell = 20.f, x0 = 0, z0 = 0;
-    std::vector<float> m, blur;   // heights (m); blur = smoothed copy used for the continuation past the edges
+    struct Mouth { float x, z, dx, dz, hw; };
+    std::vector<Mouth> mouths;   // 0.11.0: river mouths on the old coast; their channel runs on to the new coast
+    std::vector<float> m, blur, ocean;   // ocean: 0.11.0 blurred open-sea mask of the export   // heights (m); blur = smoothed copy used for the continuation past the edges
 };
 inline MapData& map() { static MapData d; return d; }
 inline bool loadMap(const uint8_t* p, size_t n)
@@ -69,19 +73,58 @@ inline bool loadMap(const uint8_t* p, size_t n)
     d.w = w; d.h = h; d.cell = c; d.x0 = x0; d.z0 = z0;
     d.m.resize((size_t)w * h);
     for (size_t k = 0; k < d.m.size(); ++k) { int16_t v; std::memcpy(&v, p + hdr + k * 2, 2); d.m[k] = v * sc; }
-    // separable box blur (radius 8 cells, twice) for the edge continuation
-    std::vector<float> t(d.m.size()); d.blur = d.m;
-    const int R = 8;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
-            float s = 0; for (int k = -R; k <= R; ++k) s += d.blur[(size_t)j * w + std::clamp(i + k, 0, w - 1)];
-            t[(size_t)j * w + i] = s / (2 * R + 1);
+    // 0.11.0: lower mountains (heights above 140 m compressed to 78 %: the main peak ~420 m instead of ~490 m)
+    for (float& v : d.m) if (v > 140.f) v = 140.f + (v - 140.f) * 0.78f;
+    // 0.11.0: only the mainland (plus the big offshore island, which is procedural): small islets in the map are
+    // sunk to shallow sea. Land = above -3.2 m so river beds (carved to -2.8 m) keep the mainland connected.
+    {
+        std::vector<int> comp((size_t)w * h, -1); std::vector<int> size; std::vector<int> stack;
+        for (int s0 = 0; s0 < w * h; ++s0) {
+            if (comp[s0] >= 0 || d.m[s0] <= -3.2f) continue;
+            const int id = (int)size.size(); size.push_back(0);
+            stack.push_back(s0); comp[s0] = id;
+            while (!stack.empty()) {
+                const int q = stack.back(); stack.pop_back(); size[id]++;
+                const int qi = q % w, qj = q / w;
+                const int nb[4][2] = { { qi - 1, qj }, { qi + 1, qj }, { qi, qj - 1 }, { qi, qj + 1 } };
+                for (auto& b : nb) {
+                    if (b[0] < 0 || b[1] < 0 || b[0] >= w || b[1] >= h) continue;
+                    const int r = b[1] * w + b[0];
+                    if (comp[r] < 0 && d.m[r] > -3.2f) { comp[r] = id; stack.push_back(r); }
+                }
+            }
         }
-        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
-            float s = 0; for (int k = -R; k <= R; ++k) s += t[(size_t)std::clamp(j + k, 0, h - 1) * w + i];
-            d.blur[(size_t)j * w + i] = s / (2 * R + 1);
+        int main = 0; for (int i = 1; i < (int)size.size(); ++i) if (size[i] > size[main]) main = i;
+        for (size_t k = 0; k < d.m.size(); ++k) if (comp[k] >= 0 && comp[k] != main) d.m[k] = std::min(d.m[k], -4.5f);
+    }
+    // 0.11.0: open-ocean mask (sea connected to the export's border, deeper than the river beds), blurred so the
+    // procedural land that replaces it blends in; the organic coastline is then carved in heightAt
+    d.ocean.assign(d.m.size(), 0.f);
+    {
+        std::vector<int> st;
+        auto push = [&](int i, int j) { const size_t k = (size_t)j * w + i; if (d.ocean[k] == 0.f && d.m[k] < -3.2f) { d.ocean[k] = 1.f; st.push_back((int)k); } };
+        for (int i = 0; i < w; ++i) { push(i, 0); push(i, h - 1); }
+        for (int j = 0; j < h; ++j) { push(0, j); push(w - 1, j); }
+        while (!st.empty()) {
+            const int q = st.back(); st.pop_back(); const int qi = q % w, qj = q / w;
+            if (qi > 0) push(qi - 1, qj); if (qi < w - 1) push(qi + 1, qj); if (qj > 0) push(qi, qj - 1); if (qj < h - 1) push(qi, qj + 1);
         }
     }
+    // separable box blurs (twice): heights radius 8 cells (edge continuation), ocean mask radius 14
+    std::vector<float> t(d.m.size()); d.blur = d.m;
+    auto boxBlur = [&](std::vector<float>& g, int R) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+                float s = 0; for (int k = -R; k <= R; ++k) s += g[(size_t)j * w + std::clamp(i + k, 0, w - 1)];
+                t[(size_t)j * w + i] = s / (2 * R + 1);
+            }
+            for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+                float s = 0; for (int k = -R; k <= R; ++k) s += t[(size_t)std::clamp(j + k, 0, h - 1) * w + i];
+                g[(size_t)j * w + i] = s / (2 * R + 1);
+            }
+        }
+    };
+    boxBlur(d.blur, 8); boxBlur(d.ocean, 14);
     return true;
 }
 // Catmull-Rom bicubic sample of a grid (clamped at the borders)
@@ -102,31 +145,71 @@ inline float sampleGrid(const std::vector<float>& g, float gx, float gz)
 inline float wildHeight(float x, float z)
 {
     const float hills = fbm(x * 0.0035f, z * 0.0035f, 5) * 45.f;
-    const float mtn = ridged(x * 0.0024f + 5.f, z * 0.0024f + 9.f, 5) * 140.f * smooth01((fbm(x * 0.0007f + 3.7f, z * 0.0007f - 8.2f, 3) + 0.05f) / 0.3f);
+    const float mtn = ridged(x * 0.0024f + 5.f, z * 0.0024f + 9.f, 5) * 110.f * smooth01((fbm(x * 0.0007f + 3.7f, z * 0.0007f - 8.2f, 3) + 0.05f) / 0.3f);
     return hills + mtn;
 }
-// Islands out in the sea past the map edges: small scattered ones (from 1.6 km out) and one bigger island
+// Islands out in the sea past the map edges: one bigger island
 // (about 6 x 4.5 km, hills up to ~150 m) well off the south coast, with open water between it and the mainland.
 inline float islandHeight(float x, float z, float out, float edgeLand)
 {
     const MapData& d = map();
     float best = -1e9f;
-    {   // scattered islands: peaks of a broad noise, only well away from the mainland
-        const float n = fbm(x * 0.00042f + 7.1f, z * 0.00042f - 3.3f, 4) + 0.12f * fbm(x * 0.002f, z * 0.002f, 2);
-        (void)edgeLand;
-        const float far = smooth01((out - 1300.f) / 1000.f);
-        const float core = (n - 0.43f) * 2600.f - (1.f - far) * 3000.f;   // ~ metres inside the coast
-        if (core > -400.f) best = std::max(best, core * 0.045f + (wildHeight(x, z) * 0.45f) * smooth01(core / 350.f));
-    }
+    // 0.11.0: the small scattered islands are gone: only the mainland and the big island
+    (void)out; (void)edgeLand;
     {   // the big island
-        const float bx = d.x0 + (d.w - 1) * d.cell * 0.58f, bz = d.z0 + (d.h - 1) * d.cell + 6300.f;
-        const float wx = fbm(x * 0.0006f + 2.2f, z * 0.0006f + 9.4f, 3) * 900.f, wz = fbm(x * 0.0006f - 5.1f, z * 0.0006f + 1.7f, 3) * 900.f;
+        const float bx = d.x0 + (d.w - 1) * d.cell * 0.58f, bz = d.z0 + (d.h - 1) * d.cell + 8600.f;
+        const float wx = fbm(x * 0.0006f + 2.2f, z * 0.0006f + 9.4f, 3) * 1300.f, wz = fbm(x * 0.0006f - 5.1f, z * 0.0006f + 1.7f, 3) * 1300.f;
         const float dx = (x + wx - bx) / 2900.f, dz = (z + wz - bz) / 2100.f;
         const float r = std::sqrt(dx * dx + dz * dz);
-        const float core = (1.f - r) * 2000.f + fbm(x * 0.0025f + 4.f, z * 0.0025f, 3) * 260.f;   // metres inside the coast
+        const float th = std::atan2(dz, dx);
+        const float lobes = 0.45f * fbm(std::cos(th) * 1.5f + 6.f, std::sin(th) * 1.5f - 4.f, 3) + 0.18f * fbm(std::cos(th) * 4.f - 2.f, std::sin(th) * 4.f + 3.f, 3);
+        const float core = (1.f + lobes - r) * 2000.f + fbm(x * 0.0025f + 4.f, z * 0.0025f, 3) * 300.f;   // 0.11.0: lobed, irregular outline   // metres inside the coast
         if (core > -600.f) best = std::max(best, core * 0.04f + (wildHeight(x, z) * 0.75f + 25.f) * smooth01(core / 600.f));
     }
     return best;
+}
+// 0.11.0: rivers that met the export's old coast keep a channel through the new land out to the sea.
+// Called with map/rivers.txt after loadMap (R hw depth n, then n lines "x z [hw]"; the last point is the mouth).
+inline void setRiverMouths(const std::string& txt)
+{
+    MapData& d = map(); d.mouths.clear();
+    if (d.w == 0) return;
+    const char* p = txt.c_str(); char* e = nullptr;
+    while (*p) {
+        while (*p && *p != 'R') ++p;
+        if (!*p) break;
+        ++p;
+        const float hw = std::strtof(p, &e); p = e; std::strtof(p, &e); p = e;
+        const int n = (int)std::strtol(p, &e, 10); p = e;
+        std::vector<float> xs, zs;
+        for (int k = 0; k < n; ++k) {
+            xs.push_back(std::strtof(p, &e)); p = e; zs.push_back(std::strtof(p, &e)); p = e;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p && *p != '\n' && *p != '\r') { std::strtof(p, &e); p = e; }
+        }
+        if (n < 6) continue;
+        const float mx = xs[n - 1], mz = zs[n - 1];
+        const float oc = sampleGrid(d.ocean, clampf((mx - d.x0) / d.cell, 0.f, d.w - 1.f), clampf((mz - d.z0) / d.cell, 0.f, d.h - 1.f));
+        if (oc < 0.15f) continue;   // ends in a lake
+        float dx = mx - xs[n - 6], dz = mz - zs[n - 6]; const float l = std::sqrt(dx * dx + dz * dz) + 1e-3f; dx /= l; dz /= l;
+        d.mouths.push_back({ mx, mz, dx, dz, hw });
+    }
+}
+// Signed distance (m, approx.) inside the mainland coast. Star-shaped around the map centre, so it is one piece.
+inline float mainlandCoast(float x, float z)
+{
+    const MapData& d = map();
+    // centred on the export's land (it sits in a sea border), about its size
+    const float hx = 9800.f, hz = 9000.f;
+    const float mx = d.x0 + (d.w - 1) * d.cell * 0.56f, mz = d.z0 + (d.h - 1) * d.cell * 0.55f;
+    // gentle domain warp for a wiggly (not purely radial) outline
+    const float wx = fbm(x * 0.00035f + 4.4f, z * 0.00035f - 1.9f, 3) * 0.10f, wz = fbm(x * 0.00035f - 7.3f, z * 0.00035f + 2.6f, 3) * 0.10f;
+    const float u = (x - mx) / hx + wx, v = (z - mz) / hz + wz;
+    const float re = std::pow(std::pow(std::fabs(u), 2.1f) + std::pow(std::fabs(v), 2.1f), 1.f / 2.1f);
+    const float th = std::atan2(v, u), c = std::cos(th), sn = std::sin(th);
+    // the radius varies with direction: big lobes (peninsulas / bays) and smaller headlands
+    const float R = 1.02f + 0.6f * fbm(c * 1.3f + 3.1f, sn * 1.3f - 2.2f, 3) + 0.22f * fbm(c * 4.2f + 8.f, sn * 4.2f + 1.f, 3);
+    return (R - re) * std::min(hx, hz) + 160.f * fbm(x * 0.0024f - 3.f, z * 0.0024f + 6.f, 3);
 }
 // Height (metres, sea level 0).
 inline float heightAt(float x, float z)
@@ -139,31 +222,47 @@ inline float heightAt(float x, float z)
     const float cx = clampf(gx, 0.f, W), cz = clampf(gz, 0.f, Hh);
     float h = sampleGrid(d.m, cx, cz);
     const float out = std::sqrt((gx - cx) * (gx - cx) + (gz - cz) * (gz - cz)) * d.cell;   // metres past the map edge
-    // the export is a rectangle: where its land reaches the edge, cut bays into it and leave capes, so the coast
-    // there is ragged instead of a straight line (the cut depth varies along the edge, 0 - 1.9 km)
-    auto edgeCut = [&](float ex, float ez) { return 420.f + 300.f * fbm(ex * 0.003f - 2.f, ez * 0.003f + 5.f, 3) + 1500.f * clampf(0.45f + 2.0f * fbm(ex * 0.0006f + 3.f, ez * 0.0006f - 6.f, 4), 0.f, 1.f); };
-    {
-        const float inD = std::min(std::min(cx, W - cx), std::min(cz, Hh - cz)) * d.cell;
-        if (inD < 2600.f) {
-            const float e = smooth01((edgeCut(d.x0 + cx * d.cell, d.z0 + cz * d.cell) - inD) / 450.f);
-            if (e > 0.f) h = lerpf(h, std::min(h, -9.f), e);
+    // 0.11.0: the mainland is an organic, irregular landmass instead of the export's rectangle: a rounded blob
+    // (about the same area) whose radius wobbles with the direction (peninsulas, broad bays) plus km-scale wiggle.
+    // The export's open sea (and everything past its edges) is filled with procedural hills, then everything
+    // outside the organic coast sinks into the sea; inside it the map heights are kept.
+    const float coast = mainlandCoast(x, z);   // metres inside the coast (< 0 = sea)
+    if (coast > -700.f) {
+        const float oc = std::max(clampf(sampleGrid(d.ocean, cx, cz), 0.f, 1.f), smooth01(out / 500.f));   // past the edge: always procedural
+        const float fill = std::max(wildHeight(x, z) * 0.7f + 22.f, 6.f);
+        h = lerpf(h, fill, smooth01(oc * 1.25f));
+        for (const auto& m : d.mouths) {   // the river runs on through the filled land (widening estuary)
+            const float rx = x - m.x, rz = z - m.z, t = rx * m.dx + rz * m.dz;
+            if (t < -200.f || t > 7000.f) continue;
+            const float tc = std::max(t, 0.f);
+            const float side = std::fabs(rx * m.dz - rz * m.dx + 420.f * fbm(t * 0.0009f + m.x * 0.001f, 3.f, 3) * smooth01(t / 800.f));   // meanders
+            const float wdt = m.hw * (0.8f + tc * 0.00012f), bed = -2.8f - tc * 0.0008f;
+            const float k = smooth01((side - wdt) / (40.f + tc * 0.02f));
+            h = lerpf(std::min(h, bed), h, std::max(k, 1.f - smooth01((t + 200.f) / 200.f)));
+        }
+    } else h = std::min(h, -9.f);
+    {   // sink everything outside the coast into the sea (a 650 m shore belt so mountains slope down, no cliffs)
+        const float e = smooth01((250.f - coast) / 650.f);
+        if (e > 0.f) {
+            float seaFloor = std::max(-14.f - std::max(-coast, 0.f) * 0.02f, -48.f - 12.f * fbm(x * 0.002f, z * 0.002f, 2));
+            h = lerpf(h, std::min(h, seaFloor), e);
         }
     }
-    if (out > 0.f) {
-        // past the edge the land ends in a rounded coast a short way out (capes, 150 - 800 m) instead of the edge
-        // heights running on outward as long strips; then open sea with separate islands
-        const float ex = d.x0 + cx * d.cell, ez = d.z0 + cz * d.cell;
-        float he = sampleGrid(d.blur, cx, cz);
-        he = lerpf(he, std::min(he, -9.f), smooth01(edgeCut(ex, ez) / 450.f));
-        const float landy = smooth01(he / 20.f + 0.2f);
-        const float reach = 150.f + 650.f * clampf(0.5f + 1.4f * fbm(x * 0.0011f + 1.3f, z * 0.0011f - 4.1f, 4), 0.f, 1.f);
-        const float t = smooth01(out / reach);
-        const float land = he + (wildHeight(x, z) - 30.f) * 0.3f * landy * (1.f - t);
-        float seaFloor = std::max(-14.f - out * 0.025f, -48.f - 12.f * fbm(x * 0.002f, z * 0.002f, 2));
-        if (he < 0.f) seaFloor = std::min(seaFloor, std::max(he, -60.f));
-        float c = lerpf(land, seaFloor, t);
-        c = std::max(c, islandHeight(x, z, out, landy));
-        h = lerpf(h, c, smooth01(out / 260.f));
+    (void)out;
+    if (coast < 400.f) h = std::max(h, islandHeight(x, z, 0.f, 0.f));
+    if (h < -0.8f) {   // 0.11.0: small trenches / runnels in the sandy sea floor and the river beds, here and there
+        const float uw = smooth01((-0.8f - h) / 1.8f);
+        const float mask = smooth01((fbm(x * 0.0011f - 5.f, z * 0.0011f + 8.f, 2) + 0.02f) / 0.18f);
+        if (mask > 0.f) {
+            const float n = fbm(x * 0.011f + 13.f + 0.3f * fbm(x * 0.03f, z * 0.03f, 2), z * 0.011f - 21.f, 3);
+            const float tr = 1.f - smooth01(std::fabs(n) / 0.028f);
+            h -= tr * tr * (3.f - 2.f * tr) * mask * uw * 1.3f;
+        }
+    }
+    {   // 0.11.0: gentle beaches: flatten the ground around sea level (about 1:10 instead of 1:4 at the water line)
+        // so the waves have room to wash up the sand; monotonic in h, so no ledges or steps
+        const float b = 1.f - smooth01(std::fabs(h) / 3.f);
+        h *= 1.f - 0.65f * b;
     }
     // fine detail on land; smooth sandy beaches and sea floor
     const float landK = smooth01((h - 1.5f) / 6.f);
@@ -236,6 +335,26 @@ inline float groundAt(float x, float z)
     // triangles (a,c,b) and (b,c,d): diagonal from b to c
     if (fx + fz <= 1.f) return ha + (hb - ha) * fx + (hc - ha) * fz;
     return hd + (hc - hd) * (1.f - fx) + (hb - hd) * (1.f - fz);
+}
+// Height of the rendered triangles at a coarser detail level (stride 1, 2, 4 ... grid steps; chunk grids line up)
+inline float groundAtStride(float x, float z, int st)
+{
+    const float sp = kSpacing * (float)st;
+    const float gx = x / sp, gz = z / sp;
+    const float fx0 = std::floor(gx), fz0 = std::floor(gz);
+    const float fx = gx - fx0, fz = gz - fz0;
+    const float x0 = fx0 * sp, z0 = fz0 * sp;
+    const float ha = heightAt(x0, z0), hb = heightAt(x0 + sp, z0), hc = heightAt(x0, z0 + sp), hd = heightAt(x0 + sp, z0 + sp);
+    if (fx + fz <= 1.f) return ha + (hb - ha) * fx + (hc - ha) * fz;
+    return hd + (hc - hd) * (1.f - fx) + (hb - hd) * (1.f - fz);
+}
+// Lowest ground under a round footprint (centre + 8 points on the rim): objects sit IN the slope instead of
+// floating on its downhill side
+inline float groundUnder(float x, float z, float r)
+{
+    float m = groundAt(x, z);
+    for (int k = 0; k < 8; ++k) { const float a = (float)k * 0.785398f; m = std::min(m, groundAt(x + std::cos(a) * r, z + std::sin(a) * r)); }
+    return m;
 }
 inline V3 normalAt(float x, float z)
 {

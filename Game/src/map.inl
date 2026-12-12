@@ -66,8 +66,8 @@ static V3 PixelColor(int lv, float x, float z, float h, float gx, float gz, int 
     const V3 snow = V3(0.74f, 0.77f, 0.83f);
     const float tDirt = SStep(0.12f, 0.22f, slope + (n2 - 0.5f) * 0.12f);
     const float tRock = SStep(0.26f, 0.40f, slope + (n1 - 0.5f) * 0.15f);
-    const float tAlp = SStep(225.f, 290.f, h + n1 * 35.f);
-    float tSnow = SStep(345.f, 420.f, h + n1 * 45.f + (n2 - 0.5f) * 22.f) * (1.f - SStep(0.30f, 0.48f, slope + (n2 - 0.5f) * 0.16f));
+    const float tAlp = SStep(206.f, 257.f, h + n1 * 35.f);
+    float tSnow = SStep(300.f, 358.f, h + n1 * 45.f + (n2 - 0.5f) * 22.f) * (1.f - SStep(0.30f, 0.48f, slope + (n2 - 0.5f) * 0.16f));
     V3 alb = mixc(grass, dirt, std::max(tDirt, tAlp * 0.6f));
     alb = mixc(alb, rock, std::max(tRock, tAlp * SStep(0.08f, 0.2f, slope)));
     alb = mixc(alb, snow, tSnow);
