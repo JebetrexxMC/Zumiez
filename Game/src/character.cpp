@@ -360,9 +360,11 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
     const float shiver = coldW * (std::sin(t * 2.f * PI * 8.7f) * 0.6f + std::sin(t * 2.f * PI * 13.3f) * 0.4f);
 
     // uneven ground: lower the pelvis so the lower foot reaches, the other leg bends
-    const float g0 = clampf(s.groundOfs[0], -0.8f, 0.8f), g1 = clampf(s.groundOfs[1], -0.8f, 0.8f);
-    const float wantDrop = clampf(-std::min(g0, g1), 0.f, 0.6f);
-    s.drop += (wantDrop - s.drop) * clampf(dt * 12.f, 0.f, 1.f);
+    float g0 = clampf(s.groundOfs[0], -0.8f, 0.8f), g1 = clampf(s.groundOfs[1], -0.8f, 0.8f);
+    if (!s.groundFn) {   // without a ground function: the old lagged estimate (the final drop is set after the FK pass)
+        const float wantDrop = clampf(-std::min(g0, g1), 0.f, 0.6f);
+        s.drop += (wantDrop - s.drop) * clampf(dt * 12.f, 0.f, 1.f);
+    }
 
     V3 root(0, 0, 0);
     const float bob = lerpf(0.018f, 0.045f, runW) * walkW;
@@ -537,6 +539,39 @@ void Animator::Update(const ZModel& m, AnimState& s, float dt, Pose& out) const
         const ZBone& b = m.bones[i];
         const M4 R = fromQ(qconj(b.restRot) * qm[i] * b.restRot);
         fk[i] = b.parent < 0 ? translate(root) * b.rest * R : fk[b.parent] * b.localRest * R;
+    }
+    // 0.12.9: ground under THIS frame's feet and a hip drop that keeps both legs within reach. Before, the ground was
+    // read at last frame's foot positions and the hips followed with a lag, so walking or running downhill the
+    // leading leg locked straight and over-stretched toward the lower ground, then snapped back, every step.
+    if (s.groundFn && thigh[0] >= 0 && thigh[1] >= 0 && calf[0] >= 0 && calf[1] >= 0 && foot[0] >= 0 && foot[1] >= 0) {
+        const M4 mdl = translate(s.wpos) * rotY(s.wyaw);
+        const float d0 = s.drop;   // the drop already baked into root / fk
+        float gsN[2], need = 0.f;
+        for (int sd = 0; sd < 2; ++sd) {
+            const V3 A = T3(fk[foot[sd]]), H = T3(fk[thigh[sd]]), K = T3(fk[calf[sd]]);
+            const V3 wp = xform(mdl, V3(A.x, 0, A.z));
+            gsN[sd] = clampf(s.groundFn(wp.x, wp.z) - s.wpos.y, -0.8f, 0.8f);
+            // ankle target without the drop (see ankleT below): animated / planted foot raised or lowered by the ground
+            const V3 H0 = H + V3(0, d0, 0);
+            const V3 flat = lerp(restAnkle[sd], A + V3(0, d0, 0), walkW);
+            const V3 T = flat + V3(0, gsN[sd], 0);
+            const float L = len(K - H) + len(A - K);
+            // never stretch more than the animation itself already does (a straight standing leg stays straight)
+            const float R = std::max(0.975f * L, std::min(0.999f * L, len(flat - H0)));
+            const float dx = len(V3(T.x - H0.x, 0, T.z - H0.z)), v = H0.y - T.y;
+            if (dx < R) need = std::max(need, v - std::sqrt(R * R - dx * dx));
+        }
+        const float liveW = 1.f - std::max(ragW, smooth01(s.swimW));
+        need = clampf(need, 0.f, 0.7f) * liveW;
+        g0 = gsN[0]; g1 = gsN[1];
+        s.groundOfs[0] = g0; s.groundOfs[1] = g1;
+        const float wantDrop = std::max(clampf(-std::min(g0, g1), 0.f, 0.6f), need);
+        float d = s.drop + (wantDrop - s.drop) * clampf(dt * 12.f, 0.f, 1.f);
+        d = std::max(d, need);   // reach first: the hips drop at once if a foot would otherwise be out of reach
+        const float delta = d - d0;
+        root.y -= delta;
+        for (size_t i = 0; i < n; ++i) fk[i](1, 3) -= delta;
+        s.drop = d;
     }
     out.world.resize(n); out.skin.resize(n); out.rootOffset = root;
     std::vector<M4>& w = out.world;

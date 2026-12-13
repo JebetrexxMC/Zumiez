@@ -50,7 +50,7 @@
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #endif
 
-static const char* kVersion = "v0.12.8";
+static const char* kVersion = "v0.12.9";
 
 // ============================================================================ characters roster
 struct CharInfo { const char* file; const char* name; const char* desc; };
@@ -3066,6 +3066,29 @@ static void UpdateGame(float dt)
     const float tanSlope = std::sqrt(Ng.x * Ng.x + Ng.z * Ng.z) / std::max(0.05f, Ng.y);
     auto gradeAlong = [&](V3 d) { return std::atan(tanSlope * dot(upHill, d)); };   // + uphill, - downhill
     const float maxGrade = axe ? rad(72.f) : rad(38.f);
+    // 0.12.9: small bumps (sand dunes, banks, little knolls) are steep only for a step or two. They used to block you
+    // just like a real mountain face. Now the height you would actually have to climb decides: if the ground ahead
+    // rises less than kSmallRise metres before it levels off or drops, you scramble up it (slower) instead.
+    constexpr float kSmallRise = 2.6f;
+    auto riseAhead = [&](V3 d) {
+        float top = 0.f;
+        for (int k = 1; k <= 12; ++k) {
+            const V3 q = g.pos + d * (0.5f * (float)k);
+            top = std::max(top, terrain::groundAt(q.x, q.z) - g.pos.y);
+        }
+        return top;
+    };
+    // the same idea for slipping: ground that is steep but low all around (a small mound) does not make you fall
+    auto localRelief = [&]() {
+        float lo = g.pos.y, hi = g.pos.y;
+        for (int r = 1; r <= 3; ++r)
+            for (int k = 0; k < 8; ++k) {
+                const float a = (float)k * 0.785398f;
+                const float h = terrain::groundAt(g.pos.x + std::cos(a) * 1.6f * r, g.pos.z + std::sin(a) * 1.6f * r);
+                lo = std::min(lo, h); hi = std::max(hi, h);
+            }
+        return hi - lo;
+    };
     auto limitMove = [&](V3 d, float& spd) -> V3 {
         if (g.swim) {   // swimming: free in the water, but climbing out needs ground that is not too steep
             const V3 nx = g.pos + d * 0.6f;
@@ -3074,6 +3097,11 @@ static void UpdateGame(float dt)
             return d;
         }
         const float gr = gradeAlong(d);
+        if (gr > maxGrade && riseAhead(d) < kSmallRise) {
+            // a small but steep bump: scramble up it, slowly (no ice axe needed)
+            spd = std::min(spd * 0.55f, 1.1f);
+            return d;
+        }
         if (gr > maxGrade) {
             // too steep: only move along the contour (no going up), slowly
             V3 c = d - upHill * dot(d, upHill);
@@ -3085,6 +3113,9 @@ static void UpdateGame(float dt)
             return len(c) > 1e-3f ? norm(c) * std::min(1.f, len(c)) : V3();
         }
         if (gr > rad(18.f)) spd *= lerpf(1.f, axe ? 0.35f : 0.5f, smooth01((gr - rad(18.f)) / rad(20.f)));
+        // 0.12.9: steep descents are taken carefully (shorter, slower steps): no full sprint down a 35-45 deg slope,
+        // where the legs could not reach the ground far below the next stride
+        if (gr < -rad(26.f)) spd = std::min(spd, lerpf(4.2f, 1.5f, smooth01((-gr - rad(26.f)) / rad(14.f))));
         if (axe && gr > rad(31.f)) spd = std::min(spd, 0.75f);
         return d;
     };
@@ -3171,7 +3202,7 @@ static void UpdateGame(float dt)
         if (as.climb > 0 && g.speed > 0.1f) as.stamina -= dt * (0.035f + 0.055f * smooth01((g.pos.y - 110.f) / 90.f));
         if (slopeA > rad(46.f) && (as.stamina <= 0.02f || as.exhausted) && (as.climb > 0 || (g.held >= 0 && g.hotbar[g.held].id == IT_ICEAXE)))
             StartFall("YOU LOST YOUR GRIP");
-        else if (slopeA > rad(50.f) && !axe)
+        else if (slopeA > rad(50.f) && !axe && localRelief() > kSmallRise + 1.4f)
             StartFall("YOU SLIPPED");
     }
     UpdateFall(dt);
@@ -3224,6 +3255,7 @@ static void UpdateGame(float dt)
         const float want = g.swim && !g.fall.on ? (g.dive ? 1.f : smooth01(g.speed / 0.9f)) : 0.f;
         g.swimLean += (want - g.swimLean) * clampf(dt * 3.f, 0.f, 1.f);
     }
+    as.groundFn = &terrain::groundAt; as.wpos = g.pos; as.wyaw = g.yaw;   // 0.12.9: feet sampled in the animator
     as.speed = g.swim ? 0.f : g.speed; as.turn = g.turnRate; as.swimSpd = g.swim ? (g.dive ? std::max(g.speed, 0.7f) : g.speed) : 0.f;
     if (g.character && g.character->ok) g.character->anim.Update(g.character->model, as, dt, g.pose);
     // head bob phase follows the steps (idle = breathing sway), like the Idle / Walk / Run states of a head bob component

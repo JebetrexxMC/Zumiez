@@ -42,6 +42,10 @@ struct AnimState {
     // ---- inputs from the game
     float groundOfs[2] = { 0, 0 };          // ground height under each foot relative to the character origin (m)
     V3 groundN[2] = { V3(0, 1, 0), V3(0, 1, 0) };   // ground normal under each foot (model space)
+    // 0.12.9: ground height function + character position / yaw so the animator samples the ground under this
+    // frame's feet (no one-frame lag) and lowers the hips enough that a leg never has to over-stretch downhill
+    float (*groundFn)(float x, float z) = nullptr;
+    V3 wpos; float wyaw = 0;
     float stamina = 1;       // 0..1
     bool exhausted = false;  // ran out of stamina (recovers above 45%)
     float cold = 0;          // 0..1 (altitude / snow, night chill)

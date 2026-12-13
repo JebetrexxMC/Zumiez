@@ -4,7 +4,7 @@ This folder is the working state of the project, so anyone (human or AI) can con
 conversation. Everything here is also in the repo itself. This file explains what is where, how to build and
 test it, what each system does, and what is still open.
 
-Current version: **0.12.2** (versionCode 15). Releases: https://github.com/JebetrexxMC/Zumiez/releases
+Current version: **0.12.9** (versionCode 22). See the README "What's new" sections for 0.12.3 - 0.12.9. Releases: https://github.com/JebetrexxMC/Zumiez/releases
 (the APK is a release asset only. At about 126 MB it is over GitHub's 100 MB file limit, so it is not in git).
 
 ## 1. What the game is
@@ -109,7 +109,7 @@ cd Game && g++ -std=c++17 -O2 -Itools/host -Isrc tools/host/harness.cpp src/char
     -lEGL -lGLESv2 -lpthread -o /tmp/zharness
 cd /tmp && EGL_PLATFORM=surfaceless /tmp/zharness <repo>/Game/assets <mode> [args]
 ```
-Modes: menu settings select face anim mapdump sea under hud sky bgshot stripes loading weather fall clouds
+Modes: slopetest (0.12.9: leg reach downhill + small-bump climbing, no rendering) menu settings select face anim mapdump sea under hud sky bgshot stripes loading weather fall clouds
 cloudview flare audio game. Images go to `/tmp/z_*.png`. Rendering is software (llvmpipe), so a mode takes
 a few minutes (`audio` about 18 min for 46 s).
 

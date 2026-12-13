@@ -30,6 +30,16 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.12.9
+
+- **No more stretched legs going downhill.** Walking or running down a slope, the leading leg used to lock straight and over-stretch toward the lower ground, then snap back to the normal walk, every step. The ground under each foot is now read for the current pose (it was a frame behind), and the hips drop as far as needed so both feet always reach the ground with a natural knee bend. Tested on 20, 30 and 40 degree slopes: the feet stay within 1-3 cm of the ground (before: legs fully straight, feet up to 14 cm off or into the ground).
+- **Careful steps on very steep descents.** You no longer sprint down 35-45 degree slopes at full speed; you slow to a careful jog / walk, like a real person, so the legs can reach the ground.
+- **Climb small steep bumps.** Sand dunes, banks and little knolls that are steep for a step or two but not really high no longer stop you with "TOO STEEP - YOU NEED AN ICE AXE". If the ground ahead rises less than about 2.6 m before it levels off, you scramble up it (a bit slower), and you do not slip on low steep mounds. Real mountain faces still need the ice axe. In the test 10 of 12 small steep bumps are now climbed (before: 0 of 12).
+- New harness mode `slopetest` measures leg reach downhill and small-bump climbing without rendering.
+
+![Walking down a 30 degree slope](Docs/screenshots/downhill_walk_0129.jpg)
+![Running down a 30 degree slope](Docs/screenshots/downhill_run_0129.jpg)
+
 ## What's new in 0.12.8
 
 - **FX build: a `Shaders` folder full of .fx effects.** `Game/assets/Shaders/` now holds 50 `.fx` post effects that the game loads at runtime: Vibrance, LumaSharpen, Colourfulness, FilmicPass, DPX, Tint (Sepia), Levels, Tonemap, Clarity / Clarity2, AdaptiveSharpen, CAS, Unsharp, ImageSharpening, LocalContrast, AmbientLight, Bloom, MagicBloom, FakeHDR, Technicolor / Technicolor2, Curves, LiftGammaGain, Vignette, FilmGrain, Deband, Daltonize, ChromaticAberration and more. They are GLSL ES ports of the ReShade effects with the same uniform names (ReShade HLSL and FX11 / Direct3D 11 cannot run on Android OpenGL ES), see `Game/assets/Shaders/README.md`.

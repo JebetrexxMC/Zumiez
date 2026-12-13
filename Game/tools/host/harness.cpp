@@ -1070,6 +1070,74 @@ int main(int argc, char** argv)
         std::fwrite("data", 1, 4, f); std::fwrite(&bytes, 4, 1, f); std::fwrite(pcm.data(), 2, pcm.size(), f); std::fclose(f);
         std::fprintf(stderr, "wrote %.1f s\n", pcm.size() / 2.f / audio::kRate);
     }
+    if (want("slopetest")) {   // 0.12.9: leg reach walking downhill + climbing small steep bumps (no rendering)
+        SpawnNew(0); RequestCharacter(0, Screen::Game); Frames(4, 0.016f); Frames(5, 0.033f);
+        const Animator& an = g.character->anim;
+        float bx, by; JoyDefault(bx, by);
+        auto legStats = [&](float& maxR, float& maxFloat) {
+            for (int sd = 0; sd < 2; ++sd) {
+                const M4& H = g.pose.world[an.thigh[sd]]; const M4& K = g.pose.world[an.calf[sd]]; const M4& A = g.pose.world[an.foot[sd]];
+                const V3 h(H(0,3),H(1,3),H(2,3)), k(K(0,3),K(1,3),K(2,3)), a(A(0,3),A(1,3),A(2,3));
+                const M4& rH = g.character->model.bones[an.thigh[sd]].rest; const M4& rK = g.character->model.bones[an.calf[sd]].rest; const M4& rA = g.character->model.bones[an.foot[sd]].rest;
+                const float L = len(V3(rK(0,3)-rH(0,3),rK(1,3)-rH(1,3),rK(2,3)-rH(2,3))) + len(V3(rA(0,3)-rK(0,3),rA(1,3)-rK(1,3),rA(2,3)-rK(2,3)));
+                maxR = std::max(maxR, len(a - h) / L);
+                const V3 wa = xform(translate(g.pos) * rotY(g.yaw), a);
+                // ankle sunk below / floating above its rest height over the ground (only while the foot is planted low)
+                const float fl = wa.y - terrain::groundAt(wa.x, wa.z) - rA(1,3);
+                if (fl < 0.06f || true) maxFloat = std::max(maxFloat, -fl);
+                (void)k;
+            }
+        };
+        // 1) run downhill on slopes of about 20, 30 and 40 degrees
+        for (float want : { 20.f, 30.f, 40.f }) {
+            V3 best; float bd = 1e9f;
+            for (int z = -700; z <= 700; z += 6) for (int x = -700; x <= 700; x += 6) {
+                const float hh = terrain::groundAt((float)x, (float)z); if (hh < 3) continue;
+                const V3 N = terrain::normalAt((float)x, (float)z);
+                const float sA = std::acos(N.y) * 57.2958f;
+                // consistent slope over the next 10 m downhill
+                const V3 dn = norm(V3(N.x, 0, N.z)); const V3 q = V3((float)x, 0, (float)z) + dn * 10.f;
+                const float avg = std::atan((hh - terrain::groundAt(q.x, q.z)) / 10.f) * 57.2958f;
+                const float e = std::fabs(sA - want) + std::fabs(avg - want);
+                if (e < bd) { bd = e; best = V3((float)x, hh, (float)z); }
+            }
+            for (int run = 0; run < 2; ++run) {
+                const V3 N = terrain::normalAt(best.x, best.z); const V3 dn = norm(V3(N.x, 0, N.z));
+                g.pos = best; g.yaw = g.camYaw = std::atan2(dn.x, dn.z); g.speed = 0; g.fall.on = false; g.animState.stamina = 1; g.animState.exhausted = false;
+                StreamTerrain(g.pos, -1.f);
+                PointerDown(7, bx, by); PointerMove(7, bx, by - JoyRadius() * (run ? 1.f : 0.6f));
+                float maxR = 0, maxFl = 0;
+                for (int i = 0; i < 120; ++i) { g.lastTime = Now() - 0.033f; UpdateGame(0.033f); if (i > 20) legStats(maxR, maxFl); }
+                if (want == 30.f && std::getenv("ZSHOT")) { g.camYaw += rad(80.f); g.camPitch = rad(8.f); Frames(3, 0.033f); Shot(run ? "/tmp/z_downhill_run.png" : "/tmp/z_downhill_walk.png"); }
+                PointerUp(7, false);
+                std::fprintf(stderr, "downhill %2.0f deg %s: leg extension max %.3f of full length, foot below ground max %.3f m, fell %d, moved %.1f m\n",
+                             want, run ? "run " : "walk", maxR, maxFl, (int)g.fall.on, len(V3(g.pos.x - best.x, 0, g.pos.z - best.z)));
+            }
+        }
+        // 2) small steep bumps: steeper than 38 degrees right here, but less than 2.5 m to the top
+        int tried = 0, climbed = 0;
+        for (int z = -700; z <= 700 && tried < 12; z += 7) for (int x = -700; x <= 700 && tried < 12; x += 7) {
+            const float hh = terrain::groundAt((float)x, (float)z); if (hh < 2) continue;
+            const V3 N = terrain::normalAt((float)x, (float)z);
+            if (std::acos(N.y) < rad(40.f) || std::acos(N.y) > rad(55.f)) continue;
+            const V3 up = norm(V3(-N.x, 0, -N.z)); float top = 0;
+            for (int k = 1; k <= 12; ++k) { const V3 q = V3((float)x, 0, (float)z) + up * (0.5f * k); top = std::max(top, terrain::groundAt(q.x, q.z) - hh); }
+            if (top > 2.3f || top < 0.6f) continue;
+            ++tried;
+            g.pos = V3((float)x, hh, (float)z) - up * 0.3f; g.pos.y = terrain::groundAt(g.pos.x, g.pos.z);
+            g.yaw = g.camYaw = std::atan2(up.x, up.z); g.speed = 0; g.fall.on = false; g.held = -1; g.animState.stamina = 1;
+            StreamTerrain(g.pos, -1.f);
+            const float y0 = g.pos.y;
+            PointerDown(7, bx, by); PointerMove(7, bx, by - JoyRadius() * 0.6f);
+            float maxY = y0;
+            for (int i = 0; i < 150; ++i) { g.lastTime = Now() - 0.033f; UpdateGame(0.033f); maxY = std::max(maxY, g.pos.y); }
+            PointerUp(7, false);
+            const bool ok = maxY - y0 > top * 0.8f;
+            climbed += ok;
+            std::fprintf(stderr, "bump at %d %d: slope %.0f deg, %.1f m high: gained %.2f m %s%s\n", x, z, std::acos(N.y) * 57.2958f, top, maxY - y0, ok ? "CLIMBED" : "blocked", g.fall.on ? " (fell)" : "");
+        }
+        std::fprintf(stderr, "small bumps climbed: %d of %d\n", climbed, tried);
+    }
     if (want("game")) {
         int ci = argc > 3 ? std::atoi(argv[3]) : 0;
         SpawnNew(ci); RequestCharacter(ci, Screen::Game); Frames(4, 0.016f);
