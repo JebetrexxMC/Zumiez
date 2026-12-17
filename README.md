@@ -30,6 +30,13 @@ One APK, `Zumiez.apk`, contains both **armeabi-v7a** (older 32-bit phones) and *
 ![Night](Docs/screenshots/game_night.jpg)
 ![Face](Docs/screenshots/face.jpg)
 
+## What's new in 0.13.0 (Unity port)
+
+- **The whole engine rebuilt for Unity 7000.0.0a7** (`unityhub://7000.0.0a7/581996e1a8f7`, URP 17.7) in the new `UnityProject/` folder. The native Android build in `Game/` is unchanged.
+- Terrain, rivers and ground types are a bit-exact port of terrain.h (same heights to 0.0000 m over 195 test points), drawn with Unity Terrain tiles with the same dirt / grass / meadow / rock textures, grass clumps, spruce, pine, birch, rocks and bushes, and the sea.
+- Day/night, seasons, weather and rain, player movement (stamina, swimming and diving, slopes, ice axe, small bump climbing), third and first person cameras, surface footsteps, ambience, survival stats, hotbar, inventory, menus and saves are ported to C#.
+- **Zumiez > Setup Project** creates the URP asset, materials and scene; **Zumiez > Build Android APK / Linux / Windows** (or `-executeMethod Zumiez.EditorTools.ZumiezBuild.BuildAndroid`) builds the game. See `UnityProject/README.md`.
+
 ## What's new in 0.12.9
 
 - **No more stretched legs going downhill.** Walking or running down a slope, the leading leg used to lock straight and over-stretch toward the lower ground, then snap back to the normal walk, every step. The ground under each foot is now read for the current pose (it was a frame behind), and the hips drop as far as needed so both feet always reach the ground with a natural knee bend. Tested on 20, 30 and 40 degree slopes: the feet stay within 1-3 cm of the ground (before: legs fully straight, feet up to 14 cm off or into the ground).

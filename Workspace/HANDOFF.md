@@ -302,3 +302,9 @@ level (cloud updates, ray steps, shadow filtering, grass density). Detects 60 Hz
 - finish(): when under water, things above the surface get the water fog only for the in-water part of the path.
 - Harness: `perfsky` (the sky in the PERFORMANCE and HIGH presets at noon and morning). Note: PERFORMANCE has clouds off by design.
 
+
+## 0.13.0 (Unity 7000.0.0a7 port)
+- New `UnityProject/` (ProjectVersion 7000.0.0a7 (581996e1a8f7), URP 17.7.0, ugui 7.0.0, glTFast 6.22.0). Runtime scripts in `Assets/Zumiez/Scripts/Runtime` (namespace Zumiez): ZNoise/ZTerrain (terrain.h port, verified bit-exact vs C++ heightAt at 195 points), ZWorld (Unity Terrain 257 res / 512 m tiles, MinY -32, SizeY 140, 6 splat layers, details, tree prototypes), ZMeshes (procedural trees/rocks/bush/fallback body), ZEnvironment, ZPlayer, ZAudio, ZSettings (PlayerPrefs JSON), ZGame (IMGUI screens/HUD, bootstraps via RuntimeInitializeOnLoadMethod, version "v0.13.0-unity").
+- Resources: Map/terrain.bytes (= terrain.hm), Map/rivers.txt, Audio/*.ogg, Terrain/*.jpg + grass_0..5.png (cells of clumps.png), UI/icons.png (10x10 cells of 96 px), Characters/*.glb (UE bone names thigh_l, calf_l, upperarm_l, spine_02, pelvis).
+- Editor: `Scripts/Editor/ZumiezBuild.cs` (Zumiez.EditorTools): Setup (URP asset, Resources/Materials ZLit/ZTransparent/ZWater/ZTerrain/ZSky, Scenes/Main.unity, player settings), BuildAndroid/BuildLinux/BuildWindows for -executeMethod.
+- Compile check without a license: dotnet from `Editor/Data/DotNetSdk` against `Editor/Data/Managed/UnityEngine/UnityEngine*.dll` and `UnityEditor*.dll` modules (do not also reference Managed/UnityEditor.dll: duplicate types). Headless Unity needs an activated license ("com.unity.editor.headless" entitlement), so the in-editor steps were not run in the sandbox.
